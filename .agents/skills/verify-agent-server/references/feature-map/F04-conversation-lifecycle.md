@@ -45,6 +45,8 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
 - `F04.final-response`: `agent_final_response` is empty before the agent answers, carries the exact `finish` message afterwards, and is 404 for an unknown id.
 - `F04.title-llm-profile`: with `title_llm_profile` naming a saved LLM profile, autotitle calls that profile and not the agent's LLM; an unknown profile name falls back to the agent's LLM and never fails the create.
 - `F04.title-nonblocking`: create answers promptly while the title model hangs; the title lands when the model answers, and a manual title set meanwhile is kept.
+- `F04.title-prompt`: a create-time `prompt` replaces the default title request: `{max_length}` and `{conversation_content}` in the template expand to the length limit (50) and the first user message, and the message is placed exactly as written. Same promise: `S04.title-prompt`.
+- `F04.title-usage`: an autotitle call made on the agent's own LLM (no `title_llm_profile`) leaves the agent usage entry's context fields alone: the last `stats` state update after the first turn still carries the turn's `per_turn_token`.
 - `F04.get`: `GET /api/conversations/{id}` returns `runtime_info`, trims skills unless `include_skills=true`, accepts the 32-hex id form, and answers 404, 422 and 401.
 - `F04.batch-get`: `GET /api/conversations?ids=..` returns a list aligned with the ids, `null` for unknown ones, and 422 without or with malformed ids.
 - `F04.batch-get-limit`: 100 ids in one batch are refused with a client error, not a 500.
@@ -81,7 +83,8 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
   exactly one of `agent_settings`, `agent_profile_id` or `agent`, and optional
   `conversation_id`, `parent_conversation_id`, `initial_message`, `worktree`,
   `secrets`, `secrets_encrypted`, `tags`, `max_iterations`, `autotitle`,
-  `title_llm_profile`, `confirmation_policy`, `plugins`, `client_tools`,
+  `title_llm_profile`, `prompt` (the title request template),
+  `confirmation_policy`, `plugins`, `client_tools`,
   `observability_span_name`, `observability_tags`, `observability_metadata`,
   `observability_parent_span_context`, ...; `initial_message` takes the
   message fields plus an optional `sender_conversation_id`; query
@@ -556,6 +559,62 @@ EOF
   with the title model's own timeout and retries; each live conversation
   can queue one automatic title, and closing or evicting it cancels a title
   still waiting.
+- **Custom title prompt (`F04.title-prompt`), known bug #7598.** The agent
+  `qa-f04-prompt` stub answers `QA F04 prompt title` to every call and records
+  the requests; the create sets `prompt` to
+  `QA title {max_length}: {conversation_content}` and the first user message
+  itself contains the text `{max_length}`.
+  ```sh
+  PSTUB=$(control-agent-server fixture llm-stub --name qa-f04-prompt --step 'reply:QA F04 prompt title' --print-path)
+  PROMPT_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$PSTUB/v1\", \"num_retries\": 0}, \"tools\": []}"
+  PR=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $PROMPT_AGENT, \"prompt\": \"QA title {max_length}: {conversation_content}\", \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"QA F04 prompt limit={max_length} kept.\"}]}}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$PR" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$PR" --check title eq 'QA F04 prompt title' --until-ok 30 --save F04.title-prompt/title
+  control-agent-server sink read --name qa-f04-prompt --contains 'QA title 50: QA F04 prompt limit=' --expect-min 1 --save F04.title-prompt/request
+  control-agent-server sink read --name qa-f04-prompt --contains 'QA title 50: QA F04 prompt limit={max_length} kept.' --expect-min 1  # bug: ok eq false && requests eq 0
+  ```
+  Expected: the title request's user message is
+  `QA title 50: QA F04 prompt limit={max_length} kept.`: the template's own
+  placeholders expand and the user's text arrives unchanged. Today the
+  template expands (the title request starts `QA title 50: `), but the
+  message's own `{max_length}` is rewritten too, so the model is sent
+  `QA title 50: QA F04 prompt limit=50 kept.`: `generate_title_with_llm`
+  places the message with `{conversation_content}` first and then replaces
+  `{max_length}` across the result. The default prompt and a template
+  without `{conversation_content}` (the message is appended) keep the message
+  as written (`S04.title-prompt`).
+- **Title usage on the agent's LLM (`F04.title-usage`), known bug #7583.**
+  The agent's `qa-f04-meter` stub holds its first call (the title request,
+  the only call before the run) for 8 seconds and then answers
+  `QA F04 meter title` with the stub's default usage (10 + 5 tokens); every
+  later call answers at once with 4000 + 20 tokens. The message is posted
+  without a run, the run starts once the title request is waiting, so the
+  turn always finishes before the title.
+  ```sh
+  MSTUB=$(control-agent-server fixture llm-stub --name qa-f04-meter --step 'hang:8:QA F04 meter title' --step 'reply:QA F04 meter turn@usage=4000,20' --print-path)
+  METER_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$MSTUB/v1\", \"num_retries\": 0}, \"tools\": []}"
+  MT=$(control-agent-server api POST /api/conversations --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $METER_AGENT}" --expect 201 --field id)
+  control-agent-server conversation send "$MT" --text 'Reply with one word.' --no-run
+  control-agent-server sink read --name qa-f04-meter --contains 'Generate a title' --expect-min 1 --wait 10
+  control-agent-server api POST "/api/conversations/$MT/run" --expect 200
+  control-agent-server conversation wait "$MT" --until finished --timeout 30
+  control-agent-server api GET "/api/conversations/$MT" --check title eq 'QA F04 meter title' --until-ok 30 \
+    --check stats.usage_to_metrics.default.accumulated_token_usage.per_turn_token eq 4020
+  control-agent-server conversation events "$MT" --kinds ConversationStateUpdateEvent --key stats --expect-min 1 --save F04.title-usage/stats
+  control-agent-server api GET "/api/conversations/$MT/events/search" --query kind=ConversationStateUpdateEvent --query sort_order=TIMESTAMP_DESC --query limit=1 --until-ok 5 \
+    --check items.0.key eq stats --check items.0.value.usage_to_metrics.default.accumulated_token_usage.per_turn_token eq 4020 --save F04.title-usage/last-stats  # bug: status eq 200 && checks.0.actual eq stats && checks.1.actual eq 15
+  ```
+  Expected: the last `stats` update, the one a client such as Agent Canvas
+  shows as the context meter, carries the turn's `per_turn_token` (4020), as
+  the conversation's GET does. Today the title completion is metered on the
+  agent's usage entry (`default`), so a second `stats` update arrives after
+  the turn's with `per_turn_token` 15 (the title call's 10 + 5) and stays the
+  latest until the next turn; `AutoTitleSubscriber._generate_with_profile`
+  (`conversation_service.py`) falls back to `conversation.agent.llm` when no
+  `title_llm_profile` is set. The GET still reads 4020 because the title call
+  is not autosaved into `base_state.json`.
 - **Read one conversation (`F04.get`).** Skills trimming, id forms and errors.
 
   Requires: `F04.create-parent`
@@ -1383,6 +1442,14 @@ EOF
   `title_llm_profile` when that profile loads, else the agent's LLM, else the
   truncated message; an unknown profile is only a log warning. The profile is
   loaded by name when the first user message arrives, not at create time.
+- With no `title_llm_profile`, the title call runs on the agent's own LLM
+  and is metered on its usage entry, so the `stats` update it emits replaces
+  the turn's `per_turn_token` whenever the title finishes after the turn
+  ([#7583](https://github.com/OpenHands/software-agent-sdk/issues/7583),
+  `F04.title-usage`). On DeepSeek flash with a one-line prompt, the title
+  finished last in 5 of 7 first turns on 2026-12-16 (`per_turn_token` 195 to
+  225 after 3910 to 10243); `F04.title-usage` forces that order with a held
+  stub. The conversation's GET keeps the turn's value.
 - Observability headers fill in body fields the request leaves unset: a body
   `observability_span_name`, `observability_tags` or
   `observability_parent_span_context` silently wins over its header, and
