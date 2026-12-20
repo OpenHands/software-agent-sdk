@@ -14,7 +14,7 @@ next time they are saved.
 """
 
 import hashlib
-from base64 import b64encode
+from base64 import urlsafe_b64encode
 from collections.abc import Iterable
 from typing import Final
 
@@ -110,8 +110,8 @@ class Cipher:
 
     @staticmethod
     def _derive_fernet(key: str) -> Fernet:
-        # Hash the key to make sure we have a 256 bit value
-        return Fernet(b64encode(hashlib.sha256(key.encode()).digest()))
+        # Hash the key to make sure we have a 256 bit value.
+        return Fernet(urlsafe_b64encode(hashlib.sha256(key.encode()).digest()))
 
     def _get_multi_fernet(self) -> MultiFernet:
         multi = self._multi_fernet

@@ -194,7 +194,6 @@ async def test_the_host_resolves_a_profile_and_the_container_finalizes_it(
         "docker-test-model",
         LLM(model="test", api_key=SecretStr("model-key")),
         include_secrets=True,
-        cipher=runtime_config.cipher,
     )
     profile = OpenHandsAgentProfile(
         name="docker-test-profile",

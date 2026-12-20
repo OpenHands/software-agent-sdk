@@ -1,6 +1,7 @@
 """Tests for the Cipher utility class."""
 
-from base64 import urlsafe_b64encode
+import hashlib
+from base64 import b64encode, urlsafe_b64encode
 
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
@@ -26,6 +27,50 @@ def test_cipher_encrypt_decrypt():
     decrypted = cipher.decrypt(encrypted)
     assert decrypted is not None
     assert decrypted.get_secret_value() == secret.get_secret_value()
+
+
+def test_cipher_accepts_secret_keys_with_standard_base64_derived_chars():
+    key = "a" * 64
+    derived = b64encode(hashlib.sha256(key.encode()).digest()).decode("ascii")
+    assert "+" in derived or "/" in derived
+
+    cipher = Cipher(key)
+    encrypted = cipher.encrypt(SecretStr("profile-api-key"))
+
+    assert encrypted is not None
+    decrypted = cipher.decrypt(encrypted)
+    assert decrypted is not None
+    assert decrypted.get_secret_value() == "profile-api-key"
+
+
+def test_cipher_decrypts_tokens_created_with_legacy_standard_base64_derivation():
+    key = "a" * 64
+    digest = hashlib.sha256(key.encode()).digest()
+    legacy_text_key = b64encode(digest).decode("ascii")
+    assert "+" in legacy_text_key or "/" in legacy_text_key
+
+    # Older cryptography accepted the SDK's standard-base64 Fernet key text.
+    # Fernet uses the decoded 32 bytes; URL-safe text for those same bytes must
+    # continue decrypting already persisted profile/settings secrets.
+    legacy_token = Fernet(urlsafe_b64encode(digest)).encrypt(b"profile-api-key")
+
+    decrypted = Cipher(key).decrypt(legacy_token.decode("ascii"))
+
+    assert decrypted is not None
+    assert decrypted.get_secret_value() == "profile-api-key"
+
+
+def test_cipher_rotation_accepts_previous_key_with_standard_base64_chars():
+    old_key = "a" * 64
+    token = Cipher(old_key).encrypt(SecretStr("profile-api-key"))
+    assert token is not None
+
+    rotated = Cipher("new-key", previous_keys=[old_key])
+
+    assert rotated.try_decrypt_str(token) == "profile-api-key"
+    new_token = rotated.rotate(token)
+    assert new_token is not None and new_token != token
+    assert Cipher("new-key").try_decrypt_str(new_token) == "profile-api-key"
 
 
 def test_cipher_encrypt_none():

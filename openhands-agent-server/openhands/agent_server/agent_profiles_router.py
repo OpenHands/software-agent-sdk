@@ -184,9 +184,9 @@ def _seed_default_llm_profile(
     ``list()`` membership check — that mismatch would otherwise let ``save()``
     silently clobber it.
     """
-    llm_store = stores.llm_profiles
+    llm_store = stores.llm_profiles.with_cipher(cipher)
     try:
-        llm_store.load(SEED_PROFILE_NAME, cipher=cipher)
+        llm_store.load(SEED_PROFILE_NAME)
         return SEED_PROFILE_NAME
     except FileNotFoundError:
         pass
@@ -213,7 +213,6 @@ def _seed_default_llm_profile(
             SEED_PROFILE_NAME,
             llm,
             include_secrets=True,
-            cipher=cipher,
             max_profiles=MAX_PROFILES,
         )
         logger.info(f"Seeded default LLM profile '{SEED_PROFILE_NAME}'")
@@ -239,7 +238,7 @@ def _ensure_active_profile(stores: ServerStores, cipher: Cipher | None) -> None:
     store = stores.agent_profiles
     settings_store = stores.settings
     with store.lock():
-        settings = settings_store.load() or PersistedSettings()
+        settings = settings_store.load_existing() or PersistedSettings()
         active_id = settings.active_agent_profile_id
         if active_id is not None and store.name_for_id(active_id) is not None:
             return
@@ -313,7 +312,7 @@ def active_agent_profile(
     """Return the active Agent Profile, activating ``default`` when none is."""
     store = stores.agent_profiles
     _ensure_active_profile(stores, cipher)
-    settings = stores.settings.load() or PersistedSettings()
+    settings = stores.settings.load_existing() or PersistedSettings()
     if settings.active_agent_profile_id is None:
         return None
     name = store.name_for_id(settings.active_agent_profile_id)
@@ -335,7 +334,11 @@ def _summary_id_for_name(store: AgentProfileStore, name: str) -> str | None:
     return None
 
 
-@agent_profiles_router.get("", response_model=AgentProfileListResponse)
+@agent_profiles_router.get(
+    "",
+    response_model=AgentProfileListResponse,
+    responses={409: {"description": "settings.json exists but cannot be read"}},
+)
 def list_agent_profiles(
     stores: ServerStores = Depends(get_stores),
     cipher: Cipher | None = Depends(get_cipher),
@@ -346,11 +349,11 @@ def list_agent_profiles(
     activated, and seeded from the current ``agent_settings`` when absent.
     """
     settings_store = stores.settings
-    settings = settings_store.load() or PersistedSettings()
+    settings = settings_store.load_existing() or PersistedSettings()
 
     store = stores.agent_profiles
     _ensure_active_profile(stores, cipher)
-    settings = settings_store.load() or settings
+    settings = settings_store.load_existing() or settings
 
     summaries = store.list_summaries()
 
@@ -412,7 +415,8 @@ def save_agent_profile(
     The path ``name`` is authoritative — it overrides any ``name`` in the body.
     The profile is secret-free at rest (#4017), so no cipher/encryption is
     involved. Returns 409 if creating a new profile would exceed
-    ``MAX_AGENT_PROFILES``.
+    ``MAX_AGENT_PROFILES``, or if ``name`` differs only in case from a stored
+    profile on a case-insensitive filesystem.
     """
     profile = _validate_profile_payload({**body, "name": name})
 
@@ -430,6 +434,8 @@ def save_agent_profile(
             f"Agent profile limit reached ({MAX_AGENT_PROFILES}). "
             "Delete a profile before saving a new one."
         )
+    except FileExistsError as e:
+        raise Conflict(str(e))
 
     logger.info(f"Saved agent profile '{name}'")
     return AgentProfileMutationResponse(
@@ -437,7 +443,11 @@ def save_agent_profile(
     )
 
 
-@agent_profiles_router.delete("/{name}", response_model=AgentProfileMutationResponse)
+@agent_profiles_router.delete(
+    "/{name}",
+    response_model=AgentProfileMutationResponse,
+    responses={409: {"description": "settings.json exists but cannot be read"}},
+)
 def delete_agent_profile(
     name: ProfileName,
     stores: ServerStores = Depends(get_stores),
@@ -454,29 +464,41 @@ def delete_agent_profile(
     store = stores.agent_profiles
     deleted_id = _summary_id_for_name(store, name)
 
+    settings_store = stores.settings
+    if deleted_id is not None:
+        # Read before deleting so corrupt settings fail the request while the
+        # profile still exists, instead of after the deletion already happened.
+        settings_store.load_existing()
+
     store.delete(name)
 
-    if deleted_id is not None:
-        settings_store = stores.settings
-        settings = settings_store.load() or PersistedSettings()
-        if settings.active_agent_profile_id == deleted_id:
+    settings = settings_store.load_existing() if deleted_id is not None else None
+    if settings is not None and settings.active_agent_profile_id == deleted_id:
+        cleared = False
 
-            def clear_pointer_and_reset_settings(
-                s: PersistedSettings,
-            ) -> PersistedSettings:
-                s.active_agent_profile_id = None
-                prior_kind = s.agent_settings.agent_kind
-                if prior_kind != "openhands":
-                    s.agent_settings = apply_agent_settings_diff(
-                        s.agent_settings, {"agent_kind": "openhands"}
-                    )
-                    logger.info(
-                        f"Reset agent_settings to default "
-                        f"(agent_settings was agent_kind='{prior_kind}')"
-                    )
+        def clear_pointer_and_reset_settings(
+            s: PersistedSettings,
+        ) -> PersistedSettings:
+            nonlocal cleared
+            # Re-check under the settings lock: another request may have moved
+            # the pointer since the read above.
+            if s.active_agent_profile_id != deleted_id:
                 return s
+            cleared = True
+            s.active_agent_profile_id = None
+            prior_kind = s.agent_settings.agent_kind
+            if prior_kind != "openhands":
+                s.agent_settings = apply_agent_settings_diff(
+                    s.agent_settings, {"agent_kind": "openhands"}
+                )
+                logger.info(
+                    f"Reset agent_settings to default "
+                    f"(agent_settings was agent_kind='{prior_kind}')"
+                )
+            return s
 
-            settings_store.update(clear_pointer_and_reset_settings)
+        settings_store.update(clear_pointer_and_reset_settings)
+        if cleared:
             logger.info(f"Cleared active pointer for deleted profile '{name}'")
             _ensure_active_profile(stores, cipher)
 
@@ -560,6 +582,7 @@ def activate_agent_profile(
 @agent_profiles_router.post(
     "/{name}/materialize",
     response_model=AgentProfileDiagnostics,
+    responses={409: {"description": "settings.json exists but cannot be read"}},
 )
 async def materialize_agent_profile(
     name: ProfileName,
@@ -574,7 +597,8 @@ async def materialize_agent_profile(
     editor can preview before saving), with the same resolve and finalize as a
     launch, against the runtime this server launches into. Dangling references
     are reported in the body (valid=False) rather than raising — the only error
-    statuses are 404 (unknown stored profile) and 422 (invalid draft).
+    statuses are 404 (unknown stored profile), 409 (settings.json exists but
+    cannot be read) and 422 (invalid draft).
     resolved_settings is redacted (no raw secrets).
     """
     if body is not None and body.profile is not None:
@@ -587,12 +611,14 @@ async def materialize_agent_profile(
         except FileNotFoundError:
             raise NotFound(f"Agent profile '{name}' not found")
 
-    settings = await run_store(stores.settings.load) or PersistedSettings()
+    settings = await run_store(stores.settings.load_existing) or PersistedSettings()
     context = settings.agent_settings.agent_context
     return await asyncio.to_thread(
         lambda: preview_launch(
             profile,
-            server_launch_stores(settings, stores, cipher),
+            server_launch_stores(
+                settings, stores, cipher, config.registered_marketplaces
+            ),
             target_launch_runtime(config),
             load_memory=context is not None and context.load_memory,
             check_usable=can_probe_tools(config),

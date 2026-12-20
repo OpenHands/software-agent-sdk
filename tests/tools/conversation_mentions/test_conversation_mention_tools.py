@@ -9,6 +9,7 @@ import pytest
 from openhands.sdk.event import ActionEvent, MessageEvent
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.tool.builtins.finish import FinishAction
+from openhands.sdk.utils.internal_credential import is_internal_credential
 from openhands.tools.conversation_mentions import (
     FindConversationsAction,
     FindConversationsTool,
@@ -187,6 +188,10 @@ def test_read_gives_messages_and_finish_oldest_first():
     assert result.text.startswith(
         f"Latest 4 messages of [Fix Safari export](conversation:{cid.hex}) (idle)"
     )
+    assert (
+        f"look the conversation up by its id, {cid.hex}, on this server"
+        in (result.text.split("\n\n", 1)[0])
+    )
     body = result.text.split("\n\n", 1)[1].split("\n\n")
     assert body == [
         "[the user] The export button does nothing on Safari.",
@@ -269,9 +274,21 @@ def test_tools_are_read_only_and_carry_the_mention_guidance():
         assert tool.annotations is not None
         assert tool.annotations.readOnlyHint
         assert tool.prompt_guidance == CONVERSATION_MENTIONS_GUIDANCE
-        assert not tool_class.user_selectable
     assert FindConversationsTool.name == "find_conversations"
     assert ReadConversationTool.name == "read_conversation"
+
+
+def test_users_pick_the_tools_for_an_agent_profile():
+    """Selectable in the catalog, but not in the standard set: off by default."""
+    from openhands.sdk.tool.registry import list_tool_catalog
+
+    catalog = {entry.name: entry for entry in list_tool_catalog(check_usable=False)}
+
+    for name in ("find_conversations", "read_conversation"):
+        entry = catalog[name]
+        assert entry.user_selectable
+        assert entry.description
+        assert not entry.in_default_set
 
 
 def test_tools_call_the_server_like_start_child_conversation(monkeypatch):
@@ -288,7 +305,7 @@ def test_tools_call_the_server_like_start_child_conversation(monkeypatch):
     executor(FindConversationsAction())
 
     assert str(seen[0].url).startswith("http://internal:9000/api/conversations/search")
-    assert seen[0].headers["X-Session-API-Key"] == "qa-key"
+    assert is_internal_credential(seen[0].headers["X-Session-API-Key"])
 
 
 def test_a_slow_server_reads_as_a_timeout():
@@ -303,3 +320,27 @@ def test_a_slow_server_reads_as_a_timeout():
 
     assert result.is_error
     assert "did not answer within 3 seconds" in result.text
+
+
+def test_the_tools_do_not_depend_on_projects():
+    """Mentions work for every user: nothing here loads Projects code."""
+    import subprocess
+    import sys
+
+    loaded = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, openhands.tools.conversation_mentions.impl; "
+            "print('\\n'.join(sys.modules))",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+
+    assert not [
+        name
+        for name in loaded
+        if name.startswith(("openhands.tools.project", "openhands.agent_server"))
+    ]

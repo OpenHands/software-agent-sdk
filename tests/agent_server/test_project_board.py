@@ -50,6 +50,7 @@ from openhands.sdk.event import (
     Event,
     MessageEvent,
     ObservationEvent,
+    ReactionEvent,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import FULL_STATE_KEY
@@ -641,6 +642,56 @@ async def test_the_users_messages_are_passed_on_in_order():
 
 
 @pytest.mark.asyncio
+async def test_the_users_reactions_are_passed_on_and_leave_the_turn_alone():
+    store = _Tags({"project": "p1", "turn": "asking", "ask": "Ship it?"})
+    calls: list[tuple] = []
+
+    async def on_user_reaction(project, text):
+        calls.append(("reaction", project, text))
+
+    async def on_finished(*args):
+        calls.append(("finished", *args))
+
+    subscriber = ConversationOutcomeSubscriber(
+        conversation_id=uuid4(),
+        tags=lambda: store.tags,
+        set_tag=store.set_tag,
+        on_finished=on_finished,
+        on_user_reaction=on_user_reaction,
+    )
+    asked = _message("agent", "Ship it?")
+
+    await _feed(
+        subscriber,
+        ReactionEvent(
+            target_event_id=asked.id,
+            emoji="+1",
+            target_text_ending="Ship it?",
+        ),
+        ReactionEvent(
+            target_event_id=asked.id,
+            emoji="+1",
+            removed=True,
+        ),
+        ReactionEvent(source="agent", target_event_id=asked.id, emoji="eyes"),
+    )
+
+    assert calls == [
+        (
+            "reaction",
+            "p1",
+            "[The user reacted \N{THUMBS UP SIGN} to this message:]\nShip it?",
+        ),
+        (
+            "reaction",
+            "p1",
+            "[The user took back the \N{THUMBS UP SIGN} reaction on a message.]",
+        ),
+    ]
+    assert store.tags == {"project": "p1", "turn": "asking", "ask": "Ship it?"}
+
+
+@pytest.mark.asyncio
 async def test_an_awareness_copy_neither_reopens_nor_starts_a_turn():
     store = _Tags({"project": "p1", "turn": "asking", "ask": "Ship it?"})
     finished: list = []
@@ -895,6 +946,43 @@ async def test_the_turn_shows_while_the_judge_thinks():
         "turn": "asking",
         "ask": "Tell me which you prefer.",
     }
+
+
+@pytest.mark.asyncio
+async def test_closing_stops_a_judge_still_thinking():
+    """A judge waiting on its LLM at shutdown is cancelled, not left running."""
+    store = _Tags({"project": "p1"})
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def hanging_judge(state: ResolutionState) -> ResolutionVerdict | None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return None
+
+    subscriber = ConversationOutcomeSubscriber(
+        conversation_id=uuid4(),
+        tags=lambda: store.tags,
+        set_tag=store.set_tag,
+        judge=hanging_judge,
+    )
+    for event in (
+        _message("user", "Fix the typo"),
+        _status("running"),
+        _message("agent", "Fixed."),
+        _status("finished"),
+    ):
+        await subscriber(event)
+    await asyncio.wait_for(started.wait(), 1)
+
+    await asyncio.wait_for(subscriber.close(), 1)
+
+    assert cancelled.is_set()
+    assert store.tags == {"project": "p1", "turn": "finished"}
 
 
 @pytest.mark.asyncio
