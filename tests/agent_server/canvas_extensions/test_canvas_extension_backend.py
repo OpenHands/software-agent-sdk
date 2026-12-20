@@ -39,6 +39,7 @@ from openhands.agent_server.canvas_extensions.manifest import (
 )
 from openhands.agent_server.canvas_extensions_router import canvas_extensions_router
 from openhands.agent_server.persistence.store import FileSecretsStore
+from openhands.sdk.extensions.installation import InstallationManager
 
 from .conftest import write_extension
 
@@ -142,6 +143,62 @@ requires_linux_backend = pytest.mark.skipif(
     CanvasExtensionBackendManager.current_platform() is None,
     reason="backend artifact fixture requires a supported Unix platform",
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["status", "prepare", "start", "grant", "enable"])
+async def test_canvas_metadata_reads_allow_loop_progress(
+    tmp_path: Path, monkeypatch, operation: str
+):
+    name = "my-extension"
+    installed = tmp_path / "installed"
+    monkeypatch.setattr(
+        "openhands.agent_server.canvas_extensions.installed.get_installed_canvas_extensions_dir",
+        lambda: installed,
+    )
+    source = _write_backend_extension(tmp_path / "source" / name)
+    install_canvas_extension(str(source), installed_dir=installed)
+    manager = CanvasExtensionBackendManager(installed, tmp_path / "state")
+    monkeypatch.setattr(manager, "current_platform", lambda: "linux-amd64")
+    revision = manager.revision(name)
+    assert revision
+    loop = asyncio.get_running_loop()
+    get = InstallationManager.get
+    read_started = threading.Event()
+
+    def read_with_retry(self, name):
+        # Simulate a blocked metadata read that can retry only after a loop tick.
+        heartbeat = threading.Event()
+        loop.call_soon_threadsafe(heartbeat.set)
+        read_started.set()
+        assert heartbeat.wait(timeout=2), "installation metadata blocked the event loop"
+        return get(self, name)
+
+    monkeypatch.setattr(InstallationManager, "get", read_with_retry)
+    if operation == "status":
+        assert (await manager.status(name)).revision == revision
+    elif operation == "prepare":
+        assert (await manager.prepare(name, revision)).prepared_revision == revision
+    elif operation == "start":
+        with pytest.raises(RuntimeError, match="must be prepared"):
+            await manager.start(name, revision)
+    elif operation == "grant":
+        grant = BackendSecretGrantRequest(revision=revision, secret_refs=[])
+        assert (await manager.grant_secrets(name, grant)).revision == revision
+    else:
+        app = FastAPI()
+        add_domain_error_handler(app)
+        app.state.canvas_extension_backend_manager = manager
+        app.include_router(canvas_extensions_router, prefix="/api")
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.patch(
+                f"/api/canvas-extensions/installed/{name}",
+                json={"enabled": True, "revision": "stale"},
+            )
+            assert response.status_code == 409
+    assert read_started.is_set()
 
 
 @pytest.mark.asyncio

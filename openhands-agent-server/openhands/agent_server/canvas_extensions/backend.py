@@ -290,11 +290,11 @@ class CanvasExtensionBackendManager:
         self, name: str, grant: BackendSecretGrantRequest
     ) -> BackendStatus:
         async with self._lock(name):
-            manifest = self._manifest(name)
+            manifest = await asyncio.to_thread(self._manifest, name)
             if (
                 not manifest
                 or not manifest.backend
-                or grant.revision != self.revision(name)
+                or grant.revision != await asyncio.to_thread(self.revision, name)
                 or len(grant.secret_refs) != len(set(grant.secret_refs))
                 or sorted(grant.secret_refs) != sorted(manifest.backend.secret_refs)
             ):
@@ -307,7 +307,7 @@ class CanvasExtensionBackendManager:
             temporary.write_text(grant.model_dump_json())
             temporary.chmod(0o600)
             os.replace(temporary, destination)
-            return self._status_unlocked(name)
+            return await self._status_unlocked(name)
 
     async def revoke_secrets(self, name: str) -> BackendStatus:
         async with self._lock(name):
@@ -321,7 +321,7 @@ class CanvasExtensionBackendManager:
                 await self._terminate_runtime(runtime)
                 runtime.state = "stopped"
                 runtime.detail = None
-            return self._status_unlocked(name)
+            return await self._status_unlocked(name)
 
     def invalidate_approval(self, name: str) -> None:
         self._approval_path(name).unlink(missing_ok=True)
@@ -522,21 +522,21 @@ class CanvasExtensionBackendManager:
 
     async def prepare(self, name: str, revision: str) -> BackendStatus:
         async with self._lock(name):
-            status = self._status_unlocked(name)
+            status = await self._status_unlocked(name)
             if status.state in {"missing", "unsupported"}:
                 return status
-            current_revision = self.revision(name)
+            current_revision = await asyncio.to_thread(self.revision, name)
             if revision != current_revision:
                 raise ValueError("approval revision does not match installed revision")
-            prepared = self._read_prepared(name)
+            prepared = await asyncio.to_thread(self._read_prepared, name)
             if (
                 prepared is not None
                 and prepared.revision == revision
                 and await asyncio.to_thread(Path(prepared.artifact_dir).is_dir)
             ):
-                return self._status_unlocked(name)
+                return await self._status_unlocked(name)
 
-            parts = self._backend_parts(name)
+            parts = await asyncio.to_thread(self._backend_parts, name)
             assert parts is not None
             _, artifact, current_platform = parts
             package_root = self.installed_dir / name
@@ -596,13 +596,25 @@ class CanvasExtensionBackendManager:
                     artifact_dir=str(artifact_dir),
                 ),
             )
-            return self._status_unlocked(name)
+            return await self._status_unlocked(name)
 
-    def _status_unlocked(self, name: str) -> BackendStatus:
+    def _read_status_metadata(
+        self, name: str
+    ) -> tuple[
+        str | None, CanvasExtensionManifest | None, _PreparedState | None, bool, bool
+    ]:
+        # Batch disk reads in one worker. Runtime and process state stay on the loop.
         revision = self.revision(name)
         manifest = self._manifest(name)
-        runtime = self._runtimes.get(name)
         prepared = self._read_prepared(name)
+        supported = bool(manifest and manifest.backend and self._backend_parts(name))
+        return revision, manifest, prepared, supported, self._grant_valid(name)
+
+    async def _status_unlocked(self, name: str) -> BackendStatus:
+        revision, manifest, prepared, supported, granted = await asyncio.to_thread(
+            self._read_status_metadata, name
+        )
+        runtime = self._runtimes.get(name)
         prepared_revision = prepared.revision if prepared else None
         if manifest is None:
             state: BackendState = "missing"
@@ -610,7 +622,7 @@ class CanvasExtensionBackendManager:
         elif manifest.backend is None:
             state = "unsupported"
             detail = "Canvas App does not declare a backend"
-        elif self._backend_parts(name) is None:
+        elif not supported:
             state = "unsupported"
             detail = "Canvas App backend does not support this platform"
         elif runtime is not None and runtime.state in {
@@ -631,7 +643,7 @@ class CanvasExtensionBackendManager:
             secret_refs=manifest.backend.secret_refs
             if manifest and manifest.backend
             else [],
-            secret_grant_revision=revision if self._grant_valid(name) else None,
+            secret_grant_revision=revision if granted else None,
             pid=(
                 runtime.process.pid
                 if runtime and runtime.process and runtime.process.returncode is None
@@ -651,7 +663,11 @@ class CanvasExtensionBackendManager:
 
     async def _refresh_unlocked(self, name: str) -> BackendStatus:
         runtime = self._runtimes.get(name)
-        if runtime and runtime.process and runtime.revision != self.revision(name):
+        if (
+            runtime
+            and runtime.process
+            and runtime.revision != await asyncio.to_thread(self.revision, name)
+        ):
             runtime.stop_requested.set()
             if runtime.start_task:
                 runtime.start_task.cancel()
@@ -677,12 +693,12 @@ class CanvasExtensionBackendManager:
                 )
             )
         ):
-            manifest = self._manifest(name)
+            manifest = await asyncio.to_thread(self._manifest, name)
             if manifest is None or manifest.backend is None:
                 # The on-disk manifest no longer validates (or stopped
                 # declaring a backend); report that instead of tracing back
                 # an AssertionError once `_probe` dereferences it.
-                return self._status_unlocked(name)
+                return await self._status_unlocked(name)
             probe_url = f"http://127.0.0.1:{runtime.port}{manifest.backend.health.path}"
             if await asyncio.to_thread(self._probe, probe_url):
                 runtime.state = "ready"
@@ -690,7 +706,7 @@ class CanvasExtensionBackendManager:
             else:
                 runtime.state = "unhealthy"
                 runtime.detail = _PROBE_FAILED_DETAIL
-        return self._status_unlocked(name)
+        return await self._status_unlocked(name)
 
     @staticmethod
     def _allocate_port() -> int:
@@ -848,14 +864,14 @@ class CanvasExtensionBackendManager:
             current = await self._refresh_unlocked(name)
             if current.state in {"missing", "unsupported"}:
                 return current
-            if revision != self.revision(name):
+            if revision != await asyncio.to_thread(self.revision, name):
                 raise ValueError("approval revision does not match installed revision")
-            manifest = self._manifest(name)
+            manifest = await asyncio.to_thread(self._manifest, name)
             if (
                 manifest
                 and manifest.backend
                 and manifest.backend.secret_refs
-                and not self._grant_valid(name)
+                and not await asyncio.to_thread(self._grant_valid, name)
             ):
                 raise ValueError(
                     "Backend secrets require an exact revision-bound grant"
@@ -870,18 +886,18 @@ class CanvasExtensionBackendManager:
                 if task is None:
                     return await self._refresh_unlocked(name)
             else:
-                if revision != self.revision(name):
+                if revision != await asyncio.to_thread(self.revision, name):
                     raise ValueError(
                         "approval revision does not match installed revision"
                     )
-                prepared = self._read_prepared(name)
+                prepared = await asyncio.to_thread(self._read_prepared, name)
                 if prepared is None or prepared.revision != revision:
                     raise RuntimeError("backend revision must be prepared before start")
                 artifact_dir = Path(prepared.artifact_dir)
                 if not await asyncio.to_thread(artifact_dir.is_dir):
                     raise RuntimeError("prepared backend artifact is missing")
 
-                parts = self._backend_parts(name)
+                parts = await asyncio.to_thread(self._backend_parts, name)
                 assert parts is not None
                 backend, artifact, current_platform = parts
                 expected_artifact_dir = await asyncio.to_thread(
@@ -994,7 +1010,7 @@ class CanvasExtensionBackendManager:
                             value, REDACTED_SECRET_VALUE
                         )
                     await self._terminate_runtime(runtime)
-                    return self._status_unlocked(name)
+                    return await self._status_unlocked(name)
                 runtime.drain_tasks = [
                     asyncio.create_task(
                         self._drain(runtime, runtime.process.stdout, b"[stdout] ")
@@ -1018,7 +1034,7 @@ class CanvasExtensionBackendManager:
                 runtime.start_task = None
             if runtime.state == "unhealthy":
                 await self._terminate_runtime(runtime)
-            return self._status_unlocked(name)
+            return await self._status_unlocked(name)
 
     async def _watch_windows_exit(
         self, name: str, runtime: _Runtime, process: asyncio.subprocess.Process
@@ -1234,7 +1250,7 @@ class CanvasExtensionBackendManager:
                 await self._terminate_runtime(runtime)
                 runtime.state = "stopped"
                 runtime.detail = None
-            status = self._status_unlocked(name)
+            status = await self._status_unlocked(name)
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
         return status
@@ -1260,7 +1276,7 @@ class CanvasExtensionBackendManager:
             ):
                 raise RuntimeError("stop the backend before deleting its data")
             shutil.rmtree(self.data_dir / name, ignore_errors=True)
-            return self._status_unlocked(name)
+            return await self._status_unlocked(name)
 
     def ready_endpoint(self, name: str) -> tuple[str, int] | None:
         """Internal registry boundary for the future authenticated router."""
