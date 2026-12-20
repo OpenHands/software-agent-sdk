@@ -440,7 +440,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         ge=0,
         description=(
             "HTTP and hard per-attempt timeout in seconds. Default is 300s "
-            "(5 minutes). Set to None to disable the hard timeout."
+            "(5 minutes). Set to None or 0 to disable the hard timeout."
         ),
         json_schema_extra=field_meta(),
     )
@@ -449,7 +449,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         ge=0,
         description=(
             "Maximum seconds between chunks in an asynchronous streaming "
-            "response. Default is 300s (5 minutes); set to None to disable."
+            "response. Default is 300s (5 minutes); set to None or 0 to disable."
         ),
         json_schema_extra=field_meta(),
     )
@@ -1295,7 +1295,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             retry_max_wait=self.retry_max_wait,
             retry_multiplier=self.retry_multiplier,
             retry_listener=self._retry_listener_fn,
-            timeout=self.timeout,
+            timeout=self.timeout or None,
         )
 
     def _timeout_error(self, detail: str, seconds: float) -> LiteLLMTimeout:
@@ -1312,16 +1312,17 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             function: Callable[..., Awaitable[_T]],
         ) -> Callable[..., Awaitable[_T]]:
             async def wrapped(*args: Any, **kwargs: Any) -> _T:
-                if self.timeout is None:
+                timeout = self.timeout
+                if not timeout:
                     return await function(*args, **kwargs)
-                timeout_context = asyncio.timeout(self.timeout)
+                timeout_context = asyncio.timeout(timeout)
                 try:
                     async with timeout_context:
                         return await function(*args, **kwargs)
                 except TimeoutError as error:
                     if not timeout_context.expired():
                         raise
-                    raise self._timeout_error("hard timeout", self.timeout) from error
+                    raise self._timeout_error("hard timeout", timeout) from error
 
             return wrapped
 
@@ -1355,7 +1356,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         iterator = aiter(stream)
         while True:
             try:
-                if timeout is None:
+                if not timeout:
                     item = await anext(iterator)
                 else:
                     item = await self._anext_with_idle_timeout(iterator, timeout)
@@ -1474,7 +1475,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             "tools": resp_tools,
             "api_base": provider_info.api_base,
             "api_version": self.api_version,
-            "timeout": self.timeout,
+            "timeout": self.timeout or None,
             "drop_params": self.drop_params,
             "seed": self.seed,
             **self._aws_kwargs(),
@@ -2921,7 +2922,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             **provider_info.as_litellm_call_kwargs(api_key=api_key_value),
             "api_base": provider_info.api_base,
             "api_version": self.api_version,
-            "timeout": self.timeout,
+            "timeout": self.timeout or None,
             "drop_params": self.drop_params,
             "seed": self.seed,
             "messages": messages,
@@ -2966,7 +2967,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         with image_delivery_client(
             provider.name if provider else None,
             messages,
-            self.timeout,
+            self.timeout or None,
             asynchronous=False,
         ) as guarded:
             params = record_request(
@@ -3013,7 +3014,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         with image_delivery_client(
             provider.name if provider else None,
             messages,
-            self.timeout,
+            self.timeout or None,
             asynchronous=True,
         ) as guarded:
             try:
