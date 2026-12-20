@@ -176,6 +176,7 @@ async def test_every_feature_is_listed_and_off(client):
         ("ask_user", False),
         ("message_edits", False),
         ("factories", False),
+        ("factory_dashboards", False),
         ("projects", False),
         ("inbox", False),
         ("marketplace", False),
@@ -203,6 +204,7 @@ def test_feature_tools_follow_the_flags():
     ]
     # A client-only feature gives the agent nothing.
     assert experimental_feature_tools({"factories": True}) == []
+    assert experimental_feature_tools({"factory_dashboards": True}) == []
     assert experimental_feature_tools({"marketplace": True}) == []
     assert experimental_feature_tools({"inbox": True}) == []
 

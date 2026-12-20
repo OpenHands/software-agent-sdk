@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Report whether the TypeScript client's pinned Agent Server is released yet.
+"""Choose the Agent Server contract for TypeScript client CI.
 
-A release PR pins the client to the version it is about to publish, so that
-release's openapi.json and image only exist after the PR merges. CI uses these
-outputs to read the contract from the branch's own source in that window.
+PRs and pushes to main check the same source contract when versions match.
+The version stays at the last release while new API changes land. Other
+events use the pinned release unless it has yet to be published.
 """
 
 from __future__ import annotations
@@ -63,9 +63,10 @@ def contract_published(version: str) -> bool:
 def resolve(client_root: Path, pyproject: Path) -> dict[str, str]:
     pinned = pinned_version(client_root)
     pinned_is_source = pinned == source_version(pyproject)
-    is_pull_request = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    is_main_push = event == "push" and os.environ.get("GITHUB_REF") == "refs/heads/main"
     use_source = pinned_is_source and (
-        is_pull_request or not contract_published(pinned)
+        event == "pull_request" or is_main_push or not contract_published(pinned)
     )
     return {
         "pinned_version": pinned,
