@@ -84,6 +84,18 @@ Preconditions:
   control-sdk exec --expect-exit 1 -- test -L QA_CLAUDE.md
   ```
   Expected: like `rm` or `git rm`, the delete removes the link and leaves `QA_AGENTS.md` with its content. Known failure (reproduced 2026-12-06, [#7312](https://github.com/OpenHands/software-agent-sdk/issues/7312)): the tool answers `Done!` but `QA_AGENTS.md` is gone (`cat` fails: No such file or directory) and `QA_CLAUDE.md` is left as a dangling link: `ApplyPatchExecutor.remove_file` unlinks `_resolve_path(path)`, which follows the link to its target. Fix proposed in [#7314](https://github.com/OpenHands/software-agent-sdk/pull/7314).
+- **apply_patch on the Responses API (`S14.apply-patch`).** `programs/S14/apply_patch_responses.py`: a real `LLM(model="openai/gpt-5.1", api_mode="responses")` against `programs/S02/fake_provider.py`, which answers `/v1/responses` with one `apply_patch` call adding `hello.txt` and then `finish`; the agent has `terminal` and `apply_patch`. Once as `Agent(...)` and once with `include_action_summary=False, include_security_risk_prediction=False` (`S17.schema-opt-out`).
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S14/apply_patch_responses \
+    --check default.path eq /v1/responses --check default.status eq finished --check default.error eq null \
+    --check default.apply_patch_properties eq '["patch"]' --check default.terminal_properties contains summary \
+    --check default.hello eq "patched in" \
+    --check off.status eq finished --check off.error eq null \
+    --check off.apply_patch_properties eq '["patch"]' --check off.terminal_properties not-contains summary \
+    --check off.terminal_properties not-contains security_risk --check off.hello eq "patched in"
+  ```
+  On the Responses API `apply_patch` is sent as a minimal function with only `patch` (the provider knows the tool), with or without the injected fields, which the other tools carry or drop as the agent says; the patch lands either way.
 - **The terminal on the subprocess backend (`S14.terminal-exec`, `S14.terminal-backend-select`, `S14.terminal-interactive`, `S14.terminal-timeout`, `S14.terminal-reset`, `S14.terminal-env`, `S14.terminal-output-truncation`, `S14.terminal-metadata`, `S14.terminal-input-encoding`, `S14.terminal-secret-masking`, `S14.terminal-cleanup`).** A program configures `Tool(name="terminal", params={"terminal_type": "subprocess", "shell_path": ..., "no_change_timeout_seconds": 3, "env": {...}})`, registers a conversation secret, and a scripted agent runs 28 terminal calls: `cd` and `export` that persist, the terminal's size, a failing command, two commands at once, a 400-line heredoc, a background HTTP server, a prompt answered with `is_input`, an idle command continued with `""` and stopped with `C-c`, a hard `timeout`, a timeout above the `OH_RUNTIME_IDLE_TIMEOUT_SECONDS` cap, 40,000 characters of output, a DSR query, a fake PS1 marker, a list literal, a secret, a reset, and three calls in one response; then it closes the conversation.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)

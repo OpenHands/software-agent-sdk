@@ -93,7 +93,8 @@ Routes: `POST /api/conversations/{conversation_id}/switch_profile`,
 - `F09.model-router-before-first-run`: a route added and pinned before the conversation's first message serves the first run, and that run's tokens are recorded under the route's `usage_id` `profile:deepseek-flash`.
 - `F09.model-router-restart`: after a restart the routes and the pinned selection are still in place and the selection can be changed again; conversations whose router a switch replaced stay plain.
 - `F09.acp-delete-teardown`: deleting an ACP conversation whose session is live ends the ACP server subprocess and every process it spawned (its whole process group), not only the process the server launched.
-- `F09.acp-resume-failure`: after a restart, when the ACP server refuses `session/load` for the saved session, the run ends in `error` with an `ACPInitError` `ConversationErrorEvent` saying `No new session was started`, `agent_state.acp_session_id` keeps the saved id and no `session/new` is sent; once the provider loads it again, the next run resumes that same session.
+- `F09.acp-resume-failure`: after a restart, when the ACP server refuses `session/load` for the saved session, the run ends in `error` with exactly one `ConversationErrorEvent`, `ACPInitError` saying `No new session was started`, `agent_state.acp_session_id` keeps the saved id and no `session/new` is sent; once the provider loads it again, the next run resumes that same session.
+- `F09.acp-startup-failure`: an ACP command that cannot be spawned ends the run in `error` with exactly one `ConversationErrorEvent`, `ACPSpawnError`; an ACP server that never answers `initialize` is relaunched once with a fresh subprocess, and after twice `acp_startup_timeout` the run ends in `error` with exactly one `ACPStartupTimeout` event whose detail names the stage and server (`ACP startup timed out after 3s during initialize (server: custom)`). Same promise: `S21.init-state` (the SDK emits one classified event; the server adds no generic one).
 
 ## How to get to it (agent POV)
 
@@ -1627,7 +1628,8 @@ Preconditions:
     --check agent_state.acp_session_id eq sess-1 --save F09.acp-resume-failure/refused
   control-agent-server conversation events "$RS" --kinds ConversationErrorEvent --contains 'No new session was started' \
     --expect-kind ConversationErrorEvent --full --save F09.acp-resume-failure/error-events
-  control-agent-server conversation events "$RS" --kinds ConversationErrorEvent --contains ACPInitError --expect-min 1
+  control-agent-server conversation events "$RS" --kinds ConversationErrorEvent --expect-count 1
+  control-agent-server conversation events "$RS" --kinds ConversationErrorEvent --contains ACPInitError --expect-count 1
   test "$(grep -c '^session/load$' "$FA/rs/calls")" = 1
   test "$(grep -c '^session/new$' "$FA/rs/calls")" = 1
   rm "$FA/rs/fail-load"
@@ -1639,9 +1641,10 @@ Preconditions:
   control-agent-server conversation events "$RS" --kinds MessageEvent --contains sess-2 --expect-count 0
   ```
   The restart ends the first ACP server and its child. The refused load
-  ends the run in `error` with two
-  `ConversationErrorEvent`s (`ACPInitError` from the agent and the run's
-  `RequestError`), whose detail reads `Could not resume the existing ACP
+  ends the run in `error` with one
+  `ConversationErrorEvent`, `ACPInitError` from the agent (the run adds no
+  generic backstop error when the agent already reported one), whose detail
+  reads `Could not resume the existing ACP
   session, so the agent would not see the earlier conversation. No new
   session was started. ... Provider error: [-32603] Internal error:
   {"reason": "session store locked"}` (the session id, if a provider echoes
@@ -1649,6 +1652,49 @@ Preconditions:
   the provider saw one `session/load` and no new `session/new`. The next
   message after the provider recovers loads `sess-1` again and the run
   finishes there; no `sess-2` is ever created.
+- **ACP startup failures report once (`F09.acp-startup-failure`).** Two
+  ACP conversations that never get a session: `SP` names a command that
+  does not exist; `ST` runs a stand-in that records every request and
+  answers none, with `acp_startup_timeout` 3.
+  ```sh
+  FS="$AGENT_SERVER_VERIFY_RUN/qa-f09-acp-stall"; mkdir -p "$FS"
+  cat > "$FS/stall.py" <<'PY'
+  import json, sys
+  from pathlib import Path
+  calls = Path(sys.argv[1])
+  for line in sys.stdin:
+      with calls.open("a") as f: f.write(json.loads(line).get("method", "") + "\n")
+  PY
+  SBODY=$(jq -cn '{agent_settings: {agent_kind: "acp", acp_server: "custom", acp_command: ["/nonexistent/qa-f09-acp"]}}')
+  SP=$(control-agent-server conversation start --no-autotitle --body-json "$SBODY" --prompt 'hello' --wait --until finished,error --timeout 120 --print-id)
+  control-agent-server api GET "/api/conversations/$SP" --quiet --check execution_status eq error
+  control-agent-server api GET "/api/conversations/$SP/events/search" --query kind=ConversationErrorEvent \
+    --check items len-eq 1 --check items.0.code eq ACPSpawnError --check items.0.detail contains /nonexistent/qa-f09-acp \
+    --save F09.acp-startup-failure/spawn
+  STBODY=$(jq -cn --arg s "$FS/stall.py" --arg c "$FS/calls" '{agent_settings: {agent_kind: "acp", acp_server: "custom", acp_command: ["python3", $s, $c], acp_startup_timeout: 3}}')
+  T0=$SECONDS
+  ST=$(control-agent-server conversation start --no-autotitle --body-json "$STBODY" --prompt 'hello' --wait --until finished,error --timeout 120 --print-id)
+  ELAPSED=$((SECONDS - T0)); test "$ELAPSED" -ge 6; test "$ELAPSED" -le 60
+  control-agent-server api GET "/api/conversations/$ST" --quiet --check execution_status eq error
+  control-agent-server api GET "/api/conversations/$ST/events/search" --query kind=ConversationErrorEvent \
+    --check items len-eq 1 --check items.0.code eq ACPStartupTimeout \
+    --check items.0.detail contains 'ACP startup timed out after 3s during initialize (server: custom)' \
+    --save F09.acp-startup-failure/timeout
+  test "$(grep -c '^initialize$' "$FS/calls")" = 2
+  test "$(grep -c '^session/new$' "$FS/calls" || true)" = 0
+  ```
+  The missing binary is one `ACPSpawnError` (`[Errno 2] No such file or
+  directory: '/nonexistent/qa-f09-acp'`). The silent server got two
+  `initialize` requests, one per subprocess: the first attempt timed out
+  during `initialize`, the server was relaunched once, and the second
+  attempt timed out too, so the run ended after about 6 s (twice the
+  timeout) with one `ACPStartupTimeout` whose detail reads `ACP startup
+  timed out after 3s during initialize (server: custom) waiting for the ACP
+  server to spawn, authenticate, and create/load a session`. A failure at a
+  later stage (`authenticate`, `session/new`, `session/load`) is not
+  retried. In both cases the agent's own error is the only
+  `ConversationErrorEvent`: the run's generic backstop error is added only
+  when the failed run reported nothing.
 
 ## Gotchas
 
@@ -1757,3 +1803,11 @@ Preconditions:
 - Placeholder conversations (`conversation start --placeholder-agent`) point
   at `http://127.0.0.1:9/v1`, so a run that finishes after a switch proves
   the switched model ran.
+- One ACP startup failure is one `ConversationErrorEvent` with the typed
+  code (`F09.acp-startup-failure`). Agent Canvas shows the banner of the
+  latest error, so its **Update credentials** action for `ACPAuthRequired`
+  works against this server and not against 1.72.0 or older, where a
+  generic `RequestError` followed
+  ([OpenHands/OpenHands#20357](https://github.com/OpenHands/OpenHands/issues/20357)).
+  Canvas's own readiness check before a conversation starts is
+  [OpenHands/OpenHands#18581](https://github.com/OpenHands/OpenHands/issues/18581).
