@@ -2314,6 +2314,36 @@ async def test_tokens_with_no_price_are_flagged_before_grouping(
 
 
 @pytest.mark.asyncio
+async def test_cache_only_usage_without_price_remains_visible(
+    client, service, stores, tmp_path
+):
+    coordinator = await _start(service, tmp_path)
+    project = await _project_led_by(client, stores, service, coordinator)
+    worker = await _start(service, tmp_path)
+    await _join(service, project["id"], worker)
+    await _spend(service, coordinator, agent=_metrics("priced", 0.5, 100, 10))
+    cache_only = Metrics(model_name="cache-only")
+    cache_only.add_token_usage(
+        prompt_tokens=0,
+        completion_tokens=0,
+        cache_read_tokens=5000,
+        cache_write_tokens=0,
+        context_window=128_000,
+        response_id="cache-response",
+    )
+    await _spend(service, worker, agent=cache_only)
+
+    body = (await client.get(f"/api/projects/{project['id']}/usage")).json()
+
+    assert body["total"]["priced"] is False
+    assert body["total"]["accumulated_token_usage"]["cache_read_tokens"] == 5000
+    models = {row["model_name"]: row for row in body["models"]}
+    assert models["cache-only"]["priced"] is False
+    assert models["cache-only"]["accumulated_token_usage"]["cache_read_tokens"] == 5000
+    assert body["conversations"][1]["usage"]["priced"] is False
+
+
+@pytest.mark.asyncio
 async def test_currencies_survive_a_server_restart(client, service, stores, tmp_path):
     """Euros and credits, saved, then read by a new server from disk alone:
     still {EUR: 2, XCR: 3}, never 5 dollars."""
