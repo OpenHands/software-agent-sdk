@@ -95,6 +95,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.flag-off`: turning `projects` off makes every `/api/projects` route 404 `Projects are turned off` at once, without a restart, and writes nothing; the projects on disk and the members' `project` tags stay, and turning it on again serves them (200) at once.
 - `F36.runtime-env`: `OH_RUNTIME_EXPERIMENTAL_FEATURES` replaces the stored switch for the routes: `{"projects": false}` makes them 404 while the stored switch (and the list) says on, `{"projects": true}` serves them while it says off, and an unparsable value counts as every switch off.
 - `F36.flag-off-tools`: while `projects` is off a coordinator's project tool answers `Projects is turned off`, its child is an ordinary child that keeps the `project` tag and wakes no coordinator, and after turning it on again that child is on the board.
+- `F36.docker-runtime-coordinator`: on a server with `OH_CONVERSATION_RUNTIME=docker`, a project's coordinator starts in a conversation container like any other conversation, so with no Docker daemon `POST /api/projects` with `coordinator` answers 502 `Could not create conversation container`, as `POST /api/conversations` does (known bug #7663: the coordinator starts in process with a host `LocalWorkspace`, skipping the Docker router, so the create answers 201 with a host-local coordinator and no runtime manifest).
 - `F36.delete`: `DELETE /api/projects/{id}` removes the record, then the conversations endpoint is 404, and member conversations lose the `project` tag and the board's tags (their other tags stay).
 - `F36.corrupted-file`: an unparsable or future-schema `projects.json` makes reads and writes 409 and is never rewritten.
 - `F36.tool-start-and-list`: a coordinator with `start_child_conversation` and `list_workers` starts a child that joins the project, and its list call reports that child with its attention group. The child's system prompt names the coordinator, and its first message has `sender: "conversation:<coordinator id hex>"`.
@@ -825,6 +826,37 @@ Preconditions:
   stored switch, which `GET /api/settings/experimental` still lists (it
   shows the stored switch, not the host's). Without it, the stored switch
   (on) applies again.
+- **Coordinator in Docker runtime mode (`F36.docker-runtime-coordinator`), known bug #7663.**
+  A second server with `OH_CONVERSATION_RUNTIME=docker` and no Docker
+  daemon, as in `F12.docker-runtime-contract`: every conversation it
+  starts goes to a container, which fails to start (502).
+  Needs: `llm`
+  ```sh
+  DK=$(control-agent-server launch --new --name f36-docker --env OH_CONVERSATION_RUNTIME=docker \
+    --env "DOCKER_HOST=unix://$AGENT_SERVER_VERIFY_RUN/private/no-docker.sock" --print-run)
+  trap 'control-agent-server stop --run "$DK" >/dev/null 2>&1 || true' EXIT
+  control-agent-server api GET /server_info --run "$DK" --auth none --expect 200 --check conversation_runtime eq docker
+  AGENT_SERVER_VERIFY_RUN="$DK" control-agent-server llm preset deepseek
+  control-agent-server api POST /api/agent-profiles/qa-f36-agent --run "$DK" \
+    --json '{"llm_profile_ref": "deepseek-flash", "tools": [{"name": "terminal"}, {"name": "file_editor"}]}' --expect 201
+  control-agent-server api POST "/api/agent-profiles/$(control-agent-server api GET /api/agent-profiles/qa-f36-agent --run "$DK" --field profile.id)/activate" --run "$DK" --expect 200
+  control-agent-server api PATCH /api/settings/experimental/projects --run "$DK" --json '{"enabled": true}' --expect 200
+  mkdir -p "$DK/fixtures/qa-f36-docker"
+  control-agent-server api POST /api/conversations --run "$DK" \
+    --json "{\"workspace\": {\"kind\": \"LocalWorkspace\", \"working_dir\": \"$DK/fixtures/qa-f36-docker\"}, \"agent\": {\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-f36-docker-key\"}, \"tools\": []}}" \
+    --expect 502 --check exception eq '502: Could not create conversation container' --save F36.docker-runtime-coordinator/conversation
+  control-agent-server api POST /api/projects --run "$DK" \
+    --json "{\"name\": \"qa-f36-docker\", \"coordinator\": {\"working_dir\": \"$DK/fixtures/qa-f36-docker\", \"title\": \"qa-f36-docker-cat\"}}" \
+    --expect 502 --check exception eq '502: Could not create conversation container' \
+    --save F36.docker-runtime-coordinator/project # bug: status eq 201 && response.body.coordinator_conversation_id matches '^[0-9a-f]{32}$'
+  control-agent-server stop --run "$DK"
+  ```
+  A plain create goes to the Docker router and fails to start its container
+  (502). A project's coordinator should take the same path. While #7663 is
+  open the create answers 201: the coordinator runs in the host process with
+  a `LocalWorkspace` on the host and no runtime manifest is written, so a
+  `working_dir` the host cannot create (Agent Canvas's "A new folder",
+  `/workspace`) fails with `Permission denied`.
 - **Delete a project (`F36.delete`).**
   Requires: `F36.create`, `F36.coordinator`
   ```sh

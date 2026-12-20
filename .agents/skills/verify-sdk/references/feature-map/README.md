@@ -10,7 +10,7 @@ agent-server map
 and follows its layout. Family IDs here are `Snn`, so they never collide with
 that map's `Fnn`.
 
-Maintenance baseline: main@bd0ca3b994fc672aa272062213d78c5bf0aa3b63 (2026-12-19). The next maintenance pass starts from this commit, a pass proposes the next baseline in its PR, and merging that PR accepts it.
+Maintenance baseline: main@e677905b39d15d3a112caa5f046aa98a39c72a1a (2026-12-20). The next maintenance pass starts from this commit, a pass proposes the next baseline in its PR, and merging that PR accepts it.
 
 The map has **541 sub-features**, **33 of them untested** (no unit or cross
 test exercises the behavior; most of those have an example script).
