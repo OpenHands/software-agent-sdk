@@ -30,6 +30,7 @@ import {
   isAgentServerVersionError,
   isOpenHandsCloudHost,
   LLMMetadataClient,
+  MarketplacesClient,
   MCPClient,
   MetaProfilesClient,
   PluginsClient,
@@ -44,6 +45,7 @@ import {
   ToolClient,
   WorkspacesClient,
 } from '../clients';
+import type { ProjectSpend, ProjectUsage } from '../clients';
 import * as http from 'node:http';
 import { EventEmitter } from 'node:events';
 
@@ -285,6 +287,116 @@ describe('Auxiliary API clients', () => {
       expect(isOpenHandsCloudHost('https://app.all-hands.dev')).toBe(true);
       expect(isOpenHandsCloudHost('https://all-hands.dev.evil.example')).toBe(false);
       expect(new DeviceFlowError('denied', 'access_denied').code).toBe('access_denied');
+    });
+  });
+
+  describe('MarketplacesClient', () => {
+    const jsonResponse = (payload: unknown, status = 200) =>
+      new Response(JSON.stringify(payload), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    it('listMarketplaces returns the sources the server lists', async () => {
+      const sources = [{ name: 'openhands-extensions', scope: 'instance', trusted: true }];
+      global.fetch = vi.fn().mockResolvedValueOnce(jsonResponse(sources)) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com/' });
+      const listed = await client.listMarketplaces();
+
+      const calls = (global.fetch as Mock).mock.calls;
+      expect([calls[0][0], calls[0][1].method]).toEqual([
+        'http://example.com/api/marketplaces',
+        'GET',
+      ]);
+      expect(listed).toEqual(sources);
+    });
+
+    it('getCatalog reads every marketplace, or one by name', async () => {
+      const catalog = { marketplaces: [], entries: [], errors: [] };
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(catalog))
+        .mockResolvedValueOnce(jsonResponse(catalog)) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com/' });
+      await client.getCatalog();
+      await client.getCatalog('acme tools');
+
+      const calls = (global.fetch as Mock).mock.calls;
+      expect(calls[0][0]).toBe('http://example.com/api/marketplaces/catalog');
+      expect(calls[1][0]).toBe(
+        'http://example.com/api/marketplaces/catalog?marketplace=acme+tools'
+      );
+    });
+
+    it('adds, trusts, refreshes and removes a marketplace by name', async () => {
+      const source = { name: 'acme', trusted: true };
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(source, 201))
+        .mockResolvedValueOnce(jsonResponse(source))
+        .mockResolvedValueOnce(jsonResponse(source))
+        .mockResolvedValueOnce(new Response(null, { status: 204 })) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com', apiKey: 'k' });
+      await client.addMarketplace({ source: 'github:acme/tools', trusted: false });
+      await client.updateMarketplace('acme', { trusted: true });
+      await client.refreshMarketplace('acme');
+      await client.removeMarketplace('acme');
+
+      const calls = (global.fetch as Mock).mock.calls.map(([url, init]) => [
+        url,
+        init?.method,
+        init?.body,
+      ]);
+      expect(calls).toEqual([
+        [
+          'http://example.com/api/marketplaces',
+          'POST',
+          JSON.stringify({ source: 'github:acme/tools', trusted: false }),
+        ],
+        ['http://example.com/api/marketplaces/acme', 'PATCH', JSON.stringify({ trusted: true })],
+        ['http://example.com/api/marketplaces/acme/refresh', 'POST', undefined],
+        ['http://example.com/api/marketplaces/acme', 'DELETE', undefined],
+      ]);
+    });
+
+    it('installEntry posts the kind and name to the marketplace', async () => {
+      const installed = { kind: 'skill', skill: { name: 'lint' }, plugin: null, app: null };
+      global.fetch = vi.fn().mockResolvedValue(jsonResponse(installed)) as typeof fetch;
+
+      const client = new MarketplacesClient({ host: 'http://example.com' });
+      const result = await client.installEntry('acme', { kind: 'skill', name: 'lint' });
+
+      expect(result.skill?.name).toBe('lint');
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://example.com/api/marketplaces/acme/install',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ kind: 'skill', name: 'lint' }),
+        })
+      );
+    });
+
+    it('installEntry sends an MCP server with its settings key', async () => {
+      const installed = { kind: 'mcp', skill: null, plugin: null, app: null, settings_key: 'acme' };
+      global.fetch = vi.fn().mockResolvedValue(jsonResponse(installed)) as typeof fetch;
+      const request = {
+        kind: 'mcp' as const,
+        name: 'acme',
+        settings_key: 'acme',
+        mcp_server: { url: 'https://mcp.acme.test' },
+      };
+
+      const client = new MarketplacesClient({ host: 'http://example.com' });
+      const result = await client.installEntry('acme', request);
+
+      expect(result.settings_key).toBe('acme');
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://example.com/api/marketplaces/acme/install',
+        expect.objectContaining({ method: 'POST', body: JSON.stringify(request) })
+      );
     });
   });
 
@@ -2064,6 +2176,27 @@ describe('Auxiliary API clients', () => {
     );
   });
 
+  it('RemoteConversation.switchReasoningEffort POSTs the effort', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    ) as typeof fetch;
+    const agent = new Agent({ llm: { model: 'gpt-4o', api_key: 'k' } });
+    const workspace = new RemoteWorkspace({ host: 'http://example.com', workingDir: '/tmp' });
+    const conversation = new RemoteConversation(agent, workspace, {
+      conversationId: 'conv-123',
+    });
+
+    await conversation.switchReasoningEffort('low');
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      'http://example.com/api/conversations/conv-123/switch_reasoning_effort',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ effort: 'low' }) })
+    );
+  });
+
   it('RemoteConversation.switchAcpModel POSTs the model to the switch_acp_model endpoint', async () => {
     global.fetch = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ success: true }), {
@@ -2398,6 +2531,25 @@ describe('Auxiliary API clients', () => {
     );
   });
 
+  it('ConversationClient.switchReasoningEffort posts null defaults', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    ) as typeof fetch;
+
+    await new ConversationClient({ host: 'http://example.com' }).switchReasoningEffort(
+      'conversation-1',
+      null
+    );
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      'http://example.com/api/conversations/conversation-1/switch_reasoning_effort',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ effort: null }) })
+    );
+  });
+
   it('ConversationClient.switchAcpModel posts the model', async () => {
     global.fetch = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ success: true }), {
@@ -2693,6 +2845,34 @@ describe('Auxiliary API clients', () => {
       updated_at: '2026-11-10T00:00:00Z',
       content: '- a\n',
     };
+    const summary = {
+      project_id: 'p-1',
+      needs_you: 2,
+      working: 1,
+      last_active_at: '2026-11-10T00:00:00Z',
+    };
+    const spend: ProjectSpend = {
+      model_name: 'deepseek',
+      cost: 0.5,
+      currency: 'USD',
+      cost_by_currency: { USD: 0.5 },
+      priced: true,
+      accumulated_token_usage: null,
+    };
+    const usage: ProjectUsage = {
+      project_id: 'p-1',
+      total: spend,
+      complete: true,
+      models: [spend],
+      conversations: [
+        {
+          conversation_id: 'c-1',
+          title: 'Coordinator',
+          coordinator: true,
+          usage: spend,
+        },
+      ],
+    };
     const json = (body: unknown, status = 200) =>
       new Response(JSON.stringify(body), {
         status,
@@ -2717,6 +2897,8 @@ describe('Auxiliary API clients', () => {
       () => json({ files: [memory] }),
       () => json(memory),
       () => json({ deleted: true }),
+      () => json({ summaries: [summary] }),
+      () => json(usage),
     ];
     global.fetch = vi.fn().mockImplementation(() => {
       const next = responses.shift();
@@ -2743,6 +2925,8 @@ describe('Auxiliary API clients', () => {
     await expect(client.listMemory('p-1')).resolves.toEqual([memory]);
     await client.writeMemory('p-1', 'MEMORY.md', '- a\n', { baseRevision: 'r1' });
     await client.deleteMemory('p-1', 'topic.md', { baseRevision: 'r2' });
+    await expect(client.listSummaries()).resolves.toEqual([summary]);
+    await expect(client.getUsage('p-1')).resolves.toEqual(usage);
 
     const calls = (global.fetch as Mock).mock.calls.map(([url, init]) => [
       init.method,
@@ -2764,6 +2948,8 @@ describe('Auxiliary API clients', () => {
       'GET http://example.com/api/projects/p-1/memory',
       'PUT http://example.com/api/projects/p-1/memory/MEMORY.md',
       'DELETE http://example.com/api/projects/p-1/memory/topic.md?base_revision=r2',
+      'GET http://example.com/api/projects/summaries',
+      'GET http://example.com/api/projects/p-1/usage',
     ]);
     expect(JSON.parse(calls[1][2])).toEqual({ name: 'Launch', coordinator: { working_dir: '/w' } });
     expect(calls[9][2]).toBeInstanceOf(FormData);
@@ -3022,6 +3208,8 @@ describe('Auxiliary API clients', () => {
     await client.updateConversation('c1', { title: 'New title' });
     await client.getRuntime('c1');
     await client.reprovisionRuntime('c1');
+    await client.archiveConversation('c1');
+    await client.unarchiveConversation('c1');
 
     expect(global.fetch).toHaveBeenNthCalledWith(
       1,
@@ -3066,6 +3254,16 @@ describe('Auxiliary API clients', () => {
       'http://example.com/api/conversations/c1/runtime/reprovision',
       expect.objectContaining({ method: 'POST', body: JSON.stringify({}) })
     );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      12,
+      'http://example.com/api/conversations/c1/archive',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({}) })
+    );
+    expect(global.fetch).toHaveBeenNthCalledWith(
+      13,
+      'http://example.com/api/conversations/c1/unarchive',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({}) })
+    );
   });
 
   it('ConversationClient wraps SDK v1.23.0 conversation endpoints', async () => {
@@ -3099,7 +3297,7 @@ describe('Auxiliary API clients', () => {
 
     const client = new ConversationClient({ host: 'http://example.com' });
     await expect(
-      client.countConversations({ status: ConversationExecutionStatus.IDLE })
+      client.countConversations({ status: ConversationExecutionStatus.IDLE, archived: true })
     ).resolves.toBe(2);
     await expect(client.searchEvents('c1', { kind: 'MessageEvent', limit: 5 })).resolves.toEqual({
       items: [event],
@@ -3118,7 +3316,7 @@ describe('Auxiliary API clients', () => {
 
     expect(global.fetch).toHaveBeenNthCalledWith(
       1,
-      'http://example.com/api/conversations/count?status=idle',
+      'http://example.com/api/conversations/count?status=idle&archived=true',
       expect.objectContaining({ method: 'GET' })
     );
     expect(global.fetch).toHaveBeenNthCalledWith(

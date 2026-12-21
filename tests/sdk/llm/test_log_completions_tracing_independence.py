@@ -1,7 +1,7 @@
 """Regression tests for independence between local completion-JSON logging
-(``LLM.log_completions`` / ``Telemetry.log_enabled``) and OpenTelemetry span
-content/metrics (gated by whether an exporter is configured, not by
-``log_completions``).
+(``LLM.log_completions_to_file`` / ``Telemetry.completion_logging_enabled``)
+and OpenTelemetry span content/metrics (gated by whether an exporter is
+configured, not by ``log_completions_to_file``).
 
 See PR #6573 discussion: ``log_enabled`` originates from V0's local
 completion-file logging and must not be read as a tracing opt-in/opt-out.
@@ -57,7 +57,7 @@ def _run_completion(monkeypatch, *, log_completions: bool, log_dir: str | None):
     llm = LLM(
         model="openai/gpt-4o-mini",
         api_key="SYNTHETIC_TRANSPORT_CREDENTIAL",
-        log_completions=log_completions,
+        log_completions_to_file=log_completions,
         num_retries=0,
         **kwargs,
     )
@@ -139,7 +139,7 @@ def test_log_completions_default_false_omitted_is_compatible(monkeypatch, tmp_pa
         log_completions_folder=str(tmp_path),
         num_retries=0,
     )
-    assert llm.log_completions is False
+    assert llm.log_completions_to_file is False
     messages = [
         Message(role="system", content=[TextContent(text="SYSTEM_OK")]),
         Message(role="user", content=[TextContent(text="REQUEST_OK")]),

@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field, SecretStr
 
 from openhands.agent_server._secrets_exposure import profile_key_mismatch
-from openhands.agent_server.dependencies import get_cipher, get_llm_profile_store
+from openhands.agent_server.dependencies import get_llm_profile_store
 from openhands.agent_server.errors import error_responses
 from openhands.agent_server.persistence import run_store
 from openhands.agent_server.upstream_models import (
@@ -42,7 +42,6 @@ from openhands.sdk.llm.utils.unverified_models import (
     get_supported_llm_models,
 )
 from openhands.sdk.llm.utils.verified_models import VERIFIED_MODELS
-from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import SecretDecryptionError
 
 
@@ -232,7 +231,6 @@ async def list_upstream_models(
         ),
     ),
     store: LLMProfileStore = Depends(get_llm_profile_store),
-    cipher: Cipher | None = Depends(get_cipher),
 ) -> ModelsResponse:
     """Discover available models from an OpenAI-compatible custom ``base_url``.
 
@@ -255,9 +253,7 @@ async def list_upstream_models(
         if not re.fullmatch(PROFILE_NAME_PATTERN, cleaned_profile_name):
             raise Invalid(f"Invalid profile name '{cleaned_profile_name}'")
         try:
-            llm = await run_store(
-                store.load, cleaned_profile_name, cipher=cipher, strict=True
-            )
+            llm = await run_store(store.load, cleaned_profile_name, strict=True)
         except SecretDecryptionError as exc:
             raise profile_key_mismatch(cleaned_profile_name, exc)
         except FileNotFoundError:
