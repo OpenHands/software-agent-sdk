@@ -317,6 +317,25 @@ class BaseConversation(ABC):
         self, reason: str = "User rejected the action"
     ) -> None: ...
 
+    def respond_to_confirmation(
+        self, accept: bool, reason: str = "User rejected the action"
+    ) -> None:
+        """Answer the tool calls waiting for confirmation with your decision.
+
+        Accepting runs the conversation, as :meth:`run` does, and returns when
+        that run returns. Rejecting gives each waiting call a
+        ``UserRejectObservation`` with ``reason`` and does not run it.
+
+        ``LocalConversation`` and ``RemoteConversation`` also record the
+        decision as a ``ConfirmationDecisionEvent``. It says what you allowed;
+        the calls' observations and errors show what ran. This default, for
+        other subclasses, records nothing.
+        """
+        if accept:
+            self.run()
+        else:
+            self.reject_pending_actions(reason)
+
     @abstractmethod
     def pause(self) -> None: ...
 

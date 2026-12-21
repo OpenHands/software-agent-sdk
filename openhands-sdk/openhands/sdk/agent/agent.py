@@ -65,6 +65,7 @@ from openhands.sdk.llm import (
     ThinkingBlock,
 )
 from openhands.sdk.llm.call_context import llm_call_context_scope
+from openhands.sdk.llm.chat_replay import ChatReplay
 from openhands.sdk.llm.exceptions import (
     FunctionCallValidationError,
     LLMContentPolicyViolationError,
@@ -581,6 +582,19 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             "template receives it as the `persona` kwarg."
         ),
     )
+    include_security_risk_prediction: bool = Field(
+        default=True,
+        description=(
+            "Whether to inject the `security_risk` field into non-read-only tool "
+            "schemas and include security risk assessment prompt guidance."
+        ),
+    )
+    include_action_summary: bool = Field(
+        default=True,
+        description=(
+            "Whether to inject the SDK `summary` metadata field into tool schemas."
+        ),
+    )
     _parallel_executor: ParallelToolExecutor = PrivateAttr(
         default_factory=ParallelToolExecutor
     )
@@ -600,7 +614,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
     @model_validator(mode="before")
     @classmethod
     def _add_security_prompt_as_default(cls, data):
-        """Ensure llm_security_analyzer=True is always set before initialization."""
+        """Ensure llm_security_analyzer matches include_security_risk_prediction."""
         if not isinstance(data, dict):
             return data
 
@@ -608,7 +622,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         if not isinstance(kwargs, dict):
             kwargs = {}
 
-        kwargs.setdefault("llm_security_analyzer", True)
+        default_risk = data.get("include_security_risk_prediction", True)
+        kwargs.setdefault("llm_security_analyzer", bool(default_risk))
         data["system_prompt_kwargs"] = kwargs
         return data
 
@@ -949,7 +964,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 messages=_messages,
                 tools=list(self.tools_map.values()),
                 store=False,
-                add_security_risk_prediction=True,
+                add_security_risk_prediction=self.include_security_risk_prediction,
+                add_summary=self.include_action_summary,
                 on_token=stream.token_callback,
                 call_context=call_context,
             )
@@ -993,6 +1009,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
 
         match response_type:
             case LLMResponseType.TOOL_CALLS:
+                if message.chat_replay is not None:
+                    message = self._mask_secrets(message, conversation)
                 self._handle_tool_calls(
                     message, llm_response, conversation, state, on_event, stream
                 )
@@ -1116,7 +1134,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     messages=_messages,
                     tools=list(self.tools_map.values()),
                     store=False,
-                    add_security_risk_prediction=True,
+                    add_security_risk_prediction=self.include_security_risk_prediction,
+                    add_summary=self.include_action_summary,
                     on_token=stream.token_callback,
                     call_context=call_context,
                 )
@@ -1156,7 +1175,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
 
         message: Message = llm_response.message
         response_type = classify_response(message)
-        if response_type is not LLMResponseType.TOOL_CALLS:
+        if (
+            response_type is not LLMResponseType.TOOL_CALLS
+            or message.chat_replay is not None
+        ):
             # Resolve outside the event loop and state lock. A lookup may call
             # this server, and update_secrets() may register another source while
             # we await it. Repeat until the registry is stable under the lock.
@@ -1368,6 +1390,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         llm_response_id: str,
         on_event: ConversationCallbackType,
         thought: list[TextContent] | None = None,
+        chat_replay: ChatReplay | None = None,
         reasoning_content: str | None = None,
         thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None,
         responses_reasoning_item: ReasoningItemModel | None = None,
@@ -1395,6 +1418,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             **minted,
             source="agent",
             thought=thought or [],
+            chat_replay=chat_replay,
             reasoning_content=reasoning_content,
             thinking_blocks=thinking_blocks or [],
             responses_reasoning_item=responses_reasoning_item,
@@ -1432,6 +1456,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         on_event: ConversationCallbackType,
         security_analyzer: analyzer.SecurityAnalyzerBase | None = None,
         thought: list[TextContent] | None = None,
+        chat_replay: ChatReplay | None = None,
         reasoning_content: str | None = None,
         thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None,
         responses_reasoning_item: ReasoningItemModel | None = None,
@@ -1475,6 +1500,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     llm_response_id=llm_response_id,
                     on_event=on_event,
                     thought=thought,
+                    chat_replay=chat_replay,
                     reasoning_content=reasoning_content,
                     thinking_blocks=thinking_blocks,
                     responses_reasoning_item=responses_reasoning_item,
@@ -1538,6 +1564,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 llm_response_id=llm_response_id,
                 on_event=on_event,
                 thought=thought,
+                chat_replay=chat_replay,
                 reasoning_content=reasoning_content,
                 thinking_blocks=thinking_blocks,
                 responses_reasoning_item=responses_reasoning_item,
@@ -1568,6 +1595,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             **minted,
             action=action,
             thought=thought or [],
+            chat_replay=chat_replay,
             reasoning_content=reasoning_content,
             thinking_blocks=thinking_blocks or [],
             responses_reasoning_item=responses_reasoning_item,

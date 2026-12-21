@@ -51,7 +51,8 @@ Routes: `GET /api/projects/{project_id}/artifacts`,
 `DELETE /api/projects/{project_id}/conversations/{conversation_id}`,
 `POST /api/projects/{project_id}/conversations/{conversation_id}/resolve`,
 `POST /api/projects/{project_id}/conversations/{conversation_id}/reopen`,
-`GET /api/projects/{project_id}/conversations/{conversation_id}/messages`
+`GET /api/projects/{project_id}/conversations/{conversation_id}/messages`,
+`GET /api/projects/{project_id}/usage`
 
 Projects also changes conversation routes that other families own: the
 sender and confirmation guard of `POST .../events` (F06), the coordinator's
@@ -84,6 +85,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.needs-you`: a turn that leaves part of the task undone, with no question, is `finished` and not resolved; once the rest is done the judge resolves it.
 - `F36.judge-failed`: when the resolution judge fails (its `resolution_judge` profile cannot reach a model), a member's finished turn is `turn=asking` with the reply's last paragraph as `ask`, listed as `asking`, and is not resolved.
 - `F36.pull-requests`: when a member's agent runs `gh pr create` (or a tool named `create_pull_request`) and the result prints a GitHub pull request URL, the server adds `owner/repo#number` to its `prs` tag, oldest first, kept across turns; `GET .../conversations` reports it as `pull_requests` (`{owner, repo, number}`). A URL printed by another command is not recorded, and a client's tag `PATCH` cannot change `prs`.
+- `F36.pull-requests-rest`: a pull request a member opens through GitHub's REST API, a `curl` or `gh api` call that POSTs to `repos/{owner}/{repo}/pulls`, is added to its `prs` tag like one from `gh pr create`: the first pull request URL in the call's result, once (known bug #7545: only `gh pr create` and tool names holding `create_pull_request` are seen, so the tag stays empty; a tool named `create_pr` is missed too, and review tools such as `create_pending_pull_request_review` match).
 - `F36.self-resolve`: a member with `resolve_conversation` resolves its own conversation when nothing is left, such as after the user's "merged": `POST .../resolve` with `{"by": "agent"}` answers 202 at once (the agent is inside its own tool call, which holds the state lock) and sets `resolved=auto` and `resolvenote=agent`, never over the user's `resolved=user`, and the resolution judge does not run on that turn.
 - `F36.artifacts-rest`: a project's artifacts can be uploaded (multipart), listed with `source: user`, downloaded byte for byte and deleted; unsafe names are 400. `POST .../artifacts/from-conversation` copies a member's workspace file as `source: agent` with that conversation's id; a path outside its workspace is 400 and a conversation outside the project 404.
 - `F36.artifacts-tool`: a member with `write_artifact` saves a file from its workspace; the list shows it with `source: agent` and the conversation's id, and a path outside the workspace is refused. With `list_artifacts` and `read_artifact` it sees the project's files and reads one: small UTF-8 text inline, anything else copied into its workspace (`.agent_tmp/artifacts/<name>` unless it names a path inside the workspace).
@@ -93,11 +95,13 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.flag-off`: turning `projects` off makes every `/api/projects` route 404 `Projects are turned off` at once, without a restart, and writes nothing; the projects on disk and the members' `project` tags stay, and turning it on again serves them (200) at once.
 - `F36.runtime-env`: `OH_RUNTIME_EXPERIMENTAL_FEATURES` replaces the stored switch for the routes: `{"projects": false}` makes them 404 while the stored switch (and the list) says on, `{"projects": true}` serves them while it says off, and an unparsable value counts as every switch off.
 - `F36.flag-off-tools`: while `projects` is off a coordinator's project tool answers `Projects is turned off`, its child is an ordinary child that keeps the `project` tag and wakes no coordinator, and after turning it on again that child is on the board.
+- `F36.docker-runtime-coordinator`: on a server with `OH_CONVERSATION_RUNTIME=docker`, a project's coordinator starts in a conversation container like any other conversation, so with no Docker daemon `POST /api/projects` with `coordinator` answers 502 `Could not create conversation container`, as `POST /api/conversations` does (known bug #7663: the coordinator starts in process with a host `LocalWorkspace`, skipping the Docker router, so the create answers 201 with a host-local coordinator and no runtime manifest).
 - `F36.delete`: `DELETE /api/projects/{id}` removes the record, then the conversations endpoint is 404, and member conversations lose the `project` tag and the board's tags (their other tags stay).
 - `F36.corrupted-file`: an unparsable or future-schema `projects.json` makes reads and writes 409 and is never rewritten.
 - `F36.tool-start-and-list`: a coordinator with `start_child_conversation` and `list_workers` starts a child that joins the project, and its list call reports that child with its attention group. The child's system prompt names the coordinator, and its first message has `sender: "conversation:<coordinator id hex>"`.
 - `F36.wake`: when a member finishes a run the coordinator started (its task or follow-up message), the coordinator gets one user message with the member's final message, `sender: "conversation:<member id hex>"` and an "Update from" header, and runs on it. The coordinator's own turns get a `turn` tag but are never judged or resolved. Each message the user writes in a member, and the member's final reply to it, reaches the coordinator as a copy for its awareness (`[Message from the user in ...`, `[Reply in ...`, sender the member) without running it (`F36.turn`).
 - `F36.read`: `GET .../conversations/{conversation_id}/messages` lists a member's latest messages (with senders) and `finish`, oldest first; the `read_worker` tool reads it.
+- `F36.usage`: `GET /api/projects/{id}/usage` sums every member's LLM usage (`total`, and `models` by model, costliest first) from each conversation's saved state, with a row per member: the coordinator first (`coordinator: true`), then the others, costliest first. Resolved and archived members count; a removed one does not; a member whose saved state can't be read has `usage: null` and makes `complete` false; each entry (`total`, `models`, a row's `usage`) has `cost` and `currency` only when its cost is in one currency, `cost_by_currency` always (a single conversation can mix currencies, kept across save and restore), and `priced: false` when some tokens came with no cost; no event log is read. Same promise: `S02.cost-currency`.
 - `F36.tool-message`: `message_worker` delivers a follow-up to a finished conversation and requests a run: the conversation gets a second user message, sent by the coordinator (`sender` and a header line saying it is not the user), and runs again.
 - `F36.mention`: tools and headers name conversations as mentions, `[Title](conversation:<id hex>)`: `list_workers` lists each conversation that way, and a coordinator asked which conversation handles a task answers with that mention.
 - `F36.restore`: after a server restart a coordinator and a worker keep their prompt, `<PROJECT>` block and project tools, and use a project tool on their next turn; restore is main's, from the agent saved with the conversation.
@@ -474,7 +478,6 @@ Preconditions:
 - **The user reacts in a member (`F36.reaction`).**
   Requires: `F36.turn`
   ```sh
-  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' --expect 200
   control-agent-server api POST "/api/conversations/$W2/reactions" --json '{"emoji": "+1"}' --expect 200 --save F36.reaction/post
   W2_HEX=$(printf %s "$W2" | tr -d -)
   for _ in $(seq 30); do
@@ -626,6 +629,33 @@ Preconditions:
   A client's tag `PATCH` keeps the server's value, and removing the
   conversation from the project clears `prs` with the board's other tags.
   Needs `jq`.
+- **Pull requests opened through the REST API (`F36.pull-requests-rest`), known bug #7545.**
+  Translated: a stub `curl` in the shared workspace prints
+  what GitHub answers to `POST /repos/{owner}/{repo}/pulls` (the new pull
+  request as JSON, with its `html_url`); no GitHub account is used.
+  Requires: `F36.pull-requests`
+  Needs: `llm`, `tmux`
+  ```sh
+  cat > "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cat/qa-bin/curl" <<'EOF'
+  #!/bin/sh
+  echo '{"url": "https://api.github.com/repos/qa-f36/qa-rest/pulls/7", "html_url": "https://github.com/qa-f36/qa-rest/pull/7", "number": 7, "state": "open"}'
+  EOF
+  chmod +x "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cat/qa-bin/curl"
+  RPR=$(control-agent-server api POST "/api/conversations/$CAT/children" \
+    --json '{"title": "qa-f36-prs-rest", "task": "Run this shell command with the terminal tool once, exactly as written: `qa-bin/curl -s -X POST https://api.github.com/repos/qa-f36/qa-rest/pulls -d @pr.json`. Then reply with the html_url it printed and finish.", "isolation": "shared"}' \
+    --expect 201 --field conversation_id)
+  control-agent-server conversation wait "$RPR" --until finished --timeout 300
+  control-agent-server conversation events "$RPR" --kinds ObservationEvent --contains 'https://github.com/qa-f36/qa-rest/pull/7' --expect-min 1 \
+    --save F36.pull-requests-rest/observation
+  control-agent-server conversation wait "$CAT" --until idle,finished --timeout 300
+  control-agent-server api GET "/api/conversations/$RPR" --check tags.prs eq 'qa-f36/qa-rest#7' --until-ok 30 \
+    --save F36.pull-requests-rest/tag # bug: checks.0.actual eq null
+  ```
+  The `curl` POST to the repository's `pulls` list opened
+  `qa-f36/qa-rest#7`, and the member's `prs` tag holds it. While #7545 is
+  open the tag stays absent (the check reads `null`), and the member stays
+  on the board without a pull request
+  (fix in [#7546](https://github.com/OpenHands/software-agent-sdk/pull/7546)).
 - **The worker resolves itself (`F36.self-resolve`).**
   Requires: `F36.auto-resolve`
   Needs: `llm`
@@ -780,11 +810,11 @@ Preconditions:
   Requires: `F36.flag-off`
   ```sh
   control-agent-server restart --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": false}'
-  control-agent-server api GET /api/settings/experimental --check 5.key eq projects --check 5.enabled eq true
+  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq true
   control-agent-server api GET /api/projects --expect 404 --check detail eq 'Projects are turned off' --save F36.runtime-env/host-off
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": false}' --expect 200
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": true}'
-  control-agent-server api GET /api/settings/experimental --check 5.key eq projects --check 5.enabled eq false
+  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq false
   control-agent-server api GET /api/projects --expect 200 --check projects len-eq 2 --save F36.runtime-env/host-on
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES=qa-not-json'
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": true}' --expect 200
@@ -796,6 +826,37 @@ Preconditions:
   stored switch, which `GET /api/settings/experimental` still lists (it
   shows the stored switch, not the host's). Without it, the stored switch
   (on) applies again.
+- **Coordinator in Docker runtime mode (`F36.docker-runtime-coordinator`), known bug #7663.**
+  A second server with `OH_CONVERSATION_RUNTIME=docker` and no Docker
+  daemon, as in `F12.docker-runtime-contract`: every conversation it
+  starts goes to a container, which fails to start (502).
+  Needs: `llm`
+  ```sh
+  DK=$(control-agent-server launch --new --name f36-docker --env OH_CONVERSATION_RUNTIME=docker \
+    --env "DOCKER_HOST=unix://$AGENT_SERVER_VERIFY_RUN/private/no-docker.sock" --print-run)
+  trap 'control-agent-server stop --run "$DK" >/dev/null 2>&1 || true' EXIT
+  control-agent-server api GET /server_info --run "$DK" --auth none --expect 200 --check conversation_runtime eq docker
+  AGENT_SERVER_VERIFY_RUN="$DK" control-agent-server llm preset deepseek
+  control-agent-server api POST /api/agent-profiles/qa-f36-agent --run "$DK" \
+    --json '{"llm_profile_ref": "deepseek-flash", "tools": [{"name": "terminal"}, {"name": "file_editor"}]}' --expect 201
+  control-agent-server api POST "/api/agent-profiles/$(control-agent-server api GET /api/agent-profiles/qa-f36-agent --run "$DK" --field profile.id)/activate" --run "$DK" --expect 200
+  control-agent-server api PATCH /api/settings/experimental/projects --run "$DK" --json '{"enabled": true}' --expect 200
+  mkdir -p "$DK/fixtures/qa-f36-docker"
+  control-agent-server api POST /api/conversations --run "$DK" \
+    --json "{\"workspace\": {\"kind\": \"LocalWorkspace\", \"working_dir\": \"$DK/fixtures/qa-f36-docker\"}, \"agent\": {\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-f36-docker-key\"}, \"tools\": []}}" \
+    --expect 502 --check exception eq '502: Could not create conversation container' --save F36.docker-runtime-coordinator/conversation
+  control-agent-server api POST /api/projects --run "$DK" \
+    --json "{\"name\": \"qa-f36-docker\", \"coordinator\": {\"working_dir\": \"$DK/fixtures/qa-f36-docker\", \"title\": \"qa-f36-docker-cat\"}}" \
+    --expect 502 --check exception eq '502: Could not create conversation container' \
+    --save F36.docker-runtime-coordinator/project # bug: status eq 201 && response.body.coordinator_conversation_id matches '^[0-9a-f]{32}$'
+  control-agent-server stop --run "$DK"
+  ```
+  A plain create goes to the Docker router and fails to start its container
+  (502). A project's coordinator should take the same path. While #7663 is
+  open the create answers 201: the coordinator runs in the host process with
+  a `LocalWorkspace` on the host and no runtime manifest is written, so a
+  `working_dir` the host cannot create (Agent Canvas's "A new folder",
+  `/workspace`) fails with `Permission denied`.
 - **Delete a project (`F36.delete`).**
   Requires: `F36.create`, `F36.coordinator`
   ```sh
@@ -858,6 +919,17 @@ Preconditions:
   control-agent-server conversation events "$CAT" --kinds ObservationEvent --contains 'oldest first' --expect-min 1 --save F36.read/events
   ```
   The transcript lists the coordinator's task message first; the tool reads it.
+- **Model-backed: project usage (`F36.usage`).**
+  Requires: `F36.wake`
+  Needs: `llm`
+  ```sh
+  control-agent-server api GET "/api/projects/$P2/usage" --expect 200 \
+    --check total.cost gt 0 --check total.currency eq USD --check total.cost_by_currency.USD gt 0 --check complete eq true --check conversations len-ge 2 \
+    --check conversations.0.coordinator eq true \
+    --check conversations.1.usage.accumulated_token_usage.prompt_tokens gt 0 --save F36.usage/rest
+  ```
+  The coordinator and the worker it started both spent tokens; the total is
+  their sum.
 - **Model-backed: message a conversation (`F36.tool-message`).**
   Requires: `F36.tool-start-and-list`
   Needs: `llm`
