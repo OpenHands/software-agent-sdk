@@ -156,20 +156,26 @@ def _load_agents_from_dirs(
 ) -> list[AgentDefinition]:
     """Load agents from multiple directories with first-wins deduplication.
 
-    Directories are scanned in order; if the same agent name appears in a
-    later directory it is silently skipped.
+    Directories are scanned in order. If the same agent name appears again in
+    a later directory it is silently skipped -- including when the earlier,
+    higher-priority directory's file for that name was invalid, so a lower-
+    priority directory's valid file never shadows a higher-priority error.
     """
-    seen_names: set[str] = set()
+    decided_names: set[str] = set()
     result: list[AgentDefinition] = []
     for agents_dir in dirs:
-        for agent_def in load_agents_from_dir(agents_dir, errors=errors):
-            if agent_def.name not in seen_names:
-                seen_names.add(agent_def.name)
+        dir_errors: list[AgentDefinitionError] = []
+        for agent_def in load_agents_from_dir(agents_dir, errors=dir_errors):
+            if agent_def.name not in decided_names:
+                decided_names.add(agent_def.name)
                 result.append(agent_def)
             else:
                 logger.debug(
                     f"Skipping duplicate agent '{agent_def.name}' from {agents_dir}"
                 )
+        decided_names.update(e.name for e in dir_errors if e.name)
+        if errors is not None:
+            errors.extend(dir_errors)
     return result
 
 

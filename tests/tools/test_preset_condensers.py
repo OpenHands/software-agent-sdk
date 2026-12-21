@@ -12,6 +12,7 @@ from openhands.tools.preset.planning import get_planning_condenser
 @pytest.mark.parametrize(
     "build",
     [get_default_condenser, get_gpt5_condenser, get_gemini_condenser],
+    ids=["default", "gpt5", "gemini"],
 )
 def test_presets_use_shared_default_window(build):
     condenser = build(LLM(model="test-model", usage_id="test-llm"))

@@ -1263,6 +1263,29 @@ def test_latest_registration_reports_its_own_invalid_file(tmp_path: Path) -> Non
             )
 
 
+def test_invalid_project_definition_blocks_user_fallback(tmp_path: Path) -> None:
+    """A broken project file must not let a same-named user file win silently."""
+    project_agents_dir = tmp_path / ".agents" / "agents"
+    project_agents_dir.mkdir(parents=True)
+    (project_agents_dir / "dup.md").write_text(
+        "---\nname: dup\ncondenser:\n  keep_first: 999\n---\n\nPrompt.\n"
+    )
+
+    user_home = tmp_path / "fake_home"
+    user_agents_dir = user_home / ".agents" / "agents"
+    user_agents_dir.mkdir(parents=True)
+    (user_agents_dir / "dup.md").write_text("---\nname: dup\n---\n\nPrompt.\n")
+
+    with patch("openhands.sdk.subagent.load.Path.home", return_value=user_home):
+        registered = register_file_agents(tmp_path)
+
+    assert "dup" not in registered
+    with pytest.raises(AgentDefinitionError) as excinfo:
+        get_agent_factory("dup")
+    assert excinfo.value.source is not None
+    assert Path(excinfo.value.source) == (project_agents_dir / "dup.md")
+
+
 def test_frontmatter_condenser_inline_llm_preserved(tmp_path: Path) -> None:
     """A legacy full spec keeps its dedicated summarizer LLM through the factory."""
     registered = _register_yaml_agent(

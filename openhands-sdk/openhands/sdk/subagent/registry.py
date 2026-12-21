@@ -322,23 +322,26 @@ def register_file_agents(
     Returns:
         List of agent names that were actually registered.
     """
-    errors: list[AgentDefinitionError] = []
-    project_agents = load_project_agents(work_dir, errors=errors)
-    user_agents = load_user_agents(errors=errors)
-    record_definition_errors(errors)
+    project_errors: list[AgentDefinitionError] = []
+    user_errors: list[AgentDefinitionError] = []
+    project_agents = load_project_agents(work_dir, errors=project_errors)
+    user_agents = load_user_agents(errors=user_errors)
+    record_definition_errors(project_errors + user_errors)
 
-    # Deduplicate: project wins over user
-    seen_names: set[str] = set()
+    # Deduplicate: project wins over user. A project-level error also blocks a
+    # same-named user-level fallback, so the error -- not the lower-priority
+    # file -- surfaces on lookup.
+    decided_names: set[str] = {e.name for e in project_errors if e.name}
     deduplicated: list[AgentDefinition] = []
 
     for agent_def in project_agents:
-        if agent_def.name not in seen_names:
-            seen_names.add(agent_def.name)
+        if agent_def.name not in decided_names:
+            decided_names.add(agent_def.name)
             deduplicated.append(agent_def)
 
     for agent_def in user_agents:
-        if agent_def.name not in seen_names:
-            seen_names.add(agent_def.name)
+        if agent_def.name not in decided_names:
+            decided_names.add(agent_def.name)
             deduplicated.append(agent_def)
 
     registered: list[str] = []
