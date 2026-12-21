@@ -17,6 +17,7 @@ from openhands.sdk.event import (
     ACPToolCallEvent,
     ActionEvent,
     AgentErrorEvent,
+    ConfirmationDecisionEvent,
     ConversationStateUpdateEvent,
     MessageEditEvent,
     MessageEvent,
@@ -239,6 +240,10 @@ EVENT_VISUALIZATION_CONFIG: dict[type[Event], EventVisualizationConfig] = {
         title="Agent Error",
         color=_ERROR_COLOR,
         show_metrics=True,
+    ),
+    ConfirmationDecisionEvent: EventVisualizationConfig(
+        title="Confirmation Decision",
+        color=_SYSTEM_COLOR,
     ),
     PauseEvent: EventVisualizationConfig(
         title="User Paused",

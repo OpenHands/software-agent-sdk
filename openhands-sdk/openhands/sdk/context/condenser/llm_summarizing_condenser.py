@@ -572,7 +572,7 @@ class LLMSummarizingCondenser(RollingCondenser):
 
 # Sizing for the standard summarizing condenser. Kept here so the default agent and
 # spawned sub-agents stay in sync.
-_DEFAULT_MAX_SIZE: Final[int] = 80
+_DEFAULT_MAX_SIZE: Final[int] = 240
 _DEFAULT_KEEP_FIRST: Final[int] = 4
 
 
