@@ -274,6 +274,12 @@ _CONFIRMATION_REFUSAL = (
     "Tell the user what it is waiting on."
 )
 
+_RUNNING_REFUSAL = (
+    "Conversation {id} is currently running, so nothing was sent. "
+    "Wait until it finishes or pauses (check list_workers) before sending "
+    "a follow-up message."
+)
+
 
 def _path_segment(name: str) -> str:
     """``name`` as one URL path segment, so it cannot reach another project's
@@ -292,8 +298,8 @@ class MessageWorkerExecutor(
     Delivery goes through ``POST /api/conversations/{conversation_id}/events``
     with ``sender_conversation_id`` (the server checks the sender is in the
     same project and records it). A conversation the project listing shows
-    waiting for confirmation is refused before anything is sent, since a run
-    would approve its pending action.
+    waiting for confirmation or currently running is refused before anything
+    is sent.
     """
 
     def __init__(
@@ -328,6 +334,8 @@ class MessageWorkerExecutor(
                 )
             if target.execution_status == "waiting_for_confirmation":
                 raise ProjectToolError(_CONFIRMATION_REFUSAL.format(id=target_id))
+            if target.execution_status == "running":
+                raise ProjectToolError(_RUNNING_REFUSAL.format(id=target_id))
             try:
                 # The generic send route; the server checks the sender is in
                 # the same project.
