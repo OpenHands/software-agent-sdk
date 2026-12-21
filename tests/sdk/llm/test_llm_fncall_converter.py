@@ -1195,3 +1195,134 @@ def test_non_fncall_param_whitespace_follows_renderer_framing(
     )
 
     assert _first_tool_call_arguments(fncall_messages) == {"value": expected}
+
+
+def test_non_fncall_object_param_parses_to_dict():
+    """A nested object parameter written by a non-native model becomes a dict.
+
+    ``convert_tool_call_to_string`` renders objects as JSON text, the same way
+    it renders arrays. Parsing only the array case left a tool that declares a
+    nested object with the JSON text where its action model expects a dict.
+    """
+    tools: list[ChatCompletionToolParam] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "mcp_call",
+                "description": "Call a tool with a nested options object.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "options": {
+                            "type": "object",
+                            "properties": {
+                                "timeout": {"type": "integer"},
+                                "retries": {"type": "integer"},
+                            },
+                            "required": ["timeout"],
+                        }
+                    },
+                    "required": ["options"],
+                },
+            },
+        }
+    ]
+    non_fncall_messages = [
+        {"role": "user", "content": "go"},
+        {
+            "role": "assistant",
+            "content": (
+                "<function=mcp_call>\n"
+                '<parameter=options>{"timeout": 30, "retries": 2}</parameter>\n'
+                "</function>"
+            ),
+        },
+    ]
+
+    fncall_messages = convert_non_fncall_messages_to_fncall_messages(
+        non_fncall_messages, tools
+    )
+
+    assert _first_tool_call_arguments(fncall_messages) == {
+        "options": {"timeout": 30, "retries": 2}
+    }
+
+
+def test_non_fncall_object_param_rejects_invalid_json():
+    """An object parameter that is not valid JSON is a validation error."""
+    tools: list[ChatCompletionToolParam] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "mcp_call",
+                "description": "Call a tool with a nested options object.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"options": {"type": "object"}},
+                    "required": ["options"],
+                },
+            },
+        }
+    ]
+    non_fncall_messages = [
+        {"role": "user", "content": "go"},
+        {
+            "role": "assistant",
+            "content": (
+                "<function=mcp_call>\n"
+                "<parameter=options>timeout: 30</parameter>\n"
+                "</function>"
+            ),
+        },
+    ]
+
+    with pytest.raises(FunctionCallValidationError):
+        convert_non_fncall_messages_to_fncall_messages(non_fncall_messages, tools)
+
+
+def test_roundtrip_preserves_object_param():
+    """A tool call with an object parameter must parse back unchanged."""
+    tools: list[ChatCompletionToolParam] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "mcp_call",
+                "description": "Call a tool with a nested options object.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "options": {
+                            "type": "object",
+                            "properties": {"timeout": {"type": "integer"}},
+                            "required": ["timeout"],
+                        },
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["options"],
+                },
+            },
+        }
+    ]
+    arguments = {"options": {"timeout": 30}, "paths": ["a", "b"]}
+    fncall_messages = [
+        {"role": "user", "content": "go"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "mcp_call",
+                        "arguments": json.dumps(arguments),
+                    },
+                }
+            ],
+        },
+    ]
+
+    non_fncall = convert_fncall_messages_to_non_fncall_messages(fncall_messages, tools)
+    back = convert_non_fncall_messages_to_fncall_messages(non_fncall, tools)
+
+    assert _first_tool_call_arguments(back) == arguments
