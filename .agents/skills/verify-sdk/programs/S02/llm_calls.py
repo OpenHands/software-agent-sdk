@@ -12,6 +12,9 @@ Usage: llm_calls.py MODE
                   to the SDK's exceptions
   timeouts        per-attempt timeout and async stream idle timeout; the
                   timeout retry budget and the final error's summary
+  zero-timeout    timeout=0 (completion, acompletion) and
+                  stream_idle_timeout=0 (streamed acompletion) against a reply
+                  that takes 0.5 s, next to timeout=None
   streaming       sync/async streaming callbacks, and stream without callback
   prompted        text replies parsed back into tool calls (non-native)
   cache-too-small a prompt-cache rejection retried without cache markers
@@ -420,6 +423,43 @@ elif mode == "timeouts":
             ],
         }
         conversation.close()
+
+elif mode == "zero-timeout":
+    # A reply that takes 0.5 s (or a stream that pauses 0.5 s) under each
+    # setting; one attempt each so a failure shows at once.
+    def call(stream: bool, paths=("completion", "acompletion"), **kw) -> dict:
+        step = {"stall": 0.5} if stream else {"delay": 0.5}
+        result = {}
+        for path in paths:
+            with FakeProvider([{**step, "text": "slow ok"}]) as s:
+                llm = chat_llm(s, num_retries=1, stream=stream, **FAST, **kw)
+
+                async def ignore(chunk) -> None:
+                    pass
+
+                if path == "completion":
+                    fn = lambda: llm.completion(MESSAGES)  # noqa: E731
+                else:
+                    fn = lambda: asyncio.run(  # noqa: E731
+                        llm.acompletion(MESSAGES, on_token=ignore if stream else None)
+                    )
+                r, err, text, secs = attempt_message(fn)
+                result[path] = {
+                    "text": text_of(r) if r else None,
+                    "error": err,
+                    "message": text,
+                    "seconds": secs,
+                    "requests": len(s.requests),
+                }
+        result["timeout"] = llm.timeout
+        result["stream_idle_timeout"] = llm.stream_idle_timeout
+        return result
+
+    out["none"] = call(False, timeout=None)
+    out["zero"] = call(False, timeout=0)
+    out["zero_idle"] = call(
+        True, paths=("acompletion",), timeout=None, stream_idle_timeout=0
+    )
 
 elif mode == "streaming":
     with FakeProvider([{"text": "plain reply"}]) as s:
