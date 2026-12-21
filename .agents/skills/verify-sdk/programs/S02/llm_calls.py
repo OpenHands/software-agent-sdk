@@ -437,12 +437,15 @@ elif mode == "zero-timeout":
                 async def ignore(chunk) -> None:
                     pass
 
-                if path == "completion":
-                    fn = lambda: llm.completion(MESSAGES)  # noqa: E731
-                else:
-                    fn = lambda: asyncio.run(  # noqa: E731
+                def run_sync():
+                    return llm.completion(MESSAGES)
+
+                def run_async():
+                    return asyncio.run(
                         llm.acompletion(MESSAGES, on_token=ignore if stream else None)
                     )
+
+                fn = run_sync if path == "completion" else run_async
                 r, err, text, secs = attempt_message(fn)
                 result[path] = {
                     "text": text_of(r) if r else None,
