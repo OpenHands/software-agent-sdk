@@ -8,9 +8,12 @@ loop calls it between agent steps.
 
 The agent only *configures* condensation: ``agent.condenser`` picks the
 condenser, and ``agent.llm`` is the model whose context window the condenser
-measures against. ``Agent.step()`` builds its
-LLM messages from ``state.view``, which already reflects every
-``Condensation`` in the log.
+measures against. ``Agent.step()`` builds its LLM messages from
+``LocalConversation.agent_view``: ``state.view`` (which already reflects every
+``Condensation`` in the log), or the ``View`` a condenser returned for this step.
+
+Only the conversation run loop condenses. Calling ``agent.step()`` directly,
+outside ``LocalConversation.run()``/``arun()``, sends the uncondensed view.
 """
 
 from __future__ import annotations
