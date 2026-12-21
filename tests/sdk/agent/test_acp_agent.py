@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import logging
 import os
 import signal
 import sys
@@ -52,10 +53,12 @@ from openhands.sdk.agent.acp_agent import (
     _reapply_session_model_on_resume,
     _select_auth_method,
     _serialize_tool_content,
+    _spawnable,
     _split_effort_suffix,
     _stringify_acp_error_data,
     _strip_inherited_npm_env,
     _warn_auth_selection_failure,
+    _warn_unknown_acp_pricing,
     _with_codex_base_url,
 )
 from openhands.sdk.agent.acp_file_credentials import (
@@ -91,7 +94,11 @@ from openhands.sdk.settings.acp_install_catalog import (
     ACPInstallSpec,
     ACPPackagePin,
 )
-from openhands.sdk.settings.acp_providers import ACP_PROVIDERS
+from openhands.sdk.settings.acp_providers import (
+    ACP_PROVIDERS,
+    detect_acp_provider_by_command,
+)
+from openhands.sdk.settings.model import ACPAgentSettings
 from openhands.sdk.skills import KeywordTrigger, Skill
 from openhands.sdk.tool.builtins.finish import FinishAction
 from openhands.sdk.utils.async_executor import AsyncExecutor
@@ -3826,6 +3833,7 @@ class TestACPAgentTelemetry:
                 mock_update = MagicMock()
                 mock_update.cost = MagicMock()
                 mock_update.cost.amount = cost[0]
+                mock_update.cost.currency = cost[2] if len(cost) > 2 else "USD"
                 mock_update.size = cost[1]
                 mock_client._turn_usage_updates["test-session"] = mock_update
                 mock_client._context_window_by_session["test-session"] = cost[1]
@@ -3908,6 +3916,41 @@ class TestACPAgentTelemetry:
         agent.step(conversation2, on_event=lambda _: None)
         assert agent.llm.metrics.accumulated_cost == pytest.approx(0.12)
         assert len(agent.llm.metrics.costs) == 2
+
+    def test_step_keeps_the_currency_the_agent_reports(self, tmp_path):
+        """A cost in euros stays in euros instead of reading as dollars."""
+        agent, conversation = self._make_step_fixtures(
+            tmp_path,
+            usage={"input": 100, "output": 50},
+            cost=(2.0, 128000, "EUR"),
+        )
+
+        agent.step(conversation, on_event=lambda _: None)
+
+        snapshot = agent.llm.metrics.get_snapshot()
+        assert snapshot.accumulated_cost == pytest.approx(2.0)
+        assert snapshot.currency == "EUR"
+
+    def test_step_adds_no_estimate_when_the_reported_cost_did_not_move(self, tmp_path):
+        """An unchanged cumulative cost is a zero, not a missing cost: the turn
+        gets no estimated dollars from the model's price on top of the euros."""
+        agent = _make_agent(acp_model="claude-opus-4-6")
+        for _ in range(2):
+            _, conversation = self._make_step_fixtures(
+                tmp_path,
+                agent=agent,
+                usage={"input": 100, "output": 50},
+                cost=(2.0, 128000, "EUR"),
+            )
+            with patch(
+                "openhands.sdk.agent.acp_agent._estimate_cost_from_tokens",
+                return_value=0.5,
+            ) as estimate:
+                agent.step(conversation, on_event=lambda _: None)
+            estimate.assert_not_called()
+
+        assert agent.llm.metrics.cost_by_currency == {"EUR": pytest.approx(2.0)}
+        assert len(agent.llm.metrics.costs) == 1
 
     def test_step_no_cost_when_usage_update_missing(self, tmp_path):
         """No cost is recorded when PromptResponse arrives without UsageUpdate."""
@@ -6439,6 +6482,311 @@ class TestEstimateCostFromTokens:
             assert (
                 _estimate_cost_from_tokens("gemini-3-flash-preview", 1000, 500) == 0.0
             )
+
+    def test_cache_and_reasoning_tokens_are_priced(self):
+        """Cache and thought buckets are additive in ACP, so they add cost.
+
+        ``Usage.total_tokens`` is documented as the sum of all token types, so
+        ``cached_read_tokens`` is not contained in ``input_tokens`` the way
+        litellm/OpenAI report it.
+        """
+        mock_cost_map = {
+            "gemini-3-flash-preview": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 6e-07,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            cost = _estimate_cost_from_tokens(
+                "gemini-3-flash-preview",
+                1000,
+                500,
+                cache_read_tokens=900,
+                cache_write_tokens=50,
+                reasoning_tokens=30,
+            )
+
+        assert cost == pytest.approx(
+            1000 * 5e-07 + 500 * 3e-06 + 900 * 1e-07 + 50 * 6e-07 + 30 * 3e-06
+        )
+
+    def test_cache_tokens_fall_back_to_input_rate(self):
+        """Models without cache-specific rates price cache tokens as input."""
+        mock_cost_map = {
+            "some-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            cost = _estimate_cost_from_tokens(
+                "some-model", 0, 0, cache_read_tokens=100, cache_write_tokens=100
+            )
+
+        assert cost == pytest.approx(200 * 5e-07)
+
+    def test_explicit_zero_cache_rate_is_free(self):
+        """A rate of 0 means free, not missing.
+
+        ``deepseek/deepseek-chat`` and 30 other entries in litellm's cost map
+        set ``cache_creation_input_token_cost`` to 0, and 17 do the same for
+        ``cache_read_input_token_cost``.
+        """
+        mock_cost_map = {
+            "free-cache-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 0.0,
+                "cache_creation_input_token_cost": 0.0,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            cost = _estimate_cost_from_tokens(
+                "free-cache-model",
+                100,
+                0,
+                cache_read_tokens=1000,
+                cache_write_tokens=1000,
+            )
+
+        assert cost == pytest.approx(100 * 5e-07)
+
+    def test_unknown_model_warns(self, caplog):
+        """An unpriced model is surfaced instead of silently recording $0."""
+        _warn_unknown_acp_pricing.cache_clear()
+        with caplog.at_level(logging.WARNING):
+            assert _estimate_cost_from_tokens("unpriced-model-abc", 100, 50) == 0.0
+
+        assert any(
+            "unpriced-model-abc" in record.message for record in caplog.records
+        ), caplog.text
+
+    def test_unknown_model_warns_only_once_per_model(self, caplog):
+        """The warning does not repeat on every turn for the same model."""
+        _warn_unknown_acp_pricing.cache_clear()
+        with caplog.at_level(logging.WARNING):
+            _estimate_cost_from_tokens("unpriced-model-def", 100, 50)
+            _estimate_cost_from_tokens("unpriced-model-def", 100, 50)
+            _estimate_cost_from_tokens("unpriced-model-def", 100, 50)
+
+        matching = [r for r in caplog.records if "unpriced-model-def" in r.message]
+        assert len(matching) == 1, caplog.text
+
+    def test_zero_tokens_does_not_warn_for_unknown_model(self, caplog):
+        """A turn with no tokens is not an unpriced-model problem."""
+        _warn_unknown_acp_pricing.cache_clear()
+        with caplog.at_level(logging.WARNING):
+            assert _estimate_cost_from_tokens("unpriced-model-ghi", 0, 0) == 0.0
+
+        assert not [r for r in caplog.records if "unpriced-model-ghi" in r.message]
+
+
+# ---------------------------------------------------------------------------
+# _record_usage cost derivation
+# ---------------------------------------------------------------------------
+
+
+class TestRecordUsageDerivedCost:
+    """The token-derived estimate must not stack on top of provider cost."""
+
+    @staticmethod
+    def _make_response(input_tokens=1000, output_tokens=500):
+        response = MagicMock()
+        usage = MagicMock()
+        usage.input_tokens = input_tokens
+        usage.output_tokens = output_tokens
+        usage.cached_read_tokens = 0
+        usage.cached_write_tokens = 0
+        usage.thought_tokens = 0
+        response.usage = usage
+        return response
+
+    @staticmethod
+    def _make_usage_update(amount):
+        update = MagicMock()
+        update.cost = MagicMock()
+        update.cost.amount = amount
+        return update
+
+    def _make_agent_with_pricing(self):
+        agent = _make_agent(acp_model="priced-model")
+        agent._client = _OpenHandsACPBridge()
+        return agent
+
+    def test_derived_estimate_not_stacked_on_provider_cost(self):
+        """A repeated cumulative cost must not trigger a token-derived top-up.
+
+        The provider reports cumulative cost, so a second UsageUpdate carrying
+        the same amount yields ``delta == 0``. That must not be read as "the
+        provider never reported cost".
+        """
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(
+                self._make_response(),
+                "sess-1",
+                usage_update=self._make_usage_update(10.0),
+            )
+            assert agent.llm.metrics.accumulated_cost == pytest.approx(10.0)
+
+            agent._record_usage(
+                self._make_response(),
+                "sess-1",
+                usage_update=self._make_usage_update(10.0),
+            )
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(10.0)
+
+    def test_provider_reporting_zero_cost_blocks_the_derived_estimate(self):
+        """A first report of 0.0 still means the provider is reporting cost."""
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(
+                self._make_response(),
+                "sess-zero",
+                usage_update=self._make_usage_update(0.0),
+            )
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(0.0)
+
+    def test_derived_estimate_still_applies_without_provider_cost(self):
+        """gemini-cli style sessions keep deriving cost from tokens."""
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(self._make_response(), "sess-2", usage_update=None)
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(
+            1000 * 5e-07 + 500 * 3e-06
+        )
+
+    def test_missing_cost_update_after_provider_cost_does_not_derive(self):
+        """A turn that omits UsageUpdate.cost must not add a token estimate.
+
+        Provider cost is cumulative, so once a session has reported cost, an
+        omitted update is still covered by the provider's ledger. Deriving
+        from tokens on that turn and again on the next cumulative update
+        double-counts it (1.00 -> 1.0305 -> 1.2805 instead of 1.25).
+        """
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=self._make_usage_update(1.0),
+            )
+            # Turn 2 omits the cumulative cost update but reports tokens.
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=None,
+            )
+            assert agent.llm.metrics.accumulated_cost == pytest.approx(1.0)
+
+            # Turn 3 resumes the cumulative ledger: only the delta is added.
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=self._make_usage_update(1.25),
+            )
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(1.25)
+
+    def test_cache_only_response_records_tokens_and_derived_cost(self):
+        """A cache-only turn is billed usage even with 0 input/output tokens."""
+        agent = self._make_agent_with_pricing()
+        response = self._make_response(input_tokens=0, output_tokens=0)
+        response.usage.cached_read_tokens = 8000
+        response.usage.cached_write_tokens = 100
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 6e-07,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(response, "sess-cache", usage_update=None)
+
+        usage = agent.llm.metrics.accumulated_token_usage
+        assert usage is not None
+        assert usage.cache_read_tokens == 8000
+        assert usage.cache_write_tokens == 100
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(
+            8000 * 1e-07 + 100 * 6e-07
+        )
+
+    def test_derived_estimate_prices_cache_buckets(self):
+        """The derived path forwards the cache/thought buckets it extracted."""
+        agent = self._make_agent_with_pricing()
+        response = self._make_response()
+        response.usage.cached_read_tokens = 900
+        response.usage.cached_write_tokens = 50
+        response.usage.thought_tokens = 30
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 6e-07,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(response, "sess-3", usage_update=None)
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(
+            1000 * 5e-07 + 500 * 3e-06 + 900 * 1e-07 + 50 * 6e-07 + 30 * 3e-06
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -9954,16 +10302,25 @@ class TestACPDataDirIsolation:
         assert data_dir.is_dir()
         assert data_dir.stat().st_mode & 0o777 == 0o700
 
-    def test_gemini_sets_home_to_conversation_root(self, tmp_path):
+    @pytest.mark.parametrize("windows", [False, True])
+    def test_gemini_sets_home_to_conversation_root(self, tmp_path, windows):
         agent = self._agent(["npx", "-y", "@google/gemini-cli", "--acp"])
         state = self._H._state(tmp_path)
         persist = state.persistence_dir
         assert persist is not None
-        with patch.dict("os.environ", {}, clear=True):
+        profile = str(tmp_path / "profile")
+        with (
+            patch.dict("os.environ", {"USERPROFILE": profile}, clear=True),
+            patch.object(acp_agent_module, "_WINDOWS", windows),
+            patch.object(
+                acp_agent_module, "which_on_windows_path", return_value=WINDOWS_NPX
+            ),
+        ):
             env = self._H._run_start(
                 agent, state, conn=self._H._make_conn(agent_name="gemini-cli")
             )
         assert Path(env["HOME"]) == Path(persist) / "acp" / "gemini-cli"
+        assert env["USERPROFILE"] == (env["HOME"] if windows else profile)
 
     def test_disabled_by_default_leaves_home_shared(self, tmp_path):
         # Same codex command, isolation OFF (the default): no CODEX_HOME injected.
@@ -10558,6 +10915,108 @@ class TestUnperformableAuthMethodLogging:
 
         assert "session creation may fail" in caplog.text
         assert "GEMINI_API_KEY is unset" in caplog.text
+
+
+WINDOWS_NPX = r"C:\nodejs\npx.CMD"
+WINDOWS_CODEX_ACP = r"C:\npm\codex-acp.CMD"
+
+
+def _fake_which(found: dict[str, str]):
+    calls: list[tuple[str, str | None]] = []
+
+    def which(cmd, mode=os.F_OK | os.X_OK, path=None):
+        calls.append((cmd, path))
+        return found.get(cmd)
+
+    return which, calls
+
+
+def test_spawnable_searches_absolute_child_path_entries_in_order():
+    which, calls = _fake_which({r"C:\nodejs\npx": WINDOWS_NPX})
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", True),
+        patch("shutil.which", which),
+    ):
+        path = r".;bin;\rooted;C:relative;;C:\first;C:\nodejs;C:\last"
+        assert _spawnable("npx", {"PATH": path}) == WINDOWS_NPX
+    assert calls == [(r"C:\first\npx", None), (r"C:\nodejs\npx", None)]
+
+
+def test_spawnable_keeps_explicit_paths_and_rejects_missing_bare_names():
+    which, calls = _fake_which({})
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", True),
+        patch("shutil.which", which),
+    ):
+        assert _spawnable(r".\codex-acp.cmd", {}) == r".\codex-acp.cmd"
+        with pytest.raises(FileNotFoundError, match="missing-acp"):
+            _spawnable("missing-acp", {"PATH": r"C:\nodejs"})
+        with pytest.raises(FileNotFoundError, match="missing-acp"):
+            _spawnable("missing-acp", {})
+    assert calls == [(r"C:\nodejs\missing-acp", None)]
+
+
+def test_spawnable_is_a_no_op_off_windows():
+    which, calls = _fake_which({"npx": WINDOWS_NPX})
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", False),
+        patch("shutil.which", which),
+    ):
+        assert _spawnable("npx", {"PATH": r"C:\nodejs"}) == "npx"
+    assert calls == []
+
+
+@pytest.mark.parametrize("pinned_binary", [False, True])
+def test_codex_preset_spawns_resolved_shim_on_windows(tmp_path, pinned_binary):
+    found = {r"C:\nodejs\npx": WINDOWS_NPX}
+    if pinned_binary:
+        found["codex-acp"] = WINDOWS_CODEX_ACP
+        found[r"C:\npm\codex-acp"] = WINDOWS_CODEX_ACP
+    which, _ = _fake_which(found)
+    process = MagicMock()
+    process.pid = 54321
+    process.returncode = 0
+    process.wait = AsyncMock(return_value=0)
+    spawn = AsyncMock(return_value=process)
+    drain = AsyncMock()
+    settings = ACPAgentSettings(acp_server="codex")
+
+    with (
+        patch.object(acp_agent_module, "_WINDOWS", True),
+        patch("shutil.which", which),
+        patch.dict("os.environ", {"PATH": r"C:\nodejs;C:\npm"}),
+    ):
+        agent = settings.create_agent()
+        agent._executor = AsyncExecutor()
+        try:
+            with (
+                patch.object(asyncio, "create_subprocess_exec", spawn),
+                patch.object(
+                    acp_agent_module,
+                    "_ACPClientConnection",
+                    return_value=TestACPSessionIdPersistence._make_conn(),
+                ),
+                patch.object(acp_agent_module, "_filter_jsonrpc_lines", drain),
+                patch.object(acp_agent_module, "_log_acp_subprocess_stderr", drain),
+            ):
+                agent._start_acp_server(_make_state(tmp_path))
+        finally:
+            with patch.object(ACPAgent, "_signal_process_group", return_value=False):
+                agent.close()
+
+    assert settings.acp_server == "codex"
+    assert settings.acp_command == []
+    assert agent.acp_command[0] == ("codex-acp" if pinned_binary else "npx")
+    provider = detect_acp_provider_by_command(agent.acp_command)
+    assert provider is not None and provider.key == "codex"
+    launched = spawn.await_args_list[-1].args
+    assert launched == (
+        WINDOWS_CODEX_ACP if pinned_binary else WINDOWS_NPX,
+        *agent.acp_command[1:],
+    )
+    if not pinned_binary:
+        warm = spawn.await_args_list[0].args
+        assert warm[:3] == (WINDOWS_NPX, "--yes", "--prefer-offline")
 
 
 class TestACPProcessGroupShutdown:

@@ -40,6 +40,7 @@ from openhands.sdk.subagent.scope import (
     inherit_mcp_config,
     scope_delegation_tools,
 )
+from openhands.sdk.utils.pydantic_secrets import client_context
 
 
 if TYPE_CHECKING:
@@ -226,6 +227,14 @@ class TaskManager:
                     workspace=self.parent_conversation.state.workspace.working_dir,
                     persistence_dir=self._persistence_dir,
                     conversation_id=conversation_id,
+                    max_iteration_per_run=(
+                        factory.definition.max_iteration_per_run
+                        or self.parent_conversation.max_iteration_per_run
+                    ),
+                    max_budget_per_run=(
+                        factory.definition.max_budget_per_run
+                        or self.parent_conversation.max_budget_per_run
+                    ),
                     hook_config=factory.definition.hooks,
                     _enable_turn_pickup=False,
                     _parent_llm_call_context=(
@@ -424,10 +433,17 @@ class TaskManager:
 
         try:
             task.conversation.send_message(prompt, sender=parent_name)
-            self._run_until_finished(task.id, task.conversation)
+            rejected = self._run_until_finished(task.id, task.conversation)
             status = task.conversation.state.execution_status
             if status == ConversationExecutionStatus.FINISHED:
                 result = get_agent_final_response(task.conversation.state.events)
+                if rejected:
+                    # Say so: the sub-agent's own summary may not.
+                    note = (
+                        f"Note: {rejected} sub-agent action(s) needed "
+                        "confirmation and were rejected without running."
+                    )
+                    result = f"{result}\n\n{note}" if result else note
                 task.set_result(result)
                 logger.info(f"Task '{task.id}' completed.")
             else:
@@ -465,10 +481,12 @@ class TaskManager:
         partial = get_agent_final_response(conversation.state.events)
         return f"{reason}\nPartial result:\n{partial}" if partial else reason
 
-    def _run_until_finished(
-        self, task_id: str, conversation: LocalConversation
-    ) -> None:
-        """Run a sub-agent conversation to completion, handling confirmations."""
+    def _run_until_finished(self, task_id: str, conversation: LocalConversation) -> int:
+        """Run a sub-agent conversation to completion, handling confirmations.
+
+        Returns how many actions failed closed (no confirmation handler).
+        """
+        fail_closed = 0
         conversation.run()
         while (
             conversation.state.execution_status
@@ -478,13 +496,19 @@ class TaskManager:
             if not pending:
                 break
 
-            if self._confirmation_handler is None or self._confirmation_handler(
-                task_id, pending
-            ):
+            if self._confirmation_handler is None:
+                fail_closed += len(pending)
+                conversation.reject_pending_actions(
+                    "Action requires interactive confirmation, which is "
+                    "unavailable during sub-agent delegation."
+                )
+                conversation.run()
+            elif self._confirmation_handler(task_id, pending):
                 conversation.run()
             else:
                 conversation.reject_pending_actions("User rejected the actions")
                 conversation.run()
+        return fail_closed
 
     def _set_confirmation_policy(
         self,
@@ -493,8 +517,17 @@ class TaskManager:
     ) -> None:
         """
         Apply permission_mode: explicit mode from definition
-        or inherit the parent's policy when None.
+        or inherit the parent's policy when None, plus inherit security_analyzer.
         """
+        # A fresh copy, not the parent's instance: analyzers keep
+        # per-conversation state (ToolShield's action history), and sub-agents
+        # may run in parallel threads.
+        analyzer = self.parent_conversation.state.security_analyzer
+        if analyzer is not None:
+            analyzer = type(analyzer).model_validate(
+                analyzer.model_dump(context=client_context("plaintext"))
+            )
+        conversation.set_security_analyzer(analyzer)
         if confirmation_policy is None:
             conversation.set_confirmation_policy(
                 self.parent_conversation.state.confirmation_policy

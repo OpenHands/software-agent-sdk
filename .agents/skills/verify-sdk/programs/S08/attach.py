@@ -55,6 +55,7 @@ def call(tool, **args):
 if mode == "conversation":
     log = run / "hooks.log"
     os.environ["TOKEN"] = "host-token"  # the host value must not be used
+    os.environ["HOST_ONLY"] = "host-only"  # no secret of this name: env applies
     cc = claude_code_plugin(
         run / "src" / "cc-plugin",
         hook_log=log,
@@ -62,6 +63,7 @@ if mode == "conversation":
             "TOKEN": "${TOKEN}",
             "KEY": "${PLUGIN_KEY}",
             "DFLT": "${NOPE:-fallback}",
+            "HOSTV": "${HOST_ONLY:-unused}",
         },
     )
     monorepo = run / "src" / "monorepo"
@@ -114,6 +116,7 @@ if mode == "conversation":
         call("cc-plugin-mcp_getenv", var="DFLT"),
         call("tools_getenv", var="LITERAL"),
         call("tools_getenv", var="ROOT"),
+        call("cc-plugin-mcp_getenv", var="HOSTV"),
         {"finish": "done"},
     ]
     agent = Agent(llm=recording_llm(script), tools=[Tool(name=TerminalTool.name)])

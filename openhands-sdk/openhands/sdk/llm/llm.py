@@ -27,6 +27,8 @@ from typing import (
     get_args,
     get_origin,
 )
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from pydantic import (
     BaseModel,
@@ -35,10 +37,13 @@ from pydantic import (
     PrivateAttr,
     SecretStr,
     computed_field,
+    model_serializer,
     model_validator,
 )
 from pydantic.json_schema import SkipJsonSchema
+from pydantic_core import PydanticSerializationError
 
+from openhands.sdk.llm._chat_transport import ChatTransport
 from openhands.sdk.llm._response_stream import (
     OutputItemEvent,
     ResponseStreamEvent,
@@ -72,6 +77,8 @@ from openhands.sdk.llm.utils.runtime_metadata import (
 from openhands.sdk.settings.metadata import SettingProminence, field_meta
 from openhands.sdk.trajectory.capture import (
     capture_attempt,
+    captured_attempt_id,
+    raw_response_recorder,
     record_fragment,
     record_request,
     record_response,
@@ -85,6 +92,7 @@ if TYPE_CHECKING:  # type hints only, avoid runtime import cycle
     from openhands.sdk.llm.auth import SupportedVendor
     from openhands.sdk.llm.auth.openai import OpenAIAuthMethod
     from openhands.sdk.llm.call_context import LLMCallContext
+    from openhands.sdk.llm.utils.provider_usage import ProviderUsage
     from openhands.sdk.tool.tool import ToolDefinition
 
 from openhands.sdk.llm.auth.openai import transform_for_subscription
@@ -123,6 +131,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIStreamEvents,
 )
 from litellm.types.utils import (
+    Choices,
     Delta,
     ModelResponse,
     ModelResponseStream,
@@ -133,8 +142,15 @@ from litellm.utils import (
     token_counter,
 )
 
-# OpenHands utilities
 from openhands.sdk.llm.call_context import resolve_llm_call_context
+
+# OpenHands utilities
+from openhands.sdk.llm.chat_replay import (
+    ChatReplay,
+    chat_route,
+    merge_reasoning_details,
+    read_details,
+)
 from openhands.sdk.llm.exceptions import (
     LLMContextWindowTooSmallError,
     LLMNoResponseError,
@@ -178,6 +194,14 @@ from openhands.sdk.logger import ENV_LOG_DIR, get_logger
 
 
 logger = get_logger(__name__)
+
+REASONING_EFFORT_LEVELS: tuple[str, ...] = (
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+)
 
 litellm.modify_params = True
 
@@ -260,6 +284,10 @@ def __getattr__(name: str) -> Any:
 
         return LLMCallContext
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _new_attempt_id() -> str:
+    return captured_attempt_id() or uuid4().hex
 
 
 class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
@@ -500,7 +528,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             "Explicit model capability overrides. Supported keys include "
             "supports_reasoning_effort, thinking_mode (adaptive, manual, none, "
             "or unknown), supports_sampling_params, supports_prompt_cache, "
-            "supports_stop_words, supports_responses_api, supports_vision, and "
+            "supports_stop_words, supports_responses_api, supports_vision, "
+            "send_reasoning_content (False also disables OpenRouter details), and "
             "supports_prompt_cache_retention. Overrides take precedence over "
             "LiteLLM metadata and SDK fallbacks."
         ),
@@ -1334,22 +1363,72 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 return
             yield item
 
+    def _chat_replay_base(self) -> str | None:
+        provider = self._provider_info
+        if provider is None or provider.api_base:
+            return provider.api_base if provider else self.base_url
+        if provider.name == "litellm_proxy":
+            return os.getenv("LITELLM_PROXY_API_BASE")
+        if provider.name == "openrouter":
+            return (
+                litellm.api_base
+                or os.getenv("OPENROUTER_API_BASE")
+                or "https://openrouter.ai/api/v1"
+            )
+        if provider.name == "openai":
+            return (
+                litellm.api_base
+                or os.getenv("OPENAI_BASE_URL")
+                or os.getenv("OPENAI_API_BASE")
+                or "https://api.openai.com/v1"
+            )
+        return self.base_url
+
+    def _chat_replay_route(self) -> str:
+        return chat_route(
+            self._infer_litellm_provider(), self.model, self._chat_replay_base()
+        )
+
+    def _is_openrouter_chat(self) -> bool:
+        return (
+            self._infer_litellm_provider() == "openrouter"
+            or urlsplit(self._chat_replay_base() or "").hostname == "openrouter.ai"
+        )
+
     def _build_completion_result(
-        self, resp: ModelResponse, session: LLMSession | None = None
+        self,
+        resp: ModelResponse,
+        session: LLMSession | None = None,
+        *,
+        attempt_id: str | None = None,
+        provider_usage: ProviderUsage | None = None,
     ) -> LLMResponse:
         """Convert a raw :class:`ModelResponse` into an :class:`LLMResponse`."""
         if session is None:
             session = self.session
         first_choice = resp["choices"][0]
-        message = Message.from_llm_chat_message(first_choice["message"])
+        raw_message = first_choice["message"]
+        message = Message.from_llm_chat_message(raw_message)
+        details = read_details(raw_message) if self._is_openrouter_chat() else None
+        if message.reasoning_content or message.thinking_blocks or details:
+            message.chat_replay = ChatReplay(
+                route=self._chat_replay_route(), reasoning_details=details or []
+            )
         return LLMResponse(
             message=message,
             metrics=session.metrics.get_snapshot(),
             raw_response=resp,
+            attempt_id=attempt_id,
+            provider_usage=provider_usage,
         )
 
     def _build_responses_result(
-        self, resp: ResponsesAPIResponse, session: LLMSession | None = None
+        self,
+        resp: ResponsesAPIResponse,
+        session: LLMSession | None = None,
+        *,
+        attempt_id: str | None = None,
+        provider_usage: ProviderUsage | None = None,
     ) -> LLMResponse:
         """Convert a raw :class:`ResponsesAPIResponse` into an :class:`LLMResponse`."""
         if session is None:
@@ -1359,6 +1438,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             message=message,
             metrics=session.metrics.get_snapshot(),
             raw_response=resp,
+            attempt_id=attempt_id,
+            provider_usage=provider_usage,
         )
 
     def _build_responses_call_kwargs(
@@ -1450,7 +1531,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         *,
         stream: object = None,
         transport: ResponsesTransport | None = None,
-    ) -> ResponsesAPIResponse:
+        attempt_id: str | None = None,
+    ) -> tuple[ResponsesAPIResponse, ProviderUsage | None]:
         """Validate and patch the completed response from a Responses stream.
 
         Raises:
@@ -1474,16 +1556,19 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         if session is None:
             session = self.session
         wire_usage = transport.bind(completed_resp) if transport is not None else None
+        provider_usage = wire_usage.reported() if wire_usage else None
         header = responses_stream_cost_header(stream)
         if header is None and wire_usage is not None and transport is not None:
             header = transport.buffered_header
         session.telemetry.on_response(
             completed_resp,
             provider_info=self._provider_info,
+            attempt_id=attempt_id,
+            provider_usage=provider_usage,
             wire_cost_header=header,
             wire_usage=wire_usage,
         )
-        return completed_resp
+        return completed_resp, provider_usage
 
     def _prepare_completion_params(
         self,
@@ -1492,6 +1577,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool,
         kwargs: dict[str, Any],
         call_context: LLMCallContext | None = None,
+        add_summary: bool = True,
     ) -> tuple[
         list[dict[str, Any]],
         list[ChatCompletionToolParam],
@@ -1513,6 +1599,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             add_security_risk_prediction,
             kwargs,
             call_context=call_context,
+            add_summary=add_summary,
         )
 
     async def _aprepare_completion_params(
@@ -1522,6 +1609,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool,
         kwargs: dict[str, Any],
         call_context: LLMCallContext | None = None,
+        add_summary: bool = True,
     ) -> tuple[
         list[dict[str, Any]],
         list[ChatCompletionToolParam],
@@ -1543,6 +1631,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             add_security_risk_prediction,
             kwargs,
             call_context=call_context,
+            add_summary=add_summary,
         )
 
     def _finalize_completion_params(
@@ -1552,6 +1641,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool,
         kwargs: dict[str, Any],
         call_context: LLMCallContext | None = None,
+        add_summary: bool = True,
     ) -> tuple[
         list[dict[str, Any]],
         list[ChatCompletionToolParam],
@@ -1579,6 +1669,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             cc_tools = [
                 t.to_openai_tool(
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                 )
                 for t in tools
             ]
@@ -1594,6 +1685,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 cc_tools or [],
                 kwargs,
                 include_security_params=add_security_risk_prediction,
+                include_summary_param=add_summary,
             )
 
         # 3) normalize provider params
@@ -1651,6 +1743,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool,
         kwargs: dict[str, Any],
         call_context: LLMCallContext | None = None,
+        add_summary: bool = True,
     ) -> tuple[
         str | None,
         list[dict[str, Any]],
@@ -1675,6 +1768,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             add_security_risk_prediction,
             kwargs,
             call_context=call_context,
+            add_summary=add_summary,
         )
 
     async def _aprepare_responses_params(
@@ -1686,6 +1780,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool,
         kwargs: dict[str, Any],
         call_context: LLMCallContext | None = None,
+        add_summary: bool = True,
     ) -> tuple[
         str | None,
         list[dict[str, Any]],
@@ -1709,6 +1804,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             add_security_risk_prediction,
             kwargs,
             call_context=call_context,
+            add_summary=add_summary,
         )
 
     def _finalize_responses_params(
@@ -1721,6 +1817,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool,
         kwargs: dict[str, Any],
         call_context: LLMCallContext | None = None,
+        add_summary: bool = True,
     ) -> tuple[
         str | None,
         list[dict[str, Any]],
@@ -1742,6 +1839,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             [
                 t.to_responses_tool(
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                 )
                 for t in tools
             ]
@@ -1788,6 +1886,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         cc_tools: list[ChatCompletionToolParam],
         add_security_risk_prediction: bool,
         session: LLMSession | None = None,
+        attempt_id: str | None = None,
+        provider_usage: ProviderUsage | None = None,
+        add_summary: bool = True,
     ) -> ModelResponse:
         """Post-process a chat completion response inside the retry boundary.
 
@@ -1808,6 +1909,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 nonfncall_msgs=formatted_messages,
                 tools=cc_tools,
                 include_security_params=add_security_risk_prediction,
+                include_summary_param=add_summary,
             )
 
         # 6) telemetry
@@ -1816,6 +1918,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         session.telemetry.on_response(
             resp,
             raw_resp=raw_resp,
+            attempt_id=attempt_id,
+            provider_usage=provider_usage,
             provider_info=self._provider_info,
         )
 
@@ -1844,6 +1948,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             or message.tool_calls
             or message.reasoning_content
             or message.thinking_blocks
+            or (self._is_openrouter_chat() and read_details(choice["message"]))
         ):
             raise LLMNoResponseError(
                 "Response choices[0] message has no content, tool calls, or "
@@ -1860,6 +1965,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool = False,
         on_token: TokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs,
     ) -> LLMResponse:
         """Generate a response using the configured API mode."""
@@ -1870,6 +1977,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 include=include,
                 store=store,
                 add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
                 on_token=on_token,
                 call_context=call_context,
                 **kwargs,
@@ -1878,6 +1986,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             messages=messages,
             tools=tools,
             add_security_risk_prediction=add_security_risk_prediction,
+            add_summary=add_summary,
             on_token=on_token,
             call_context=call_context,
             **kwargs,
@@ -1892,6 +2001,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool = False,
         on_token: AnyTokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs,
     ) -> LLMResponse:
         """Async variant of :meth:`generate`."""
@@ -1902,6 +2013,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 include=include,
                 store=store,
                 add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
                 on_token=on_token,
                 call_context=call_context,
                 **kwargs,
@@ -1910,6 +2022,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             messages=messages,
             tools=tools,
             add_security_risk_prediction=add_security_risk_prediction,
+            add_summary=add_summary,
             on_token=on_token,
             call_context=call_context,
             **kwargs,
@@ -1926,6 +2039,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool = False,
         on_token: TokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs,
     ) -> LLMResponse:
         """Generate a completion from the language model.
@@ -1982,31 +2097,44 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             add_security_risk_prediction,
             kwargs,
             call_context=call_context,
+            add_summary=add_summary,
         )
 
         @self._make_retry_decorator()
         @capture_attempt(self.usage_id)
-        def _one_attempt(**retry_kwargs: Any) -> ModelResponse:
+        def _one_attempt(
+            **retry_kwargs: Any,
+        ) -> tuple[ModelResponse, str, ProviderUsage | None]:
+            attempt_id = _new_attempt_id()
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
             final_kwargs = {**call_kwargs, **retry_kwargs}
+            transport = ChatTransport(on_body=raw_response_recorder())
             resp = self._transport_call(
+                observer=transport,
                 messages=formatted_messages,
                 **final_kwargs,
                 enable_streaming=enable_streaming,
                 on_token=on_token,
             )
+            provider_usage = transport.bind(resp.id)
             resp = self._validate_chat_response(
                 resp,
                 use_mock_tools=use_mock_tools,
                 formatted_messages=formatted_messages,
                 cc_tools=cc_tools,
                 add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
                 session=session,
+                attempt_id=attempt_id,
+                provider_usage=provider_usage,
             )
-            return resp
+            return resp, attempt_id, provider_usage
 
         try:
-            return self._build_completion_result(_one_attempt(), session)
+            result, attempt_id, provider_usage = _one_attempt()
+            return self._build_completion_result(
+                result, session, attempt_id=attempt_id, provider_usage=provider_usage
+            )
         except Exception as e:
             # If the prompt cache content is too small for the provider's
             # minimum token threshold (e.g., Vertex AI requires ≥4096 tokens),
@@ -2021,6 +2149,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     messages,
                     tools,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=on_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2036,6 +2165,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     messages,
                     tools,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=on_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2046,6 +2176,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     messages,
                     tools,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=on_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2064,6 +2195,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool = False,
         on_token: AnyTokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs,
     ) -> LLMResponse:
         """Async variant of :meth:`completion`.
@@ -2106,32 +2239,45 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             add_security_risk_prediction,
             kwargs,
             call_context=call_context,
+            add_summary=add_summary,
         )
 
         @self._make_retry_decorator()
         @capture_attempt(self.usage_id)
         @self._async_hard_timeout_decorator()
-        async def _one_attempt(**retry_kwargs: Any) -> ModelResponse:
+        async def _one_attempt(
+            **retry_kwargs: Any,
+        ) -> tuple[ModelResponse, str, ProviderUsage | None]:
+            attempt_id = _new_attempt_id()
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
             final_kwargs = {**call_kwargs, **retry_kwargs}
+            transport = ChatTransport(on_body=raw_response_recorder())
             resp = await self._atransport_call(
+                observer=transport,
                 messages=formatted_messages,
                 **final_kwargs,
                 enable_streaming=enable_streaming,
                 on_token=on_token,
             )
+            provider_usage = transport.bind(resp.id)
             resp = self._validate_chat_response(
                 resp,
                 use_mock_tools=use_mock_tools,
                 formatted_messages=formatted_messages,
                 cc_tools=cc_tools,
                 add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
                 session=session,
+                attempt_id=attempt_id,
+                provider_usage=provider_usage,
             )
-            return resp
+            return resp, attempt_id, provider_usage
 
         try:
-            return self._build_completion_result(await _one_attempt(), session)
+            result, attempt_id, provider_usage = await _one_attempt()
+            return self._build_completion_result(
+                result, session, attempt_id=attempt_id, provider_usage=provider_usage
+            )
         except Exception as e:
             # If the prompt cache content is too small for the provider's
             # minimum token threshold (e.g., Vertex AI requires ≥4096 tokens),
@@ -2146,6 +2292,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     messages,
                     tools,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=on_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2164,6 +2311,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     messages,
                     tools,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=on_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2177,6 +2325,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     messages,
                     tools,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=_fb_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2197,6 +2346,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool = False,
         on_token: TokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs,
     ) -> LLMResponse:
         """Alternative invocation path using OpenAI Responses API via LiteLLM.
@@ -2254,17 +2405,21 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             add_security_risk_prediction,
             kwargs,
             call_context=call_context,
+            add_summary=add_summary,
         )
 
         @self._make_retry_decorator()
         @capture_attempt(self.usage_id)
-        def _one_attempt(**retry_kwargs: Any) -> ResponsesAPIResponse:
+        def _one_attempt(
+            **retry_kwargs: Any,
+        ) -> tuple[ResponsesAPIResponse, str, ProviderUsage | None]:
+            attempt_id = _new_attempt_id()
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
             final_kwargs = {**call_kwargs, **retry_kwargs}
             litellm_kwargs = self._build_responses_call_kwargs(
                 input_items, instructions, resp_tools, final_kwargs
             )
-            transport = ResponsesTransport(collect_tokens=False)
+            transport = ResponsesTransport(collect_tokens=True)
             ret = litellm_responses(
                 **transport.with_observed_client(
                     record_request(litellm_kwargs, "responses"), use_async=False
@@ -2274,6 +2429,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             if isinstance(ret, ResponsesAPIResponse):
                 record_response(ret)
                 wire_usage = transport.bind(ret)
+                provider_usage = wire_usage.reported() if wire_usage else None
                 if user_enable_streaming:
                     logger.warning(
                         "Responses streaming was requested, but the "
@@ -2283,10 +2439,12 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 session.telemetry.on_response(
                     ret,
                     provider_info=self._provider_info,
+                    attempt_id=attempt_id,
+                    provider_usage=provider_usage,
                     wire_cost_header=transport.buffered_header if wire_usage else None,
                     wire_usage=wire_usage,
                 )
-                return ret
+                return ret, attempt_id, provider_usage
 
             # When stream=True, LiteLLM returns a streaming
             # iterator rather than a single ResponsesAPIResponse.
@@ -2322,20 +2480,24 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     close_responses_stream(ret)
 
                 completed_response = get_completed_response(ret, completed_response)
-                response = self._finalize_stream_response(
+                response, provider_usage = self._finalize_stream_response(
                     completed_response,
                     collected_output_items,
                     session,
                     stream=ret,
                     transport=transport,
+                    attempt_id=attempt_id,
                 )
                 record_response(response)
-                return response
+                return response, attempt_id, provider_usage
 
             raise AssertionError(f"Expected ResponsesAPIResponse, got {type(ret)}")
 
         try:
-            return self._build_responses_result(_one_attempt(), session)
+            result, attempt_id, provider_usage = _one_attempt()
+            return self._build_responses_result(
+                result, session, attempt_id=attempt_id, provider_usage=provider_usage
+            )
         except Exception as e:
             # If the prompt cache content is too small for the provider's
             # minimum token threshold (e.g., Vertex AI requires ≥4096 tokens),
@@ -2352,6 +2514,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     include,
                     store,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=on_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2369,6 +2532,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     include,
                     store,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=on_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2381,6 +2545,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     include,
                     store,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=on_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2401,6 +2566,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         add_security_risk_prediction: bool = False,
         on_token: AnyTokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs,
     ) -> LLMResponse:
         """Async variant of :meth:`responses`.
@@ -2444,6 +2611,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             add_security_risk_prediction,
             kwargs,
             call_context=call_context,
+            add_summary=add_summary,
         )
 
         @self._make_retry_decorator()
@@ -2451,7 +2619,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         @self._async_hard_timeout_decorator()
         async def _one_attempt(
             **retry_kwargs: Any,
-        ) -> ResponsesAPIResponse:
+        ) -> tuple[ResponsesAPIResponse, str, ProviderUsage | None]:
+            attempt_id = _new_attempt_id()
             session.telemetry.on_request(telemetry_ctx=telemetry_ctx)
             final_kwargs = {**call_kwargs, **retry_kwargs}
             auth_values = await self._aget_litellm_auth_values()
@@ -2462,7 +2631,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 final_kwargs,
                 auth_values=auth_values,
             )
-            transport = ResponsesTransport(collect_tokens=False)
+            transport = ResponsesTransport(collect_tokens=True)
             ret = await litellm_aresponses(
                 **transport.with_observed_client(
                     record_request(litellm_kwargs, "responses"), use_async=True
@@ -2472,6 +2641,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             if isinstance(ret, ResponsesAPIResponse):
                 record_response(ret)
                 wire_usage = transport.bind(ret)
+                provider_usage = wire_usage.reported() if wire_usage else None
                 if user_enable_streaming:
                     logger.warning(
                         "Responses streaming was requested, but the "
@@ -2481,10 +2651,12 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 session.telemetry.on_response(
                     ret,
                     provider_info=self._provider_info,
+                    attempt_id=attempt_id,
+                    provider_usage=provider_usage,
                     wire_cost_header=transport.buffered_header if wire_usage else None,
                     wire_usage=wire_usage,
                 )
-                return ret
+                return ret, attempt_id, provider_usage
 
             # When stream=True, LiteLLM returns a streaming
             # iterator rather than a single ResponsesAPIResponse.
@@ -2543,20 +2715,24 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                             await _invoke_token_callback(stream_cb, delta_chunk)
 
                 completed_response = get_completed_response(ret, completed_response)
-                response = self._finalize_stream_response(
+                response, provider_usage = self._finalize_stream_response(
                     completed_response,
                     collected_output_items,
                     session,
                     stream=ret,
                     transport=transport,
+                    attempt_id=attempt_id,
                 )
                 record_response(response)
-                return response
+                return response, attempt_id, provider_usage
 
             raise AssertionError(f"Expected ResponsesAPIResponse, got {type(ret)}")
 
         try:
-            return self._build_responses_result(await _one_attempt(), session)
+            result, attempt_id, provider_usage = await _one_attempt()
+            return self._build_responses_result(
+                result, session, attempt_id=attempt_id, provider_usage=provider_usage
+            )
         except Exception as e:
             # If the prompt cache content is too small for the provider's
             # minimum token threshold (e.g., Vertex AI requires ≥4096 tokens),
@@ -2573,6 +2749,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     include,
                     store,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=on_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2593,6 +2770,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     include,
                     store,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=on_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2606,6 +2784,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     include,
                     store,
                     add_security_risk_prediction=add_security_risk_prediction,
+                    add_summary=add_summary,
                     on_token=_fb_token,
                     call_context=call_context,
                     **_caller_kwargs,
@@ -2760,6 +2939,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         assert isinstance(response, ModelResponse), (
             f"Expected ModelResponse, got {type(response)}"
         )
+        details = merge_reasoning_details(chunks)
+        if details and response.choices:
+            first = response.choices[0]
+            if isinstance(first, Choices):
+                first.message = first.message.model_copy(
+                    update={"reasoning_details": details}
+                )
         # LiteLLM's builder drops extra fields from its streamed chunks.
         for chunk in reversed(chunks):
             end_turn = (chunk.model_extra or {}).get("end_turn")
@@ -2772,6 +2958,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         *,
         messages: list[dict[str, Any]],
         enable_streaming: bool = False,
+        observer: ChatTransport | None = None,
         on_token: TokenCallbackType | None = None,
         **kwargs,
     ) -> ModelResponse:
@@ -2782,17 +2969,20 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             self.timeout,
             asynchronous=False,
         ) as guarded:
+            params = record_request(
+                self._prepare_transport_kwargs(
+                    messages=messages,
+                    enable_streaming=enable_streaming,
+                    **{**kwargs, **guarded},
+                ),
+                "chat",
+            )
             ret = litellm_completion(
-                **record_request(
-                    self._prepare_transport_kwargs(
-                        messages=messages,
-                        enable_streaming=enable_streaming,
-                        **{**kwargs, **guarded},
-                    ),
-                    "chat",
-                )
+                **(observer.observe_request(params) if observer else params)
             )
             if enable_streaming and on_token is not None:
+                if observer is not None:
+                    observer.observe_stream(ret)
                 record_stream(ret)
                 chunks: list[ModelResponseStream] = []
                 stream = cast(Iterable[ModelResponseStream], ret)
@@ -2813,6 +3003,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         *,
         messages: list[dict[str, Any]],
         enable_streaming: bool = False,
+        observer: ChatTransport | None = None,
         on_token: AnyTokenCallbackType | None = None,
         **kwargs,
     ) -> ModelResponse:
@@ -2826,19 +3017,21 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             asynchronous=True,
         ) as guarded:
             try:
-                ret = await litellm_acompletion(
-                    **record_request(
-                        self._prepare_transport_kwargs(
-                            messages=messages,
-                            enable_streaming=enable_streaming,
-                            auth_values=auth_values,
-                            **{**kwargs, **guarded},
-                        ),
-                        "chat",
-                    )
+                params = record_request(
+                    self._prepare_transport_kwargs(
+                        messages=messages,
+                        enable_streaming=enable_streaming,
+                        auth_values=auth_values,
+                        **{**kwargs, **guarded},
+                    ),
+                    "chat",
                 )
-
+                ret = await litellm_acompletion(
+                    **(observer.observe_request(params) if observer else params)
+                )
                 if enable_streaming and on_token is not None:
+                    if observer is not None:
+                        observer.observe_stream(ret)
                     record_stream(ret)
                     chunks: list[ModelResponseStream] = []
                     # Some litellm wrappers (lmnr 0.7.47's instrumentor) hand
@@ -2909,6 +3102,17 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             model_info=self._model_info,
             overrides=self.capability_overrides,
         )
+
+    def supports_reasoning_effort(self) -> bool:
+        return self._model_features().supports_reasoning_effort
+
+    def available_reasoning_efforts(self) -> tuple[str, ...]:
+        if not self.supports_reasoning_effort():
+            return ()
+        current = self.reasoning_effort
+        if current and current not in REASONING_EFFORT_LEVELS:
+            return (*REASONING_EFFORT_LEVELS, current)
+        return REASONING_EFFORT_LEVELS
 
     def _provider_has_joint_token_budget(self) -> bool:
         """Whether the provider enforces input + max_tokens <= context_window.
@@ -3380,16 +3584,32 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             else model_features.force_string_serializer
         )
         send_reasoning_content = model_features.send_reasoning_content
-        return [
-            message.to_chat_dict(
+        route = self._chat_replay_route()
+        result = []
+        for message in messages:
+            replay = message.chat_replay
+            same_route = replay is None or replay.route == route
+            wire = message.to_chat_dict(
                 cache_enabled=cache_enabled,
                 vision_enabled=vision_enabled,
                 function_calling_enabled=function_calling_enabled,
                 force_string_serializer=force_string_serializer,
-                send_reasoning_content=send_reasoning_content,
+                send_reasoning_content=send_reasoning_content and same_route,
             )
-            for message in messages
-        ]
+            if not same_route:
+                wire.pop("thinking_blocks", None)
+            if (
+                message.role == "assistant"
+                and replay
+                and same_route
+                and replay.reasoning_details
+                and self._is_openrouter_chat()
+                and self.capability_overrides.get("send_reasoning_content") is not False
+            ):
+                wire.pop("reasoning_content", None)
+                wire["reasoning_details"] = replay.reasoning_details
+            result.append(wire)
+        return result
 
     def format_messages_for_llm(self, messages: list[Message]) -> list[dict]:
         """Formats Message objects for LLM consumption."""
@@ -3498,6 +3718,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         messages: list[Message],
         tools: Sequence[ToolDefinition] | None = None,
         add_security_risk_prediction: bool = False,
+        add_summary: bool = True,
     ) -> int:
         logger.debug(
             "Message objects now include serialized tool calls in token counting"
@@ -3506,6 +3727,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         cc_tools = [
             tool.to_openai_tool(
                 add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
             )
             for tool in tools or []
         ]
@@ -3517,6 +3739,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 cc_tools,
                 tool_call_state,
                 include_security_params=add_security_risk_prediction,
+                include_summary_param=add_summary,
             )
             cc_tools = []
 
@@ -3616,6 +3839,30 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 if isinstance(parsed_arguments, dict):
                     function["arguments"] = parsed_arguments
         return template_messages
+
+    @model_serializer(mode="wrap")
+    def _serialize_explicit_null_reasoning_effort(self, handler, info):
+        try:
+            data = handler(self)
+        except PydanticSerializationError as exc:
+            # Pydantic can drop the original cause across wrap serializers; restore
+            # it so API routes keep translating missing ciphers to 503 responses.
+            if "MissingCipherError:" in str(exc):
+                from openhands.sdk.utils.pydantic_secrets import MissingCipherError
+
+                raise MissingCipherError(
+                    "Cannot encrypt secret: no cipher configured. "
+                    "Set OH_SECRET_KEY environment variable."
+                ) from exc
+            raise
+        if (
+            isinstance(data, dict)
+            and info.exclude_none
+            and self.reasoning_effort is None
+            and "reasoning_effort" in self.model_fields_set
+        ):
+            data["reasoning_effort"] = None
+        return data
 
     @classmethod
     def from_persisted(

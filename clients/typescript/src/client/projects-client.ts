@@ -1,5 +1,6 @@
 import { HttpClient } from './http-client';
-import type { StartConversationRequest } from '../generated/agent-server-schema';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
+import type { MetricsSnapshot, StartConversationRequest } from '../generated/agent-server-schema';
 
 /**
  * Projects (`/api/projects`): a named group of conversations led by an
@@ -15,6 +16,8 @@ import type { StartConversationRequest } from '../generated/agent-server-schema'
 export interface ProjectsClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
   timeout?: number;
 }
 
@@ -91,6 +94,44 @@ export interface ProjectConversationsResponse {
   project_id: string;
   coordinator: ProjectConversation | null;
   conversations: ProjectConversation[];
+}
+
+/** Usage summed over some ledgers; amounts in different currencies are never added. */
+export interface ProjectSpend {
+  /** The model, on a per-model entry. */
+  model_name: string | null;
+  /** The cost when it is in one currency (`currency`); `null` when it mixes currencies. */
+  cost: number | null;
+  /** ISO 4217 code of `cost`; `null` with `cost`. */
+  currency: string | null;
+  /** The cost per ISO 4217 currency code. */
+  cost_by_currency: Record<string, number>;
+  /** `false` when some tokens came with no cost (a model without a known price). */
+  priced: boolean;
+  accumulated_token_usage: MetricsSnapshot['accumulated_token_usage'];
+}
+
+/** One member conversation's LLM usage, all its models together. */
+export interface ProjectConversationUsage {
+  conversation_id: string;
+  title: string | null;
+  /** Whether this is the project's coordinator. */
+  coordinator: boolean;
+  /** `null` when the conversation's saved state can't be read. */
+  usage: ProjectSpend | null;
+}
+
+/** What a project has cost. Resolved and archived members count. */
+export interface ProjectUsage {
+  project_id: string;
+  /** Every member conversation's usage. */
+  total: ProjectSpend;
+  /** `false` when some member's usage couldn't be read; `total` leaves those out. */
+  complete: boolean;
+  /** The total by model, costliest first. */
+  models: ProjectSpend[];
+  /** The coordinator first, then the others, costliest first. */
+  conversations: ProjectConversationUsage[];
 }
 
 /** A coordinator conversation the server starts together with the project. */
@@ -200,6 +241,8 @@ export class ProjectsClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       timeout: options.timeout || 60000,
     });
   }
@@ -255,6 +298,12 @@ export class ProjectsClient {
       coordinator: response.data.coordinator ?? null,
       conversations: response.data.conversations ?? [],
     };
+  }
+
+  /** What the project has cost: every member's LLM usage, summed, with a row each. */
+  async getUsage(projectId: string): Promise<ProjectUsage> {
+    const response = await this.client.get<ProjectUsage>(projectPath(projectId, '/usage'));
+    return response.data;
   }
 
   /** Take a conversation out of the project. The coordinator cannot leave (409). */
