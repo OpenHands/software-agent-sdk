@@ -67,7 +67,19 @@ class _StreamGuardLLM(TestLLM):
         ),
         # unparseable -> conservative (keeps the caller working)
         ("I cannot decide.", 0.0, False, "Judge verdict could not be parsed."),
-        ('{"score": 1.0, "complete": "false"}', 1.0, False, ""),
+        (
+            '{"score": 1.0, "complete": "false"}',
+            0.0,
+            False,
+            "Judge verdict could not be parsed.",
+        ),
+        (
+            '{"score":"invalid","complete":true}',
+            0.0,
+            False,
+            "Judge verdict could not be parsed.",
+        ),
+        ('{"complete":true}', 0.0, False, "Judge verdict could not be parsed."),
         # out-of-range score is clamped into [0, 1]
         ('{"score": 1.5, "complete": true, "missing": ""}', 1.0, True, ""),
     ],
@@ -77,6 +89,8 @@ class _StreamGuardLLM(TestLLM):
         "json-in-fence",
         "unparseable",
         "malformed-bool",
+        "malformed-score",
+        "missing-score",
         "clamped-score",
     ],
 )

@@ -433,6 +433,66 @@ def test_pending_question_blocks_goal_resume_over_http(
         conversation.close()
 
 
+def test_goal_blocked_correction_returns_control_over_http(server_env, monkeypatch):
+    judge_failure = '{"score":0.2,"complete":false,"missing":"tests"}'
+    llm = TestLLM.from_messages(
+        [
+            Message(role="assistant", content=[TextContent(text=text)])
+            for text in ("Initial reply", judge_failure)
+        ]
+    )
+
+    async def complete(self, messages, **kwargs):
+        return await llm.acompletion(messages, **kwargs)
+
+    monkeypatch.setattr(LLM, "acompletion", complete)
+    terminal = Queue()
+
+    def on_event(event):
+        if isinstance(event, ConversationStateUpdateEvent) and event.key == "goal":
+            if not event.value["active"]:
+                terminal.put(event.value)
+
+    command = python_command(
+        "import sys; sys.exit(0 if 'Ship the fix' in sys.stdin.read() else 2)"
+    )
+    workspace = RemoteWorkspace(
+        host=server_env["host"], working_dir=str(server_env["workspace_path"])
+    )
+    conversation = Conversation(
+        agent=Agent(
+            llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")),
+            tools=[],
+        ),
+        workspace=workspace,
+        callbacks=[on_event],
+        visualizer=None,
+        hook_config=HookConfig(
+            user_prompt_submit=[HookMatcher(hooks=[HookDefinition(command=command)])]
+        ),
+    )
+    try:
+        path = f"/api/conversations/{conversation.id}/goal"
+        with httpx.Client(base_url=server_env["host"], timeout=15) as client:
+            client.post(path, json={"objective": "Ship the fix"}).raise_for_status()
+            status = terminal.get(timeout=15)
+            assert status["status"] == "interrupted"
+            assert status["delivery"] == "blocked"
+            assert status["verdict"]["missing"] == "tests"
+            assert status["iteration"] == 1
+            assert status["evaluation_id"]
+            assert llm.call_count == 2
+            assert (
+                sum(
+                    isinstance(e, MessageEvent) and e.source == "user"
+                    for e in conversation.state.events
+                )
+                == 1
+            )
+    finally:
+        conversation.close()
+
+
 def test_recovery_provenance_served_over_http_and_websocket(server_env):
     recovery = AgentErrorEvent(
         error="Interrupted execution",

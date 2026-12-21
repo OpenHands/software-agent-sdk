@@ -29,6 +29,7 @@ from openhands.agent_server.exceptions import (
     GoalAlreadyRunning,
     ServiceInactive,
 )
+from openhands.agent_server.goal_session import GoalSession, last_goal_event
 from openhands.agent_server.managed_llm_key import register_managed_llm_key_refresh
 from openhands.agent_server.models import (
     ConfirmationResponseRequest,
@@ -40,7 +41,7 @@ from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.utils import utc_now
-from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
+from openhands.sdk import LLM, AgentBase, Event, Message, get_logger
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.acp_agent import ACTIVITY_SIGNAL_INTERVAL
 from openhands.sdk.agent.acp_file_credentials import (
@@ -55,17 +56,7 @@ from openhands.sdk.conversation.event_store import (
 )
 from openhands.sdk.conversation.events_list_base import EventsListBase
 from openhands.sdk.conversation.exceptions import ConversationRunError
-from openhands.sdk.conversation.goal import (
-    GoalAsked,
-    GoalController,
-    GoalDone,
-    GoalOutcome,
-    GoalStatus,
-    GoalStatusName,
-    GoalStep,
-    GoalVerdict,
-)
-from openhands.sdk.conversation.goal.prompts import RESUME_PROMPT
+from openhands.sdk.conversation.goal import GoalOutcome, GoalStatus
 from openhands.sdk.conversation.impl.local_conversation import (
     ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID,
     ACP_SUPERSEDE_INFLIGHT_PROMPT,
@@ -112,6 +103,7 @@ from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
 from openhands.sdk.io import LocalFileStore
+from openhands.sdk.llm.call_context import llm_call_context_scope
 from openhands.sdk.llm.streaming import LLMStreamChunk
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.mcp.utils import MCPToolProvider
@@ -1756,6 +1748,7 @@ class EventService:
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
         approve_pending_actions: bool = False,
+        _goal: GoalSession | None = None,
     ):
         """Run the conversation asynchronously in the background.
 
@@ -1912,9 +1905,10 @@ class EventService:
                     self._run_heartbeat_task = asyncio.create_task(
                         _pulse_execution_activity(heartbeat_stop)
                     )
+                    driver = _goal or conversation
                     if has_native_arun:
                         try:
-                            await conversation.arun()
+                            await driver.arun()
                         finally:
                             # CAVEAT: on interrupt(), the CancelledError that
                             # stops arun() stops the heartbeat here too, but
@@ -1926,9 +1920,7 @@ class EventService:
                             # dispatched tool call has already finished.
                             heartbeat_stop.set()
                     else:
-                        worker = loop.run_in_executor(
-                            self._run_executor, conversation.run
-                        )
+                        worker = loop.run_in_executor(self._run_executor, driver.run)
                         worker.add_done_callback(settle)
                         # Tied to the worker future itself (not the shielded
                         # await below) so a cancellation of this coroutine
@@ -2086,216 +2078,88 @@ class EventService:
         judge_llm: LLM | None = None,
         max_iterations: int = 10,
     ) -> None:
-        """Start a ``/goal`` loop inside this conversation.
+        """Start a Goal in this conversation using the supplied or agent LLM."""
+        await self._schedule_goal_loop(objective, judge_llm, max_iterations)
 
-        Sends the objective, runs the agent, and judges completion after each
-        run, re-prompting until the goal is done or ``max_iterations`` is
-        reached. All work stays in this conversation's event history and stream,
-        exactly like a normal run; this does not create another conversation.
+    async def resume_goal_loop(
+        self, *, judge_llm: LLM | None = None, max_iterations: int | None = None
+    ) -> None:
+        """Resume the interrupted Goal on the active branch."""
+        await self._schedule_goal_loop(None, judge_llm, max_iterations)
 
-        Args:
-            objective: The goal to pursue and audit against.
-            judge_llm: LLM that grades completion. Defaults to the agent's LLM.
-            max_iterations: Hard cap on audit rounds before giving up.
-
-        Raises:
-            ServiceInactive: If the service is inactive.
-            ValueError: If a goal loop is already running, no judge LLM is
-                available, or the objective is empty.
-        """
-        if not self._conversation or self._closing:
-            raise ServiceInactive()
-        if judge_llm is None:
-            judge_llm = getattr(self._conversation.agent, "llm", None)
-        if judge_llm is None:
-            raise ValueError("no_judge_llm")
-        # GoalController validates the objective/max_iterations (raises ValueError).
-        controller = GoalController(objective, judge_llm, max_iterations=max_iterations)
-        # Under _run_lock, atomically refuse a concurrent goal loop or active
-        # conversation run; otherwise /goal could judge an unrelated transcript.
+    async def _schedule_goal_loop(
+        self, objective: str | None, judge_llm: LLM | None, max_iterations: int | None
+    ) -> None:
+        generation = self._explicit_interrupt_generation
         async with self._run_lock:
-            if self._closing:
+            if self._closing or self._conversation is None:
                 raise ServiceInactive()
             if self._goal_loop_task is not None and not self._goal_loop_task.done():
                 raise GoalAlreadyRunning()
-            # _run_task first: a live run holds the state lock across its step,
-            # so reading execution status would block behind it.
-            if (self._run_task is not None and not self._run_task.done()) or (
-                await self._get_execution_status()
-                == ConversationExecutionStatus.RUNNING
-            ):
+            if self._run_task is not None and not self._run_task.done():
                 raise ConversationAlreadyRunning()
-            # Re-check after the await above: close() runs without _run_lock, so
-            # it may have begun teardown meanwhile (mirrors run()'s post-status
-            # _closing re-check) -- avoid spawning a task close() won't cancel.
+            session = await self.run_state_op(
+                GoalSession.prepare,
+                self._conversation,
+                objective,
+                judge_llm,
+                max_iterations,
+            )
             if self._closing:
                 raise ServiceInactive()
+            if generation != self._explicit_interrupt_generation:
+                raise ValueError("interrupted")
+            if self._run_session_slot is None:
+                self._run_session_slot = await RunSlot.acquire(self._run_semaphore)
+            self._pin_run_session()
             self._goal_loop_outcome = None
-            await self._schedule_goal_loop(controller)
+            self._goal_loop_task = asyncio.create_task(
+                self._run_goal_loop(session, generation)
+            )
+            # Cancellation can precede the coroutine's first instruction.
+            self._goal_loop_task.add_done_callback(self._release_goal_slot)
 
-    async def _schedule_goal_loop(
-        self, controller: GoalController, *, resume: bool = False
-    ) -> None:
-        conversation = self.get_conversation()
+    def _release_goal_slot(self, task: asyncio.Task) -> None:
+        if self._goal_loop_task is task:
+            self._goal_loop_task = None
+        self._unpin_run_session()
 
-        def _require_answered() -> None:
-            with conversation._state:
-                if find_pending_ask_back(conversation._state.walk_back()) is not None:
-                    raise ValueError("pending_ask")
+    async def _run_goal_loop(self, session: GoalSession, generation: int) -> None:
+        task = asyncio.current_task()
+        assert task is not None
 
-        await self.run_state_op(_require_answered)
-        if self._closing:
-            raise ServiceInactive()
-        # Reserve capacity before spawning the loop so a full server refuses
-        # /goal with 429 up front (matching /run), rather than admitting the
-        # request and failing mid-loop.
-        slot = await RunSlot.acquire(self._run_semaphore)
-        if self._run_session_slot is None:
-            self._run_session_slot = slot
-        else:
-            slot.release()
-        # Hold the session permit for the loop's whole lifetime. Every round's
-        # run() reuses it (no fresh acquire), so a competitor cannot steal the
-        # permit during the judge call between rounds and turn the next round
-        # into a spurious 429.
-        self._pin_run_session()
-        self._goal_loop_task = asyncio.create_task(
-            self._run_goal_loop(controller, resume=resume)
-        )
-
-    async def _run_goal_loop(
-        self,
-        controller: GoalController,
-        *,
-        resume: bool = False,
-    ) -> None:
-        """Drive one active ``/goal`` loop inside this conversation.
-
-        Reuses the SDK's transport-agnostic ``GoalController`` for decisions;
-        this method owns only I/O: sending messages, awaiting each run, judging
-        off the event loop, and publishing goal-status updates.
-        """
-        conversation = self._conversation
-        if conversation is None:
-            return
-
-        def _snapshot_and_judge() -> GoalStep:
-            # Snapshot events under the conversation lock, then judge (an LLM
-            # call) with the lock released -- both on this worker thread.
-            with conversation._state:
-                events = list(conversation._state.events)
-            with bind_capture(conversation):
-                return controller.on_run_finished(events)
-
-        def _user(text: str) -> Message:
-            return Message(role="user", content=[TextContent(text=text)])
-
-        async def _emit_status(
-            *,
-            active: bool,
-            status: GoalStatusName,
-            verdict: GoalVerdict | None = None,
-        ) -> None:
-            # Persist + publish a goal-status update so a UI can render a chip.
-            # ConversationStateUpdateEvent is not LLM-convertible, so it never
-            # enters the agent's or the judge's context.
-            event = ConversationStateUpdateEvent(
-                key="goal",
-                value=GoalStatus(
-                    active=active,
-                    status=status,
-                    iteration=controller.iteration,
-                    max_iterations=controller.max_iterations,
-                    objective=controller.objective,
-                    verdict=verdict,
-                ).model_dump(),
+        def current() -> bool:
+            return (
+                self._goal_loop_task is task
+                and not task.cancelling()
+                and not self._closing
+                and self._explicit_interrupt_generation == generation
             )
 
-            def _persist() -> None:
-                with conversation._state:
-                    conversation._on_event(event)
-
-            await self.run_state_op(_persist)
-
         try:
-            await _emit_status(active=True, status="running")
-            nudge = RESUME_PROMPT if resume else controller.start()
-            await self.send_message(_user(nudge), run=False, _from_goal_loop=True)
-            while True:
-                try:
-                    await self.run()
-                except ConversationAlreadyRunning:
-                    pass
-                run_task = self._run_task
-                if run_task is not None:
-                    await asyncio.wait({run_task})
-                status = await self._get_execution_status()
-                if status in (
-                    ConversationExecutionStatus.PAUSED,
-                    ConversationExecutionStatus.ERROR,
+            await self.run_state_op(session.begin, current)
+            while not session.closed and current():
+                await self.run(_goal=session)
+                await self.wait_for_run_completion()
+                if not current():
+                    break
+                ctx = await self.run_state_op(session.snapshot)
+                if ctx is None or not current():
+                    break
+                with (
+                    bind_capture(session.conversation),
+                    llm_call_context_scope(session.conversation.get_llm_call_context()),
                 ):
-                    logger.info("Goal loop halted early: status=%s", status)
-                    await _emit_status(active=False, status="interrupted")
-                    return
-                if status == ConversationExecutionStatus.STUCK:
-                    # The stuck detector is a heuristic that often fires during
-                    # legitimate iteration (re-running a test, retrying an edit).
-                    # The goal loop already has an authoritative judge that
-                    # audits completion each round, so a STUCK run is not a
-                    # reason to halt the whole goal -- proceed to the judge and
-                    # let it decide continue-vs-stop (sending a followup nudge
-                    # that breaks the agent out of any genuine loop). Only
-                    # PAUSED/ERROR (real stop signals) terminate the goal.
-                    logger.info("Goal loop continuing past stuck run")
-                step = await self.run_state_op(_snapshot_and_judge)
-                if isinstance(step, GoalAsked):
-                    # The agent asked the user (ask_user). A followup would
-                    # land over the question, so stop here, resumable; the
-                    # user answers, then resumes the goal.
-                    logger.info("Goal loop stopped on a question for the user")
-                    await _emit_status(active=False, status="interrupted")
-                    return
-                if isinstance(step, GoalDone):
-                    self._goal_loop_outcome = step.outcome
-                    await _emit_status(
-                        active=False,
-                        status=step.outcome.status,
-                        verdict=step.outcome.verdict,
-                    )
-                    logger.info(
-                        "Goal %s after %d round(s)",
-                        step.outcome.status,
-                        step.outcome.iterations,
-                    )
-                    return
-                # Carry the round's verdict so a UI can show per-round judge
-                # feedback (score + what's missing), not just the final one.
-                await _emit_status(active=True, status="running", verdict=step.verdict)
-                await self.send_message(
-                    _user(step.followup), run=False, _from_goal_loop=True
-                )
-        except asyncio.CancelledError:
-            logger.info("Goal loop cancelled")
-            # Explicit stop or user interjection: record a resumable
-            # interrupted status, except during service teardown.
-            if not self._closing:
-                with suppress(Exception):
-                    await _emit_status(active=False, status="interrupted")
-            raise
+                    decision = await session.controller.aevaluate(ctx)
+                await self.run_state_op(session.commit, ctx, decision, current)
+        except ConversationAlreadyRunning:
+            logger.info("Goal superseded by another run")
         except Exception:
             logger.exception("Goal loop failed")
-            # An unexpected failure (judge LLM error, controller bug, ...) leaves
-            # the loop dead: record an interrupted status (resumable) so the UI
-            # doesn't show it running. Skip during close(), like the cancel path.
-            if not self._closing:
-                with suppress(Exception):
-                    await _emit_status(active=False, status="interrupted")
         finally:
-            self._goal_loop_task = None
-            # Release the permit held for the loop's whole lifetime. The
-            # reservation made in _schedule_goal_loop (or the permit inherited
-            # from a round's run) is returned here.
-            self._unpin_run_session()
+            if not self._closing and not session.closed:
+                await self.run_state_op(session.interrupt)
+            self._goal_loop_outcome = session.outcome
 
     async def stop_goal_loop(self) -> bool:
         """Cancel the active ``/goal`` loop inside this conversation.
@@ -2312,98 +2176,32 @@ class EventService:
             await task
         return True
 
-    def _last_goal_loop_status(self) -> dict | None:
-        """Return the most recent goal-status payload, or None if there is none."""
-        conversation = self._conversation
-        if conversation is None:
-            return None
-        with conversation._state:
-            events = conversation._state.events
-            # Walk back lazily: the latest goal status is usually near the end,
-            # so this avoids reading the whole log from disk.
-            for i in range(len(events) - 1, -1, -1):
-                event = events[i]
-                if (
-                    isinstance(event, ConversationStateUpdateEvent)
-                    and event.key == "goal"
-                ):
-                    return event.value if isinstance(event.value, dict) else None
-        return None
-
     def _reconcile_stale_goal_status(self) -> None:
-        """Mark a goal status persisted as active, but with no loop, interrupted."""
-        conversation = self._conversation
-        try:
-            last = self._last_goal_loop_status()
-            if conversation is None or last is None or not last.get("active"):
+        """Mark a persisted Goal without a live task as interrupted."""
+        conversation = self.get_conversation()
+        with conversation.state:
+            try:
+                event = last_goal_event(conversation)
+                if event is None:
+                    return
+                stale = GoalStatus.model_validate(event.value)
+            except Exception:
+                logger.warning("Could not check the last goal status", exc_info=True)
                 return
-            stale = GoalStatus.model_validate(last)
-        except Exception:
-            # Best effort: an unreadable log must not keep the conversation
-            # from loading.
-            logger.warning("Could not check the last goal status", exc_info=True)
-            return
-        event = ConversationStateUpdateEvent(
-            key="goal",
-            value=stale.model_copy(
-                update={"active": False, "status": "interrupted", "verdict": None}
-            ).model_dump(),
-        )
-        with conversation._state:
-            conversation._on_event(event)
-
-    async def resume_goal_loop(
-        self, *, judge_llm: LLM | None = None, max_iterations: int | None = None
-    ) -> None:
-        """Resume the last interrupted ``/goal`` loop in this conversation.
-
-        Reconstructs the loop from the last persisted goal-status event and
-        continues from the iteration it had reached. This works within a session
-        and across a server restart because goal-status events are persisted.
-
-        Raises:
-            ServiceInactive: If the service is inactive.
-            ValueError: If a goal loop is already running, no judge LLM is
-                available, there is no resumable goal loop because none was
-                started or it already completed/capped, or an ask_user
-                question still awaits the user's answer.
-        """
-        if not self._conversation or self._closing:
-            raise ServiceInactive()
-        last = await self.run_state_op(self._last_goal_loop_status)
-        if last is None or last.get("status") in ("complete", "capped"):
-            raise ValueError("no_resumable_goal")
-        if judge_llm is None:
-            judge_llm = getattr(self._conversation.agent, "llm", None)
-        if judge_llm is None:
-            raise ValueError("no_judge_llm")
-        controller = GoalController(
-            last["objective"],
-            judge_llm,
-            max_iterations=max_iterations or int(last["max_iterations"]),
-        )
-        # Every resume runs at least one more audit round, so keep one round
-        # in hand: a status persisted with the count already at the cap (by
-        # an older server, or a lower max_iterations override) must not let
-        # the resumed loop report more rounds than max_iterations.
-        controller.iteration = min(
-            int(last["iteration"]), controller.max_iterations - 1
-        )
-        # Same busy guard as start_goal_loop: refuse a goal loop or active run.
-        async with self._run_lock:
-            if self._closing:
-                raise ServiceInactive()
-            if self._goal_loop_task is not None and not self._goal_loop_task.done():
-                raise GoalAlreadyRunning()
-            if (self._run_task is not None and not self._run_task.done()) or (
-                await self._get_execution_status()
-                == ConversationExecutionStatus.RUNNING
-            ):
-                raise ConversationAlreadyRunning()
-            if self._closing:  # see start_goal_loop: close() may have begun teardown
-                raise ServiceInactive()
-            self._goal_loop_outcome = None
-            await self._schedule_goal_loop(controller, resume=True)
+            if stale.active:
+                conversation._on_event(
+                    ConversationStateUpdateEvent(
+                        key="goal",
+                        parent_id=event.parent_id,
+                        value=stale.model_copy(
+                            update={
+                                "active": False,
+                                "status": "interrupted",
+                                "verdict": None,
+                            }
+                        ).model_dump(exclude_unset=True),
+                    )
+                )
 
     async def respond_to_confirmation(self, request: ConfirmationResponseRequest):
         if request.accept:
@@ -2504,12 +2302,7 @@ class EventService:
                 await self._publish_state_update()
 
     async def interrupt(self, *, internal_acp_rerun: bool = False):
-        """Immediately cancel an in-flight async LLM call.
-
-        Delegates to :meth:`LocalConversation.interrupt` which cancels the
-        ``arun()`` task.  If no async run is in progress the call falls
-        back to :meth:`pause`.
-        """
+        """Cancel an in-flight agent or Goal judge call."""
         if self._conversation:
             if not internal_acp_rerun:
                 self._explicit_interrupt_generation += 1
@@ -2529,6 +2322,8 @@ class EventService:
                 # start while the first is still in progress.
                 if self._run_task is not None and self._run_task.done():
                     self._run_task = None
+            elif not internal_acp_rerun:
+                await self.stop_goal_loop()
             await self._publish_state_update()
 
     async def add_model_router_route(

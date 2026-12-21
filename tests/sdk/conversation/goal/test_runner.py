@@ -1,25 +1,33 @@
 """Tests for the /goal driver loop and command parsing."""
 
 from contextlib import closing
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from openhands.sdk.agent import Agent
-from openhands.sdk.conversation import Conversation, LocalConversation
+from openhands.sdk.conversation import (
+    Conversation,
+    LocalConversation,
+    RemoteConversation,
+)
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.goal import (
     Complete,
     Continue,
     GoalAsked,
     GoalOutcome,
+    deliver_goal_message,
     run_goal,
 )
-from openhands.sdk.event import MessageEvent
+from openhands.sdk.conversation.message_request import SendMessageRequest
+from openhands.sdk.event import HookExecutionEvent, MessageEvent, SystemPromptEvent
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Tool
+from openhands.sdk.workspace import RemoteWorkspace
 from openhands.tools.ask_user import AskUserTool
 from tests.sdk.conversation.confirmation_batch import think_call
 
@@ -177,3 +185,69 @@ def test_explicit_goal_id_cannot_be_replayed_after_ambiguous_evaluation(tmp_path
             retry.status == "interrupted" and retry.reason == "reconciliation_required"
         )
         check.assert_not_called()
+
+
+def test_evaluator_cannot_change_persisted_messages():
+    def inspect(ctx):
+        prompt = next(e for e in ctx.events if isinstance(e, SystemPromptEvent))
+        assert prompt.tools and all(t.executor is None for t in prompt.tools)
+        for event in ctx.events:
+            if isinstance(event, MessageEvent):
+                event.llm_message.content = []
+        return Complete()
+
+    with closing(_conversation("done")) as conversation:
+        result = run_goal(conversation, "write", evaluate=inspect)
+        assert result.status == "complete"
+        prompt = next(
+            e for e in conversation.state.events if isinstance(e, SystemPromptEvent)
+        )
+        assert any(t.executor is not None for t in prompt.tools)
+        messages = [
+            e.llm_message.content
+            for e in conversation.state.events
+            if isinstance(e, MessageEvent)
+        ]
+        assert messages == [[TextContent(text="write")], [TextContent(text="done")]]
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+@patch("openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient")
+def test_delivery_before_remote_websocket_echo(ws, blocked):
+    state = {"id": str(uuid4()), "execution_status": "idle"}
+    events = []
+
+    def serve(request):
+        if request.url.path.endswith("/events/search"):
+            return httpx.Response(200, json={"items": events})
+        if request.url.path.endswith("/events") and request.method == "POST":
+            data = SendMessageRequest.model_validate_json(request.content)
+            receipt = MessageEvent(source="user", llm_message=data.create_message())
+            if blocked:
+                hook = HookExecutionEvent(
+                    hook_event_type="UserPromptSubmit",
+                    hook_command="deny",
+                    success=False,
+                    blocked=True,
+                    exit_code=2,
+                    message_id=receipt.id,
+                )
+                events.append(hook.model_dump(mode="json"))
+            events.append(receipt.model_dump(mode="json"))
+        return httpx.Response(200, json=state)
+
+    workspace = RemoteWorkspace(host="http://test", working_dir="/tmp")
+    with httpx.Client(
+        transport=httpx.MockTransport(serve), base_url="http://test"
+    ) as client:
+        workspace._client = client
+        with closing(
+            RemoteConversation(
+                agent=Agent(llm=_text_llm(), tools=[]),
+                workspace=workspace,
+                visualizer=None,
+            )
+        ) as conversation:
+            outcome = deliver_goal_message(conversation, "fix tests")
+            assert outcome == ("blocked" if blocked else "delivered")
+            assert len(events) == 1 + int(blocked)

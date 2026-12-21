@@ -7,7 +7,7 @@ from functools import partial
 from typing import overload
 from uuid import uuid4
 
-from openhands.sdk.conversation import LocalConversation
+from openhands.sdk.conversation import LocalConversation, RemoteConversation
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.goal.boundary import (
     GoalAsked,
@@ -34,8 +34,14 @@ from openhands.sdk.conversation.goal.policy import (
 )
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
-from openhands.sdk.event import MessageEvent
-from openhands.sdk.llm import LLM
+from openhands.sdk.event import (
+    Event,
+    HookExecutionEvent,
+    MessageEvent,
+    SystemPromptEvent,
+)
+from openhands.sdk.llm import LLM, TextContent
+from openhands.sdk.llm.call_context import llm_call_context_scope
 from openhands.sdk.trajectory.capture import bind_capture
 
 
@@ -63,10 +69,41 @@ def deliver_goal_message(
         return "superseded"
     start = len(conversation.state.events)
     conversation.send_message(feedback, sender=GOAL_LOOP_SENDER)
-    for event in conversation.state.events[start:]:
-        if isinstance(event, MessageEvent) and event.source == "user":
-            return "delivered" if event.sender == GOAL_LOOP_SENDER else "superseded"
-    return "blocked"
+    events = conversation.state.events[start:]
+    if isinstance(conversation, RemoteConversation) and not any(
+        isinstance(e, MessageEvent) and e.source == "user" for e in events
+    ):
+        conversation.state.events.reconcile()
+        events = conversation.state.events[start:]
+    messages = [e for e in events if isinstance(e, MessageEvent) and e.source == "user"]
+    if len(messages) != 1:
+        return "superseded"
+    message = messages[0]
+    if any(
+        isinstance(e, HookExecutionEvent) and e.message_id == message.id and e.blocked
+        for e in events
+    ):
+        return "blocked"
+    # The REST events route can omit sender even when the SDK supplied it.
+    if message.sender not in (
+        None,
+        GOAL_LOOP_SENDER,
+    ) or message.llm_message.content != [TextContent(text=feedback)]:
+        return "superseded"
+    return "delivered"
+
+
+def _evidence(event: Event) -> Event:
+    if isinstance(event, SystemPromptEvent):
+        # Runtime executors can hold locks and must stay with their owner.
+        tools = [tool.model_copy(update={"executor": None}) for tool in event.tools]
+        event = event.model_copy(update={"tools": tools})
+    return event.model_copy(deep=True)
+
+
+def _evaluate_detached(evaluate: Evaluate, ctx: GoalContext) -> GoalDecision:
+    events = tuple(_evidence(event) for event in ctx.events)
+    return evaluate(replace(ctx, events=events))
 
 
 def _interrupted(reason: GoalAsked | str, records: list[GoalRecord]) -> GoalResult:
@@ -125,11 +162,11 @@ def _drive(
         if send_objective and (sent := deliver(goal.objective)) != "delivered":
             return _interrupted(sent, records)
         generation = local._goal_generation() if local else None
+        start = len(conversation.state.events) if conversation else 0
 
     while True:
         if (send_objective or records) and can_run is not None and not can_run():
             return _interrupted("budget_exhausted", records)
-        start = len(conversation.state.events) if conversation else 0
         with local._goal_run(generation) if local and generation else nullcontext():
             attempt = run()
         with lock:
@@ -154,7 +191,12 @@ def _drive(
             GoalRecord(ctx.evaluation_id, ctx.round, None, boundary=ctx.boundary)
         )
         try:
-            with bind_capture(conversation) if conversation else nullcontext():
+            with (
+                bind_capture(conversation) if conversation else nullcontext(),
+                llm_call_context_scope(local.get_llm_call_context())
+                if local
+                else nullcontext(),
+            ):
                 decision = evaluate(ctx)
             if not isinstance(decision, (Complete, Continue, Stop)):
                 raise TypeError(
@@ -178,6 +220,7 @@ def _drive(
             if result := _commit(ctx, decision, records, deliver, allowed):
                 return result
             generation = local._goal_generation() if local else None
+            start = len(conversation.state.events) if conversation else 0
 
 
 def run_goal_loop(
@@ -245,12 +288,13 @@ def run_goal(
     else:
         if max_iterations != 10:
             raise ValueError("Use max_followups with an evaluator.")
+        assert evaluate is not None
+        evaluate = partial(_evaluate_detached, evaluate)
         goal = Goal(
             objective,
             9 if max_followups is None else max_followups,
             uuid4().hex if goal_id is None else goal_id,
         )
-    assert evaluate is not None
     result = _drive(
         goal,
         conversation.run if run is None else run,

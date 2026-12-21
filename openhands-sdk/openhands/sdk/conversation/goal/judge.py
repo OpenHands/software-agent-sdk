@@ -8,11 +8,12 @@ can equally back a status command, a stop hook, or a server endpoint.
 
 import contextlib
 import json
+import math
 import re
 from collections.abc import Sequence
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from openhands.sdk.conversation.goal.prompts import (
     JUDGE_SYSTEM_PROMPT,
@@ -119,20 +120,14 @@ def _parse_verdict(message: Message) -> GoalVerdict:
                 data = parsed
                 break
 
-    if data is None:
-        logger.warning("judge_goal: could not parse verdict: %r", raw)
-        return GoalVerdict(
-            score=0.0, complete=False, missing="Judge verdict could not be parsed."
-        )
+    if data is not None:
+        score = data.get("score")
+        if type(score) is int or (type(score) is float and math.isfinite(score)):
+            data["score"] = max(0.0, min(1.0, score))
+            with contextlib.suppress(ValidationError):
+                return GoalVerdict.model_validate(data, strict=True)
 
-    try:
-        score = float(data.get("score", 0.0))
-    except (TypeError, ValueError):
-        score = 0.0
-    score = max(0.0, min(1.0, score))
-
+    logger.warning("judge_goal: could not parse verdict")
     return GoalVerdict(
-        score=score,
-        complete=data.get("complete") is True,
-        missing=str(data.get("missing") or ""),
+        score=0.0, complete=False, missing="Judge verdict could not be parsed."
     )
