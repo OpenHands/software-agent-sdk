@@ -274,6 +274,13 @@ _CONFIRMATION_REFUSAL = (
     "Tell the user what it is waiting on."
 )
 
+_RUNNING_REFUSAL = (
+    "Conversation {id} is in the middle of a turn, so nothing was sent: a "
+    "message now would interrupt the work it is doing. When a turn you asked "
+    "for ends, its final message reaches you; send your message then. If it "
+    "cannot wait, tell the user."
+)
+
 
 def _path_segment(name: str) -> str:
     """``name`` as one URL path segment, so it cannot reach another project's
@@ -293,7 +300,9 @@ class MessageWorkerExecutor(
     with ``sender_conversation_id`` (the server checks the sender is in the
     same project and records it). A conversation the project listing shows
     waiting for confirmation is refused before anything is sent, since a run
-    would approve its pending action.
+    would approve its pending action. So is a running one: a message saved
+    mid-turn is read by the worker's next step and redirects the work it is
+    doing.
     """
 
     def __init__(
@@ -328,6 +337,8 @@ class MessageWorkerExecutor(
                 )
             if target.execution_status == "waiting_for_confirmation":
                 raise ProjectToolError(_CONFIRMATION_REFUSAL.format(id=target_id))
+            if target.execution_status == "running":
+                raise ProjectToolError(_RUNNING_REFUSAL.format(id=target_id))
             try:
                 # The generic send route; the server checks the sender is in
                 # the same project.
