@@ -38,6 +38,7 @@ from openhands.sdk.tool.builtins.condense import (
     CondenseExecutor,
     CondenseObservation,
 )
+from openhands.sdk.tool.builtins.think import ThinkAction, ThinkObservation
 
 
 class RecordingLLM(TestLLM):
@@ -186,6 +187,48 @@ def test_condense_alongside_other_tools_clears_nothing():
     assert "Remember PELICAN." in _text(llm.requests[-1])
 
 
+@pytest.mark.parametrize("mixed", [True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_resume_condense_checks_only_the_active_branch(mixed, use_async):
+    single = _condense()
+    batch = _calls(
+        _tool_call("think", '{"thought":"x"}', "call_think"),
+        _tool_call("condense", "{}", "call_condense"),
+    )
+    original, abandoned = (batch, single) if mixed else (single, batch)
+    conversation, _ = _conversation(
+        [original, _say("first"), abandoned, _say("second"), _say("resumed")]
+    )
+    try:
+        conversation.send_message("root")
+        root = conversation.state.events[-1]
+        conversation.run()
+        action = next(
+            e
+            for e in conversation.state.events
+            if isinstance(e, ActionEvent) and e.tool_name == "condense"
+        )
+        conversation.navigate_to(root.id)
+        conversation.send_message("alternative")
+        conversation.run()
+        conversation.navigate_to(action.id)
+        conversation.send_message("resume")
+        if use_async:
+            asyncio.run(conversation.arun())
+        else:
+            conversation.run()
+        active = conversation.state.active_branch()
+        result = next(
+            e
+            for e in active
+            if isinstance(e, ObservationEvent) and e.action_id == action.id
+        )
+        assert result.observation.is_error == mixed
+        assert any(isinstance(e, Condensation) for e in active) == (not mixed)
+    finally:
+        conversation.close()
+
+
 def _condense_pair(
     message: str | None = "handoff",
 ) -> tuple[ActionEvent, ObservationEvent]:
@@ -287,6 +330,98 @@ def test_follow_up_sent_from_a_callback_on_condense_reaches_the_model():
     conversation.run()
 
     assert _text(llm.requests[-1]).count("Also check the release notes.") == 1
+
+
+def test_reset_keeps_input_the_last_answer_never_saw():
+    """A message sent while the model wrote its previous answer is still
+    unanswered: that answer's request did not contain it."""
+    action, observation = _condense_pair()
+    task, during = _user("task"), _user("sent while the answer was written")
+    answer = _agent("done").model_copy(update={"unseen_user_message_ids": (during.id,)})
+    events = [_system(), task, during, answer, action, observation]
+
+    condensation = AgentResetCondenser().condense(View.from_events(events))
+
+    assert isinstance(condensation, Condensation)
+    view = View.from_events([*events, condensation])
+    assert [e.id for e in view.events if isinstance(e, MessageEvent)] == [during.id]
+
+
+def test_reset_keeps_input_sent_between_the_last_calls_of_a_response():
+    action, observation = _condense_pair()
+    first, second = _think_call("call_a"), _think_call("call_b")
+    between = _user("sent between the calls")
+    events = [_system(), _user("task"), first, between, second]
+    events += [_think_result(first), _think_result(second), action, observation]
+
+    condensation = AgentResetCondenser().condense(View.from_events(events))
+
+    assert isinstance(condensation, Condensation)
+    view = View.from_events([*events, condensation])
+    assert [e.id for e in view.events if isinstance(e, MessageEvent)] == [between.id]
+
+
+def _think_call(call_id: str) -> ActionEvent:
+    return ActionEvent(
+        thought=[],
+        action=ThinkAction(thought=call_id),
+        tool_name="think",
+        tool_call_id=call_id,
+        tool_call=_tool_call("think", "{}", call_id),
+        llm_response_id="response_think",
+    )
+
+
+def _think_result(action: ActionEvent) -> ObservationEvent:
+    return ObservationEvent(
+        observation=ThinkObservation.from_text("noted"),
+        action_id=action.id,
+        tool_name="think",
+        tool_call_id=action.tool_call_id,
+    )
+
+
+class InterruptingLLM(RecordingLLM):
+    """Logs a user message while the first response is being generated."""
+
+    _send: Any = PrivateAttr(default=None)
+
+    def completion(self, messages: list[Message], *args: Any, **kwargs: Any):
+        if not self.requests and self._send is not None:
+            self._send("Also check the release notes.")
+        return super().completion(messages, *args, **kwargs)
+
+
+def test_message_sent_during_generation_survives_a_later_reset():
+    llm = InterruptingLLM.from_messages(
+        [
+            _calls(_tool_call("think", '{"thought": "a"}', "call_think")),
+            _condense("handoff"),
+            _say("On it."),
+        ]
+    )
+    assert isinstance(llm, InterruptingLLM)
+    conversation = Conversation(
+        agent=Agent(
+            llm=llm,
+            tools=[],
+            include_default_tools=["FinishTool", "ThinkTool"],
+            condenser=AgentResetCondenser(),
+        )
+    )
+    assert isinstance(conversation, LocalConversation)
+    llm._send = conversation.send_message
+    conversation.send_message("Think, then reset.")
+    conversation.run()
+
+    think = next(
+        e
+        for e in conversation.state.events
+        if isinstance(e, ActionEvent) and e.tool_name == "think"
+    )
+    assert think.unseen_user_message_ids
+    assert _text(llm.requests[-1]).count("Also check the release notes.") == 1
+    assert "Think, then reset." not in _text(llm.requests[-1])
 
 
 def test_failed_condense_call_does_not_reset():
@@ -447,9 +582,9 @@ def test_condense_works_on_the_async_path():
 def test_condense_tool_reads_only_the_tail_of_a_long_log(monkeypatch):
     conversation, _ = _conversation([])
     conversation._ensure_agent_ready()
-    events = conversation.state.events
+    state = conversation.state
     for index in range(2_000):
-        events.append(
+        state.append_event(
             MessageEvent(
                 source="user",
                 llm_message=Message(
@@ -458,7 +593,8 @@ def test_condense_tool_reads_only_the_tail_of_a_long_log(monkeypatch):
             )
         )
     action, _ = _condense_pair()
-    events.append(action)
+    state.append_event(action)
+    events = state.events
     assert isinstance(action.action, CondenseAction)
 
     log_type = type(events)

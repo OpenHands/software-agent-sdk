@@ -93,20 +93,43 @@ def _is_agent_response(event: LLMConvertibleEvent) -> bool:
     )
 
 
+def _same_response(event: LLMConvertibleEvent, last: LLMConvertibleEvent) -> bool:
+    return (
+        isinstance(event, ActionEvent)
+        and isinstance(last, ActionEvent)
+        and event.llm_response_id == last.llm_response_id
+    )
+
+
 def _unanswered_user_messages(
     events: Sequence[LLMConvertibleEvent],
 ) -> list[LLMConvertibleEvent]:
-    """User messages after the last agent response in ``events``.
+    """User messages that no response of the agent has seen and answered.
 
-    The model may not have seen them: a message sent while an async LLM call is
-    in flight is recorded before that call's response.
+    That is input after the agent's last response (a callback can add some
+    between the actions of that response), plus input the last response's
+    request missed: a message sent while the model generates is logged before
+    the response that never saw it. Reads back only to the response before.
     """
     pending: list[LLMConvertibleEvent] = []
+    earlier: list[LLMConvertibleEvent] = []
+    last: ActionEvent | MessageEvent | None = None
     for event in reversed(events):
-        if _is_agent_response(event):
-            break
         if _is_user_message(event):
-            pending.append(event)
+            (pending if last is None else earlier).append(event)
+        elif isinstance(event, (ActionEvent, MessageEvent)) and _is_agent_response(
+            event
+        ):
+            if last is None:
+                last = event
+            elif _same_response(event, last):
+                pending.extend(earlier)
+                earlier.clear()
+            else:
+                break
+    if last is not None:
+        unseen = set(last.unseen_user_message_ids)
+        pending.extend(event for event in earlier if event.id in unseen)
     pending.reverse()
     return pending
 

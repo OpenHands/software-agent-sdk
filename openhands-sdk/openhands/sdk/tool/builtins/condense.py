@@ -96,15 +96,13 @@ def _is_sole_call(action: CondenseAction, conversation: "LocalConversation") -> 
     """Whether ``action`` is the only tool call of the response that made it.
 
     The agent records every action of a response before running any of them, so
-    the response's actions are the last run of actions in the log. Only that
-    tail is read: the log can hold tens of thousands of events.
+    the response's actions are the last run of actions on the active branch.
+    Only that tail is read: the log can hold tens of thousands of events.
     """
     from openhands.sdk.event import ActionEvent, LLMConvertibleEvent
 
-    events = conversation.state.events
     batch: list[ActionEvent] = []
-    for index in range(len(events) - 1, -1, -1):
-        event = events[index]
+    for event in conversation.state.walk_back():
         if isinstance(event, ActionEvent):
             if batch and event.llm_response_id != batch[0].llm_response_id:
                 break

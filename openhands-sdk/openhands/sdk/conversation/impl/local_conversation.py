@@ -15,7 +15,11 @@ from typing import Any, Final, TypeGuard, cast
 from openhands.sdk.agent.acp_agent import ACP_LAST_PROMPT_USER_MESSAGE_ID, ACPAgent
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.stream_context import StreamProgressCallbackType
-from openhands.sdk.context.condenser import CondenserBase, LLMSummarizingCondenser
+from openhands.sdk.context.condenser import (
+    AgentResetCondenser,
+    CondenserBase,
+    LLMSummarizingCondenser,
+)
 from openhands.sdk.context.memory import load_memory
 from openhands.sdk.context.prompts.prompt import render_template
 from openhands.sdk.context.view import View
@@ -2271,7 +2275,12 @@ class LocalConversation(BaseConversation):
         new_llm: LLM,
     ) -> CondenserBase | None:
         condenser = self.agent.condenser
-        if not isinstance(condenser, LLMSummarizingCondenser):
+        summarizer = (
+            condenser.hard_condenser
+            if isinstance(condenser, AgentResetCondenser)
+            else condenser
+        )
+        if not isinstance(summarizer, LLMSummarizingCondenser):
             return condenser
 
         current_config = current_llm.model_dump(
@@ -2279,18 +2288,21 @@ class LocalConversation(BaseConversation):
             context=client_context("plaintext"),
             exclude={"usage_id"},
         )
-        condenser_config = condenser.llm.model_dump(
+        summarizer_config = summarizer.llm.model_dump(
             mode="json",
             context=client_context("plaintext"),
             exclude={"usage_id"},
         )
-        if condenser_config != current_config:
+        if summarizer_config != current_config:
             return condenser
 
-        condenser_llm = new_llm.model_copy(
-            update={"usage_id": condenser.llm.usage_id},
+        summarizer_llm = new_llm.model_copy(
+            update={"usage_id": summarizer.llm.usage_id},
         )
-        return condenser.model_copy(update={"llm": condenser_llm})
+        switched = summarizer.model_copy(update={"llm": summarizer_llm})
+        if isinstance(condenser, AgentResetCondenser):
+            return condenser.model_copy(update={"hard_condenser": switched})
+        return switched
 
     def _reject_llm_switch_on_acp(self) -> None:
         # The ACP subprocess owns its model; swapping OpenHands' LLM would only

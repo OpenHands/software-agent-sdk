@@ -1298,6 +1298,12 @@ export type ActionEvent = {
    * The name of the tool being called
    */
   tool_name: string;
+  /**
+   * Unseen User Message Ids
+   *
+   * IDs of user messages logged after this response's request was prepared, so the model did not see them. Agent reset keeps them.
+   */
+  unseen_user_message_ids?: Array<string>;
 };
 
 /**
@@ -11494,6 +11500,12 @@ export type MessageEvent = {
    * Event timestamp
    */
   timestamp?: string;
+  /**
+   * Unseen User Message Ids
+   *
+   * IDs of user messages logged after this response's request was prepared, so the model did not see them. Agent reset keeps them.
+   */
+  unseen_user_message_ids?: Array<string>;
 };
 
 /**
