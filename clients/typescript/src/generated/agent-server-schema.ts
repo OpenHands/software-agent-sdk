@@ -2011,9 +2011,11 @@ export type AgentDefinition = {
    */
   color?: string | null;
   /**
-   * Context condenser for the sub-agent. None applies a default summarizing condenser; set a NoOpCondenser to disable condensation.
+   * Condenser
+   *
+   * Context condenser for the sub-agent. None applies a default summarizing condenser; SubAgentCondenserSettings holds frontmatter tuning; a NoOpCondenser disables condensation.
    */
-  condenser?: CondenserBaseInput | null;
+  condenser?: CondenserBaseInput | SubAgentCondenserSettings | null;
   /**
    * Description
    *
@@ -15565,6 +15567,37 @@ export type StreamingDeltaEvent = {
 };
 
 /**
+ * SubAgentCondenserSettings
+ *
+ * Tuning parameters for a sub-agent's LLM summarizing condenser.
+ *
+ * Frontmatter stores tuning only; unset fields keep the defaults of
+ * :class:`LLMSummarizingCondenser`, and the condenser LLM is injected at spawn.
+ */
+export type SubAgentCondenserSettings = {
+  /**
+   * Enabled
+   */
+  enabled?: boolean;
+  /**
+   * Keep First
+   */
+  keep_first?: number | null;
+  /**
+   * Kind
+   */
+  kind?: 'llm_summarizing';
+  /**
+   * Max Size
+   */
+  max_size?: number | null;
+  /**
+   * Max Tokens
+   */
+  max_tokens?: number | null;
+};
+
+/**
  * SubAgentInfo
  *
  * Lossless view of an ``AgentDefinition`` returned by the API.
@@ -15578,7 +15611,10 @@ export type SubAgentInfo = {
    * Color
    */
   color?: string | null;
-  condenser?: CondenserBaseOutput | null;
+  /**
+   * Condenser
+   */
+  condenser?: CondenserBaseOutput | SubAgentCondenserSettings | null;
   /**
    * Description
    */
@@ -19709,9 +19745,11 @@ export type AgentDefinitionWritable = {
    */
   color?: string | null;
   /**
-   * Context condenser for the sub-agent. None applies a default summarizing condenser; set a NoOpCondenser to disable condensation.
+   * Condenser
+   *
+   * Context condenser for the sub-agent. None applies a default summarizing condenser; SubAgentCondenserSettings holds frontmatter tuning; a NoOpCondenser disables condensation.
    */
-  condenser?: CondenserBaseInputWritable | null;
+  condenser?: CondenserBaseInputWritable | SubAgentCondenserSettings | null;
   /**
    * Description
    *
@@ -24056,7 +24094,10 @@ export type SubAgentInfoWritable = {
    * Color
    */
   color?: string | null;
-  condenser?: CondenserBaseOutputWritable | null;
+  /**
+   * Condenser
+   */
+  condenser?: CondenserBaseOutputWritable | SubAgentCondenserSettings | null;
   /**
    * Description
    */

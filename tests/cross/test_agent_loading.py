@@ -91,7 +91,7 @@ def test_conversation_restart_with_nested_llms(tmp_path):
     assert conversation2.agent.llm.model == "gpt-4o-mini"
     assert conversation2.agent.condenser.llm.model == "gpt-4o-mini"
     assert conversation2.agent.condenser.max_size == 240
-    assert conversation2.agent.condenser.keep_first == 4
+    assert conversation2.agent.condenser.keep_first == 2
 
 
 def test_conversation_restarted_with_changed_working_directory(tmp_path_factory):
