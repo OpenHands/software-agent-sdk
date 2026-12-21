@@ -23,6 +23,10 @@ from openhands.sdk.event import (
 )
 from openhands.sdk.hooks import HookConfig
 from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.llm.exceptions import (
+    FunctionCallValidationError,
+    LLMContentPolicyViolationError,
+)
 from openhands.sdk.testing import TestLLM
 from tests.command_utils import python_command
 from tests.sdk.conversation.confirmation_batch import (
@@ -32,7 +36,9 @@ from tests.sdk.conversation.confirmation_batch import (
 )
 
 
-def _conversation(tmp_path, *turns: Message, **kwargs) -> closing[LocalConversation]:
+def _conversation(
+    tmp_path, *turns: Message | Exception, **kwargs
+) -> closing[LocalConversation]:
     return closing(
         LocalConversation(
             agent=Agent(
@@ -253,3 +259,57 @@ def test_goal_never_implicitly_confirms_pending_action(tmp_path, before_delivery
         assert result.status == "interrupted" and not result.records
         assert [e.id for e in conversation.state.waiting_actions()] == [action.id]
         assert len(_goal_messages(conversation)) == (0 if before_delivery else 1)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("external", [None, "changed", "blocked"])
+def test_goal_distinguishes_agent_retry_from_submitted_input(
+    tmp_path, monkeypatch, asynchronous, external
+):
+    def run() -> None:
+        if asynchronous:
+            asyncio.run(conversation.arun())
+        else:
+            conversation.run()
+
+    def intervene(event: Event) -> None:
+        if (
+            external
+            and isinstance(event, MessageEvent)
+            and event.llm_message.content == [TextContent(text="invalid call")]
+        ):
+            pool.submit(conversation.send_message, external).result(timeout=3)
+
+    monkeypatch.setattr(
+        Agent, "_check_iterative_refinement", lambda *_: (True, "verify again")
+    )
+    hook = (
+        _hook(
+            "UserPromptSubmit",
+            "import json,sys; "
+            "sys.exit(2 if json.load(sys.stdin)['message']=='blocked' else 0)",
+        )
+        if external == "blocked"
+        else None
+    )
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        _conversation(
+            tmp_path,
+            FunctionCallValidationError("invalid call"),
+            LLMContentPolicyViolationError(),
+            _batch(finish_call("first")),
+            _text("verified"),
+            callbacks=[intervene],
+            hook_config=hook,
+        ) as conversation,
+    ):
+        result = run_goal(conversation, "task", evaluate=lambda _: Complete(), run=run)
+        if external:
+            assert (result.status, result.reason) == ("interrupted", "superseded")
+            assert not result.records
+        else:
+            assert (result.status, result.iterations) == ("complete", 1)
+            last = conversation.state.events[-1]
+            assert isinstance(last, MessageEvent)
+            assert last.llm_message.content == [TextContent(text="verified")]

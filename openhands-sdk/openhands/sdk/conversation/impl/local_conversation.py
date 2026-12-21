@@ -450,6 +450,8 @@ class LocalConversation(BaseConversation):
         # Counts pause() calls; run()/arun() compare it with the value they saw
         # when called (see _start_running).
         self._pause_requests = 0
+        # Internal recovery nudges also update state.last_user_message_id.
+        self._submitted_message_id: EventID | None = None
         self._navigation_generation = 0
         self._goal_checkpoint = False
         self._checkpoint_requested = threading.Event()
@@ -2800,7 +2802,7 @@ class LocalConversation(BaseConversation):
     def _goal_generation(self) -> _GoalGeneration:
         with self._state:
             return (
-                self._state.last_user_message_id,
+                self._submitted_message_id,
                 self._pause_requests,
                 self._navigation_generation,
             )
@@ -2926,6 +2928,7 @@ class LocalConversation(BaseConversation):
                 )  # new message resets terminal states
 
             self._state.activated_knowledge_skills.extend(activated_skill_names)
+            self._submitted_message_id = user_msg_event.id
             publish(user_msg_event)
             return "delivered"
 
