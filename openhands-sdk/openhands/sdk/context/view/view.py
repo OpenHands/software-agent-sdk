@@ -108,6 +108,41 @@ class View(BaseModel):
 
         self.prefix_modified_event_ids &= kept_ids
 
+    def with_prefix_modifications_from(self, previous: View) -> View:
+        """Return a view carrying prefix-modification IDs relative to ``previous``.
+
+        Preserves ``prefix_modified_event_ids`` tracked by ``previous`` across
+        ``Condensation`` events and also detects prefix changes when a custom
+        ``CondenserBase.condense`` returns a fresh ``View``.
+        """
+        if self is previous:
+            return self
+
+        kept_ids = {event.id for event in self.events}
+        invalidated = (
+            previous.prefix_modified_event_ids | self.prefix_modified_event_ids
+        ) & kept_ids
+
+        common_prefix_len = 0
+        for orig_event, new_event in zip(previous.events, self.events):
+            if orig_event is not new_event and (
+                orig_event.id != new_event.id or orig_event != new_event
+            ):
+                break
+            common_prefix_len += 1
+
+        if common_prefix_len < len(self.events):
+            orig_ids = {event.id for event in previous.events}
+            invalidated |= {
+                event.id
+                for event in self.events[common_prefix_len:]
+                if event.id in orig_ids
+            }
+
+        if invalidated == self.prefix_modified_event_ids:
+            return self
+        return self.model_copy(update={"prefix_modified_event_ids": invalidated})
+
     def enforce_properties(
         self,
         all_events: Sequence[Event],

@@ -26,12 +26,6 @@ from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
 from openhands.sdk.event.condenser import Condensation
-from openhands.sdk.event.llm_convertible import (
-    ActionEvent,
-    AgentErrorEvent,
-    MessageEvent,
-)
-from openhands.sdk.event.types import EventID
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.llm.mixins.fn_call_converter import (
     TERMINAL_COMMAND_PREFIX_ALIASES,
@@ -603,119 +597,6 @@ def prepare_llm_messages(
 ) -> list[Message] | Condensation: ...
 
 
-def _invalidated_event_ids(input_view: View, active_view: View) -> set[EventID]:
-    """Return IDs of events in ``active_view`` whose preceding prefix changed.
-
-    Preserves ``prefix_modified_event_ids`` tracked by ``View`` across
-    ``Condensation`` events and also detects prefix changes when a custom
-    ``CondenserBase.condense`` returns a fresh ``View``.
-    """
-    if active_view is input_view:
-        return active_view.prefix_modified_event_ids
-
-    kept_ids = {event.id for event in active_view.events}
-    invalidated = (
-        input_view.prefix_modified_event_ids | active_view.prefix_modified_event_ids
-    ) & kept_ids
-
-    common_prefix_len = 0
-    for orig_event, new_event in zip(input_view.events, active_view.events):
-        if orig_event is not new_event and (
-            orig_event.id != new_event.id or orig_event != new_event
-        ):
-            break
-        common_prefix_len += 1
-
-    if common_prefix_len < len(active_view.events):
-        orig_ids = {event.id for event in input_view.events}
-        invalidated |= {
-            event.id
-            for event in active_view.events[common_prefix_len:]
-            if event.id in orig_ids
-        }
-
-    return invalidated
-
-
-def _thinking_turn_invalidation_flags(
-    events: list[LLMConvertibleEvent],
-    invalidated_ids: set[EventID],
-) -> list[bool]:
-    """Return one invalidation flag per thinking-bearing assistant turn."""
-    flags: list[bool] = []
-    i = 0
-    while i < len(events):
-        event = events[i]
-        if isinstance(event, ActionEvent):
-            batch_first = event
-            response_id = event.llm_response_id
-            j = i + 1
-            previous = event
-            while j < len(events):
-                nxt = events[j]
-                if isinstance(nxt, ActionEvent):
-                    if nxt.llm_response_id != response_id:
-                        break
-                    previous = nxt
-                elif (
-                    isinstance(nxt, AgentErrorEvent)
-                    and events[j - 1] is previous
-                    and previous.action is None
-                    and (
-                        nxt.action_id == previous.id
-                        if nxt.action_id is not None
-                        else nxt.tool_call_id == previous.tool_call_id
-                    )
-                ):
-                    pass
-                else:
-                    break
-                j += 1
-            if batch_first.thinking_blocks:
-                flags.append(batch_first.id in invalidated_ids)
-            i = j
-        else:
-            if (
-                isinstance(event, MessageEvent)
-                and event.llm_message.role == "assistant"
-                and event.thinking_blocks
-            ):
-                flags.append(event.id in invalidated_ids)
-            i += 1
-    return flags
-
-
-def _mark_invalidated_thinking_messages(
-    events: list[LLMConvertibleEvent],
-    messages: list[Message],
-    invalidated_ids: set[EventID],
-) -> None:
-    """Tag detached assistant messages whose thinking blocks predate a prefix edit.
-
-    Actual stripping is deferred to each target ``LLM`` when formatting chat
-    messages so mixed-route ``RouterLLM`` instances and ``FallbackStrategy``
-    models each apply their own ``thinking_mode`` rules.
-    """
-    if not invalidated_ids:
-        return
-
-    flags = _thinking_turn_invalidation_flags(events, invalidated_ids)
-    if not any(flags):
-        return
-
-    thinking_messages = [
-        message
-        for message in messages
-        if message.role == "assistant" and message.thinking_blocks
-    ]
-    if len(thinking_messages) != len(flags):
-        return
-
-    for message, is_invalidated in zip(thinking_messages, flags):
-        if is_invalidated:
-            message._prefix_modified_thinking = True
-
-
 def prepare_llm_messages(
     view: View,
     condenser: CondenserBase | None = None,
@@ -756,16 +637,16 @@ def prepare_llm_messages(
 
         match condensation_result:
             case View():
-                active_view = condensation_result
+                active_view = condensation_result.with_prefix_modifications_from(view)
 
             case Condensation():
                 return condensation_result
 
-    invalidated_ids = _invalidated_event_ids(view, active_view)
-
     # Convert events to messages
-    messages = LLMConvertibleEvent.events_to_messages(active_view.events)
-    _mark_invalidated_thinking_messages(active_view.events, messages, invalidated_ids)
+    messages = LLMConvertibleEvent.events_to_messages(
+        active_view.events,
+        prefix_modified_event_ids=active_view.prefix_modified_event_ids,
+    )
 
     # Add any additional messages (e.g., user question for ask_agent)
     if additional_messages:
@@ -798,13 +679,14 @@ async def aprepare_llm_messages(
 
         match condensation_result:
             case View():
-                active_view = condensation_result
+                active_view = condensation_result.with_prefix_modifications_from(view)
             case Condensation():
                 return condensation_result
 
-    invalidated_ids = _invalidated_event_ids(view, active_view)
-    messages = LLMConvertibleEvent.events_to_messages(active_view.events)
-    _mark_invalidated_thinking_messages(active_view.events, messages, invalidated_ids)
+    messages = LLMConvertibleEvent.events_to_messages(
+        active_view.events,
+        prefix_modified_event_ids=active_view.prefix_modified_event_ids,
+    )
 
     if additional_messages:
         messages.extend(additional_messages)

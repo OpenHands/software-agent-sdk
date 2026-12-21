@@ -42,6 +42,7 @@ class ThinkingBlockBindingCondenserTest(BaseIntegrationTest):
         self.condensations: list[Condensation] = []
         self.error_events: list[ConversationErrorEvent] = []
         self.thinking_action_count: int = 0
+        self.post_condensation_thinking_action_count: int = 0
         self.condensation_with_kept_tail_thinking: bool = False
         super().__init__(*args, **kwargs)
 
@@ -82,6 +83,8 @@ class ThinkingBlockBindingCondenserTest(BaseIntegrationTest):
         super().conversation_callback(event)
         if isinstance(event, ActionEvent) and event.thinking_blocks:
             self.thinking_action_count += 1
+            if self.condensations:
+                self.post_condensation_thinking_action_count += 1
         elif isinstance(event, ConversationErrorEvent):
             self.error_events.append(event)
         elif isinstance(event, Condensation):
@@ -120,6 +123,12 @@ class ThinkingBlockBindingCondenserTest(BaseIntegrationTest):
 
         if self.thinking_action_count == 0:
             reasons.append("Expected at least one ActionEvent with thinking_blocks")
+
+        if self.post_condensation_thinking_action_count == 0:
+            reasons.append(
+                "Expected at least one post-condensation ActionEvent with "
+                "thinking_blocks (thinking must remain active after condensation)"
+            )
 
         if not self.condensation_with_kept_tail_thinking:
             reasons.append(

@@ -1,5 +1,6 @@
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Collection
 from typing import TYPE_CHECKING, Annotated, ClassVar
 
 from pydantic import ConfigDict, Field, field_validator
@@ -106,12 +107,23 @@ class LLMConvertibleEvent(Event, ABC):
             return base_str
 
     @staticmethod
-    def events_to_messages(events: list["LLMConvertibleEvent"]) -> list[Message]:
+    def events_to_messages(
+        events: list["LLMConvertibleEvent"],
+        *,
+        prefix_modified_event_ids: Collection[EventID] | None = None,
+    ) -> list[Message]:
         """Convert event stream to LLM message stream, handling multi-action batches.
 
         This is a read-only projection over the event log: events are
         immutable once created and appended, so merges build new content
         lists rather than mutating the events' own messages.
+
+        When ``prefix_modified_event_ids`` is provided, detached assistant
+        messages whose source event (or leading action in a multi-action
+        batch) appears in that set and carries ``thinking_blocks`` are tagged
+        with ``_prefix_modified_thinking = True`` so each target ``LLM`` can
+        handle prefix-bound thinking blocks according to its own
+        ``thinking_mode`` rules.
         """
         from openhands.sdk.event.llm_convertible import ActionEvent, AgentErrorEvent
 
@@ -156,6 +168,12 @@ class LLMConvertibleEvent(Event, ABC):
 
                 # Create combined message for the response
                 msg = _combine_action_events(batch_events)
+                if (
+                    prefix_modified_event_ids
+                    and batch_events[0].id in prefix_modified_event_ids
+                    and msg.thinking_blocks
+                ):
+                    msg._prefix_modified_thinking = True
                 if messages and _can_merge_user_messages(messages[-1], msg):
                     messages[-1].content = list(messages[-1].content) + list(
                         msg.content
@@ -167,6 +185,13 @@ class LLMConvertibleEvent(Event, ABC):
             else:
                 # Regular event - direct conversion
                 msg = event.to_llm_message()
+                if (
+                    prefix_modified_event_ids
+                    and event.id in prefix_modified_event_ids
+                    and msg.role == "assistant"
+                    and msg.thinking_blocks
+                ):
+                    msg._prefix_modified_thinking = True
                 if messages and _can_merge_user_messages(messages[-1], msg):
                     messages[-1].content = list(messages[-1].content) + list(
                         msg.content

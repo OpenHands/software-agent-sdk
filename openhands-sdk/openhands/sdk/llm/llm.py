@@ -205,6 +205,18 @@ REASONING_EFFORT_LEVELS: tuple[str, ...] = (
 
 litellm.modify_params = True
 
+ANTHROPIC_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+_THINKING_DROP_BLOCK_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "anthropic",
+        "bedrock",
+        "vertex_ai",
+        "vertex_ai_beta",
+        "litellm_proxy",
+        "azure_ai",
+    }
+)
+
 _serialized_is_subscription = ContextVar(
     "serialized_is_subscription",
     default=False,
@@ -1592,7 +1604,17 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
              telemetry_ctx)
         """
         self._validate_image_request(messages)
-        formatted_messages = self.format_messages_for_llm(messages)
+        has_prefix_modified_thinking = self._has_prefix_modified_thinking(messages)
+        use_drop_block = (
+            has_prefix_modified_thinking
+            and self._should_use_thinking_drop_block(kwargs)
+        )
+        formatted_messages = self._to_chat_dicts(
+            self._prepare_chat_messages(
+                messages,
+                strip_prefix_modified_thinking=not use_drop_block,
+            )
+        )
         return self._finalize_completion_params(
             formatted_messages,
             tools,
@@ -1600,6 +1622,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             kwargs,
             call_context=call_context,
             add_summary=add_summary,
+            use_thinking_drop_block=use_drop_block,
         )
 
     async def _aprepare_completion_params(
@@ -1624,7 +1647,15 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         on the event loop.
         """
         self._validate_image_request(messages)
-        formatted_messages = await self.aformat_messages_for_llm(messages)
+        has_prefix_modified_thinking = self._has_prefix_modified_thinking(messages)
+        use_drop_block = (
+            has_prefix_modified_thinking
+            and self._should_use_thinking_drop_block(kwargs)
+        )
+        formatted_messages = await self._aformat_messages_for_llm(
+            messages,
+            strip_prefix_modified_thinking=not use_drop_block,
+        )
         return self._finalize_completion_params(
             formatted_messages,
             tools,
@@ -1632,6 +1663,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             kwargs,
             call_context=call_context,
             add_summary=add_summary,
+            use_thinking_drop_block=use_drop_block,
         )
 
     def _finalize_completion_params(
@@ -1642,6 +1674,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         kwargs: dict[str, Any],
         call_context: LLMCallContext | None = None,
         add_summary: bool = True,
+        *,
+        use_thinking_drop_block: bool = False,
     ) -> tuple[
         list[dict[str, Any]],
         list[ChatCompletionToolParam],
@@ -1700,6 +1734,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             call_context=call_context,
             gateway_provider=None if self.is_subscription else self._provider_info,
         )
+        if use_thinking_drop_block:
+            self._apply_thinking_drop_block(call_kwargs)
 
         # 3a) joint input/output budget clamp (e.g. Bedrock-Anthropic)
         call_kwargs = self._clamp_max_tokens_for_joint_budget(
@@ -3460,14 +3496,144 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             return self.inline_image_urls
         return self._model_features().requires_inline_image_data
 
+    def _has_prefix_modified_thinking(self, messages: Sequence[Message]) -> bool:
+        """Return whether ``messages`` has replayable post-condensation thinking."""
+        route = self._chat_replay_route()
+        return any(
+            message.role == "assistant"
+            and message._prefix_modified_thinking
+            and bool(message.thinking_blocks)
+            and (message.chat_replay is None or message.chat_replay.route == route)
+            for message in messages
+        )
+
+    def _resolve_explicit_thinking(
+        self, kwargs: Mapping[str, Any]
+    ) -> Mapping[str, Any] | None:
+        """Return an explicit ``thinking`` mapping from ``extra_body`` or ``kwargs``."""
+        extra_body = self.litellm_extra_body or kwargs.get("extra_body")
+        if isinstance(extra_body, Mapping):
+            extra_thinking = extra_body.get("thinking")
+            if isinstance(extra_thinking, Mapping):
+                return extra_thinking
+        top_thinking = kwargs.get("thinking")
+        if isinstance(top_thinking, Mapping):
+            return top_thinking
+        return None
+
+    def _should_use_thinking_drop_block(self, kwargs: Mapping[str, Any]) -> bool:
+        """Whether to opt into Anthropic's server-side ``drop_block`` control.
+
+        When adaptive thinking is active on a transport provider whose LiteLLM
+        adapter forwards ``thinking`` and ``anthropic-beta``, stripping all
+        thinking blocks client-side (e.g. after a ``keep_first=2`` condensation
+        where every kept assistant turn follows the cut) causes
+        ``litellm.modify_params`` to drop the ``thinking`` parameter and turn
+        reasoning off for the rest of the conversation. Keeping the blocks on
+        the request and opting into ``prefix_mismatch_behavior: "drop_block"``
+        preserves adaptive thinking while letting the provider drop only blocks
+        whose signature no longer matches the condensed prefix.
+        """
+        features = self._model_features()
+        provider_name = (
+            self._provider_info.name if self._provider_info is not None else None
+        )
+        if (
+            features.thinking_mode != "adaptive"
+            or self._is_openrouter_chat()
+            or provider_name not in _THINKING_DROP_BLOCK_PROVIDERS
+        ):
+            return False
+
+        explicit_thinking = self._resolve_explicit_thinking(kwargs)
+        if explicit_thinking is not None:
+            return explicit_thinking.get("type") != "disabled"
+
+        if not features.supports_reasoning_effort:
+            return False
+        effective_effort = (
+            self.reasoning_effort
+            if self.reasoning_effort is not None
+            else kwargs.get("reasoning_effort")
+        )
+        return effective_effort not in (None, "none")
+
+    def _apply_thinking_drop_block(self, call_kwargs: dict[str, Any]) -> None:
+        """Configure ``thinking.block_binding`` and its beta header in place."""
+        existing_thinking = call_kwargs.pop("thinking", None)
+        raw_extra_body = call_kwargs.get("extra_body")
+        if isinstance(raw_extra_body, Mapping) and isinstance(
+            raw_extra_body.get("thinking"), Mapping
+        ):
+            extra_body = dict(raw_extra_body)
+            existing_thinking = extra_body.pop("thinking")
+            if extra_body:
+                call_kwargs["extra_body"] = extra_body
+            else:
+                call_kwargs.pop("extra_body", None)
+
+        if isinstance(existing_thinking, Mapping):
+            thinking: dict[str, Any] = dict(existing_thinking)
+            existing_binding = thinking.get("block_binding")
+            if (
+                isinstance(existing_binding, Mapping)
+                and "prefix_mismatch_behavior" in existing_binding
+            ):
+                # Preserve caller's explicit binding policy (e.g. "error") after
+                # reasoning_effort so LiteLLM does not overwrite it.
+                call_kwargs["thinking"] = thinking
+                return
+            binding = (
+                dict(existing_binding) if isinstance(existing_binding, Mapping) else {}
+            )
+            binding["prefix_mismatch_behavior"] = "drop_block"
+            thinking["block_binding"] = binding
+        else:
+            thinking = {
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            }
+
+        # Insert after ``reasoning_effort`` so LiteLLM's AnthropicConfig maps
+        # reasoning_effort -> output_config.effort first and then keeps this
+        # thinking dict (with block_binding) intact.
+        call_kwargs["thinking"] = thinking
+
+        raw_headers = call_kwargs.get("extra_headers")
+        headers = dict(raw_headers) if isinstance(raw_headers, Mapping) else {}
+        existing_betas: list[str] = []
+        for key in [k for k in headers if k.lower() == "anthropic-beta"]:
+            raw_val = headers.pop(key)
+            if raw_val is None:
+                continue
+            values = raw_val if isinstance(raw_val, (list, tuple)) else (raw_val,)
+            for item in values:
+                if not isinstance(item, str):
+                    continue
+                for token in item.split(","):
+                    stripped = token.strip()
+                    if stripped and stripped not in existing_betas:
+                        existing_betas.append(stripped)
+        if ANTHROPIC_THINKING_BINDING_BETA not in existing_betas:
+            existing_betas.append(ANTHROPIC_THINKING_BINDING_BETA)
+        headers["anthropic-beta"] = ", ".join(existing_betas)
+        call_kwargs["extra_headers"] = headers
+
+        logger.warning(
+            "Enabled thinking block_binding drop_block for model %s on "
+            "post-condensation request to preserve adaptive thinking.",
+            self.model,
+        )
+
     def _strip_prefix_modified_thinking_blocks(self, messages: list[Message]) -> None:
         """Drop invalidated prefix-bound thinking blocks on detached chat copies.
 
-        Adaptive-thinking Anthropic models bind ``thinking`` and
-        ``redacted_thinking`` signatures to the exact preceding conversation
-        prefix and reject replayed blocks after condensation rewrites earlier
-        history. Manual extended-thinking models instead require thinking blocks
-        on active tool-use turns and do not enforce prefix binding.
+        Used as the fallback when adaptive thinking is disabled (or on routes
+        like OpenRouter that do not use Anthropic's ``drop_block`` beta header)
+        and for direct ``format_messages_for_llm`` callers. Manual
+        extended-thinking models instead require thinking blocks on active
+        tool-use turns and do not enforce prefix binding.
         """
         if self._model_features().thinking_mode != "adaptive":
             return
@@ -3495,7 +3661,10 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             )
 
     def _begin_chat_messages(
-        self, messages: list[Message]
+        self,
+        messages: list[Message],
+        *,
+        strip_prefix_modified_thinking: bool = True,
     ) -> tuple[list[Message], bool]:
         """Deepcopy ``messages`` and apply prompt-caching flags.
 
@@ -3505,7 +3674,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         without duplicating the boilerplate.
         """
         messages = copy.deepcopy(messages)
-        self._strip_prefix_modified_thinking_blocks(messages)
+        if strip_prefix_modified_thinking:
+            self._strip_prefix_modified_thinking_blocks(messages)
         if self.is_caching_prompt_active():
             self._apply_prompt_caching(messages)
         messages = self._apply_proxy_system_identity(messages)
@@ -3555,9 +3725,17 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             return instructions
         return f"{OPENHANDS_SYSTEM_IDENTITY}\n\n{instructions}"
 
-    def _prepare_chat_messages(self, messages: list[Message]) -> list[Message]:
+    def _prepare_chat_messages(
+        self,
+        messages: list[Message],
+        *,
+        strip_prefix_modified_thinking: bool = True,
+    ) -> list[Message]:
         """Apply the cache+inline+resize passes, returning detached messages."""
-        messages, vision_enabled = self._begin_chat_messages(messages)
+        messages, vision_enabled = self._begin_chat_messages(
+            messages,
+            strip_prefix_modified_thinking=strip_prefix_modified_thinking,
+        )
         # Inline first (URL → data:), then resize (data: → smaller data:).
         # The resize pass only operates on ``data:image/*`` URLs, so chaining
         # gives us "free" large-image protection for inlined images.
@@ -3615,15 +3793,16 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         """Formats Message objects for LLM consumption."""
         return self._to_chat_dicts(self._prepare_chat_messages(messages))
 
-    async def aformat_messages_for_llm(self, messages: list[Message]) -> list[dict]:
-        """Async variant that runs the blocking inline/resize pass off-loop.
-
-        Keep in sync with ``_prepare_chat_messages``: any new message
-        preparation pass added there must also be added here (and in
-        ``aformat_messages_for_responses``), because ``await`` cannot be
-        used inside the synchronous helper.
-        """
-        messages, vision_enabled = self._begin_chat_messages(messages)
+    async def _aformat_messages_for_llm(
+        self,
+        messages: list[Message],
+        *,
+        strip_prefix_modified_thinking: bool = True,
+    ) -> list[dict]:
+        messages, vision_enabled = self._begin_chat_messages(
+            messages,
+            strip_prefix_modified_thinking=strip_prefix_modified_thinking,
+        )
         messages = await amaybe_inline_image_urls(
             messages,
             inline_required=self._inline_required(),
@@ -3635,6 +3814,16 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             vision_enabled=vision_enabled,
         )
         return self._to_chat_dicts(messages)
+
+    async def aformat_messages_for_llm(self, messages: list[Message]) -> list[dict]:
+        """Async variant that runs the blocking inline/resize pass off-loop.
+
+        Keep in sync with ``_prepare_chat_messages``: any new message
+        preparation pass added there must also be added here (and in
+        ``aformat_messages_for_responses``), because ``await`` cannot be
+        used inside the synchronous helper.
+        """
+        return await self._aformat_messages_for_llm(messages)
 
     def _prepare_responses_messages(self, messages: list[Message]) -> list[Message]:
         """Detach messages and optionally strip reasoning items."""

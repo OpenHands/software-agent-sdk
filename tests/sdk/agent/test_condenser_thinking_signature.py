@@ -15,11 +15,12 @@ import json
 import logging
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from litellm.exceptions import APIConnectionError
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelResponse
 from pydantic import Field, PrivateAttr, SecretStr
 
@@ -33,6 +34,7 @@ from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event import (
     ActionEvent,
     Condensation,
+    LLMConvertibleEvent,
     MessageEvent,
     ObservationEvent,
     SystemPromptEvent,
@@ -54,6 +56,7 @@ from openhands.sdk.llm import (
 )
 from openhands.sdk.llm.call_context import LLMCallContext
 from openhands.sdk.llm.exceptions import LLMBadRequestError
+from openhands.sdk.llm.llm import ANTHROPIC_THINKING_BINDING_BETA
 from openhands.sdk.llm.streaming import AnyTokenCallbackType, TokenCallbackType
 from openhands.sdk.tool import Action, Observation, Tool, ToolDefinition, ToolExecutor
 from openhands.sdk.tool.registry import register_tool
@@ -137,19 +140,84 @@ def _make_raw_response(response_id: str) -> ModelResponse:
     )
 
 
+def _strip_thinking_from_anthropic_msg(msg: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of an Anthropic wire message without thinking blocks."""
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return msg
+    return {
+        **msg,
+        "content": [
+            block
+            for block in content
+            if not (
+                isinstance(block, dict)
+                and block.get("type") in ("thinking", "redacted_thinking")
+            )
+        ],
+    }
+
+
+def _transform_to_anthropic_wire(
+    llm: LLM,
+    messages: list[Message],
+    tools: Sequence[ToolDefinition] | None = None,
+    **kwargs: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run the real LLM param preparation + LiteLLM AnthropicConfig transform."""
+    formatted, _, _, call_kwargs, _ = llm._prepare_completion_params(
+        messages,
+        tools=tools,
+        add_security_risk_prediction=False,
+        kwargs=kwargs,
+    )
+    cfg = AnthropicConfig()
+    bare_model = llm.model.removeprefix("anthropic/")
+    optional_params = cfg.map_openai_params(
+        non_default_params=call_kwargs,
+        optional_params={},
+        model=bare_model,
+        drop_params=llm.drop_params,
+    )
+    extra_headers = dict(call_kwargs.get("extra_headers") or {})
+    wire_input_messages = cast(Any, formatted)
+    body = cfg.transform_request(
+        model=bare_model,
+        messages=wire_input_messages,
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers=dict(extra_headers),
+    )
+    headers = cfg.validate_environment(
+        headers=dict(extra_headers),
+        model=bare_model,
+        messages=wire_input_messages,
+        optional_params=dict(optional_params),
+        litellm_params={},
+        api_key="sk-ant-test",
+    )
+    return body, headers
+
+
 class _PrefixBindingAnthropicLLM(LLM):
-    """Fake Anthropic LLM that enforces prefix-bound thinking block signatures.
+    """Fake Anthropic LLM that enforces prefix-bound thinking block signatures
+    through the real LiteLLM ``AnthropicConfig`` transform.
 
     Every emitted assistant turn carries a ``ThinkingBlock`` signed with the
-    hash of the exact formatted messages that preceded it. On every subsequent
-    call, any replayed ``thinking`` or ``redacted_thinking`` block whose
-    preceding prefix hash no longer matches raises the exact ``LLMBadRequestError``
-    reported in OpenHands/software-agent-sdk#7457.
+    hash of the exact Anthropic wire prefix (system + effective messages) that
+    preceded it. On every subsequent call, any replayed ``thinking`` or
+    ``redacted_thinking`` block whose preceding prefix hash no longer matches
+    either:
+    - is silently dropped server-side when the request opts into
+      ``thinking.block_binding.prefix_mismatch_behavior == "drop_block"`` AND
+      includes ``thinking-binding-controls-2026-08-01`` in ``anthropic-beta``, or
+    - raises the exact ``LLMBadRequestError`` reported in #7457.
     """
 
     _tool_turns: int = PrivateAttr(default=10)
     _turn: int = PrivateAttr(default=0)
-    _seen_requests: list[list[dict[str, Any]]] = PrivateAttr(default_factory=list)
+    _seen_requests: list[dict[str, Any]] = PrivateAttr(default_factory=list)
+    _seen_headers: list[dict[str, Any]] = PrivateAttr(default_factory=list)
 
     def __init__(
         self,
@@ -159,6 +227,7 @@ class _PrefixBindingAnthropicLLM(LLM):
     ) -> None:
         super().__init__(
             model=model,
+            api_key=SecretStr("sk-ant-test"),
             reasoning_effort="high",
             extended_thinking_budget=200_000,
             usage_id="test-prefix-binding-llm",
@@ -166,6 +235,7 @@ class _PrefixBindingAnthropicLLM(LLM):
         self._tool_turns = tool_turns
         self._turn = 0
         self._seen_requests = []
+        self._seen_headers = []
 
     def resolve_runtime_metadata(
         self, *, force: bool = False
@@ -177,34 +247,76 @@ class _PrefixBindingAnthropicLLM(LLM):
     ) -> ModelRuntimeMetadata | None:
         return None
 
-    def _validate_and_respond(self, messages: list[Message]) -> LLMResponse:
-        formatted = self.format_messages_for_llm(messages)
-        self._seen_requests.append(formatted)
+    def _validate_and_respond(
+        self,
+        messages: list[Message],
+        tools: Sequence[ToolDefinition] | None = None,
+        **kwargs: Any,
+    ) -> LLMResponse:
+        body, headers = _transform_to_anthropic_wire(
+            self, messages, tools=tools, **kwargs
+        )
+        self._seen_requests.append(body)
+        self._seen_headers.append(headers)
 
-        # Enforce Anthropic's prefix-binding check on every replayed thinking block.
-        for idx, msg in enumerate(formatted):
-            if msg.get("role") != "assistant":
-                continue
-            thinking_blocks = msg.get("thinking_blocks")
-            if not thinking_blocks:
-                continue
-            expected_sig = _prefix_signature(formatted[:idx])
-            for block_idx, block in enumerate(thinking_blocks):
-                actual_sig = (
-                    block.get("signature")
-                    if block.get("type") == "thinking"
-                    else block.get("data")
+        thinking_cfg = body.get("thinking")
+        betas = {
+            token.strip()
+            for token in str(headers.get("anthropic-beta", "")).split(",")
+            if token.strip()
+        }
+        drop_block_enabled = (
+            isinstance(thinking_cfg, dict)
+            and isinstance(thinking_cfg.get("block_binding"), dict)
+            and thinking_cfg["block_binding"].get("prefix_mismatch_behavior")
+            == "drop_block"
+            and ANTHROPIC_THINKING_BINDING_BETA in betas
+        )
+
+        # Simulate Anthropic server-side prefix-binding check on the real
+        # transformed Anthropic Messages API wire payload.
+        wire_system = body.get("system")
+        wire_messages = body.get("messages", [])
+        effective_prefix: list[dict[str, Any]] = []
+        for idx, msg in enumerate(wire_messages):
+            content = msg.get("content")
+            if msg.get("role") == "assistant" and isinstance(content, list):
+                expected_sig = _prefix_signature(
+                    [{"system": wire_system}, *effective_prefix]
                 )
-                if actual_sig != expected_sig:
-                    raise LLMBadRequestError(
-                        'litellm.BadRequestError: AnthropicException - {"type":"error",'
-                        '"error":{"type":"invalid_request_error",'
-                        f'"message":"messages.{idx}.content.{block_idx}: '
-                        "Invalid `signature` in `thinking` block. "
-                        'The block is bound to a different conversation."}}'
+                has_mismatch = False
+                for block_idx, block in enumerate(content):
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype not in ("thinking", "redacted_thinking"):
+                        continue
+                    actual_sig = (
+                        block.get("signature")
+                        if btype == "thinking"
+                        else block.get("data")
                     )
+                    if actual_sig != expected_sig:
+                        if not drop_block_enabled:
+                            raise LLMBadRequestError(
+                                "litellm.BadRequestError: AnthropicException - "
+                                '{"type":"error","error":{"type":'
+                                '"invalid_request_error","message":'
+                                f'"messages.{idx}.content.{block_idx}: '
+                                "Invalid `signature` in `thinking` block. "
+                                'The block is bound to a different conversation."}}'
+                            )
+                        has_mismatch = True
+                effective_prefix.append(
+                    _strip_thinking_from_anthropic_msg(msg) if has_mismatch else msg
+                )
+            else:
+                effective_prefix.append(msg)
 
-        sig = _prefix_signature(formatted)
+        sig = _prefix_signature([{"system": wire_system}, *effective_prefix])
+        thinking_active = isinstance(thinking_cfg, dict) and (
+            thinking_cfg.get("type") in ("adaptive", "enabled")
+        )
         self._turn += 1
         if self._turn <= self._tool_turns:
             call_id = f"call_{self._turn}"
@@ -219,19 +331,25 @@ class _PrefixBindingAnthropicLLM(LLM):
                         origin="completion",
                     )
                 ],
-                thinking_blocks=[
-                    ThinkingBlock(
-                        thinking=f"Reasoning for step {self._turn}", signature=sig
-                    )
-                ],
+                thinking_blocks=(
+                    [
+                        ThinkingBlock(
+                            thinking=f"Reasoning for step {self._turn}", signature=sig
+                        )
+                    ]
+                    if thinking_active
+                    else []
+                ),
             )
         else:
             reply = Message(
                 role="assistant",
                 content=[TextContent(text="All steps completed.")],
-                thinking_blocks=[
-                    ThinkingBlock(thinking="Final wrap-up reasoning", signature=sig)
-                ],
+                thinking_blocks=(
+                    [ThinkingBlock(thinking="Final wrap-up reasoning", signature=sig)]
+                    if thinking_active
+                    else []
+                ),
             )
 
         return LLMResponse(
@@ -249,7 +367,7 @@ class _PrefixBindingAnthropicLLM(LLM):
         call_context: LLMCallContext | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        return self._validate_and_respond(messages)
+        return self._validate_and_respond(messages, tools=tools, **kwargs)
 
     async def acompletion(
         self,
@@ -260,7 +378,7 @@ class _PrefixBindingAnthropicLLM(LLM):
         call_context: LLMCallContext | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        return self._validate_and_respond(messages)
+        return self._validate_and_respond(messages, tools=tools, **kwargs)
 
 
 class _StaticSummaryLLM(LLM):
@@ -351,9 +469,27 @@ def test_condensation_drops_prefix_bound_thinking_blocks_across_multiple_condens
     assert len(condensations) >= 2, (
         f"Expected at least 2 condensations, got {len(condensations)}"
     )
-    # Dropping invalidated thinking blocks must be visible in logs (not silent).
+    # Adaptive thinking must stay enabled on EVERY turn, including after
+    # keep_first=2 condensations (never silently turned off by litellm.modify_params).
+    assert len(agent_llm._seen_requests) >= 11
+    for req_body in agent_llm._seen_requests:
+        assert req_body.get("thinking", {}).get("type") == "adaptive"
+        assert req_body.get("output_config") == {"effort": "high"}
+    # Pre-condensation turns must not carry block_binding or its beta header.
+    assert "block_binding" not in agent_llm._seen_requests[0]["thinking"]
+    assert ANTHROPIC_THINKING_BINDING_BETA not in str(
+        agent_llm._seen_headers[0].get("anthropic-beta", "")
+    )
+    # Post-condensation turns must opt into drop_block and the beta header.
     assert any(
-        "thinking block" in record.getMessage().lower()
+        req.get("thinking", {}).get("block_binding")
+        == {"prefix_mismatch_behavior": "drop_block"}
+        and ANTHROPIC_THINKING_BINDING_BETA in str(hdr.get("anthropic-beta", ""))
+        for req, hdr in zip(agent_llm._seen_requests, agent_llm._seen_headers)
+    )
+    # Opting into drop_block must be visible in logs (not silent).
+    assert any(
+        "drop_block" in record.getMessage().lower()
         and "condensation" in record.getMessage().lower()
         for record in caplog.records
     )
@@ -786,8 +922,9 @@ def test_router_llm_resolves_adaptive_routes_and_logs_real_model_name(
         return _make_raw_response(f"router_{len(captured)}")
 
     with patch("openhands.sdk.llm.llm.litellm_completion", side_effect=fake_completion):
-        # 1. Default auto-routing router selecting the first (adaptive) route strips
-        #    stale blocks and logs the adaptive route model name (not "base_router").
+        # 1. Default auto-routing router selecting the first (adaptive) route enables
+        #    drop_block + beta header, keeps thinking_blocks so litellm keeps thinking
+        #    enabled, and logs the adaptive route model name (not "base_router").
         auto_router = RouterLLM(
             llms_for_routing={
                 "primary": adaptive_route,
@@ -797,14 +934,20 @@ def test_router_llm_resolves_adaptive_routes_and_logs_real_model_name(
         auto_msgs = prepare_llm_messages(condensed_view, llm=auto_router)
         with caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"):
             auto_router.completion(auto_msgs)
+        assert captured[-1].get("thinking", {}).get("block_binding") == {
+            "prefix_mismatch_behavior": "drop_block"
+        }
+        assert ANTHROPIC_THINKING_BINDING_BETA in str(
+            (captured[-1].get("extra_headers") or {}).get("anthropic-beta", "")
+        )
         auto_asst = [m for m in captured[-1]["messages"] if m["role"] == "assistant"]
         assert len(auto_asst) == 1
-        assert "thinking_blocks" not in auto_asst[0]
+        assert len(auto_asst[0].get("thinking_blocks", [])) == 1
         assert len(caplog.records) == 1
         assert "anthropic/claude-opus-5-5" in caplog.records[0].getMessage()
         assert "base_router" not in caplog.records[0].getMessage()
 
-        # 2. Manual mode pinned to the adaptive route strips stale blocks and logs it.
+        # 2. Manual mode pinned to the adaptive route enables drop_block and logs it.
         caplog.clear()
         manual_adaptive_router = auto_router.with_manual_route("primary")
         pinned_adaptive_msgs = prepare_llm_messages(
@@ -812,15 +955,17 @@ def test_router_llm_resolves_adaptive_routes_and_logs_real_model_name(
         )
         with caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"):
             manual_adaptive_router.completion(pinned_adaptive_msgs)
-        pinned_adaptive_asst = [
-            m for m in captured[-1]["messages"] if m["role"] == "assistant"
-        ]
-        assert len(pinned_adaptive_asst) == 1
-        assert "thinking_blocks" not in pinned_adaptive_asst[0]
+        assert captured[-1].get("thinking", {}).get("block_binding") == {
+            "prefix_mismatch_behavior": "drop_block"
+        }
+        assert ANTHROPIC_THINKING_BINDING_BETA in str(
+            (captured[-1].get("extra_headers") or {}).get("anthropic-beta", "")
+        )
         assert len(caplog.records) == 1
         assert "anthropic/claude-opus-5-5" in caplog.records[0].getMessage()
 
-        # 3. Manual mode pinned to a manual-thinking route preserves thinking blocks.
+        # 3. Manual mode pinned to a manual-thinking route preserves thinking blocks
+        #    and does not add drop_block or its beta header.
         caplog.clear()
         manual_non_adaptive_router = auto_router.with_manual_route("secondary")
         pinned_manual_msgs = prepare_llm_messages(
@@ -833,9 +978,14 @@ def test_router_llm_resolves_adaptive_routes_and_logs_real_model_name(
         ]
         assert len(pinned_manual_asst) == 1
         assert len(pinned_manual_asst[0].get("thinking_blocks", [])) == 1
+        assert "block_binding" not in (captured[-1].get("thinking") or {})
+        assert ANTHROPIC_THINKING_BINDING_BETA not in str(
+            (captured[-1].get("extra_headers") or {}).get("anthropic-beta", "")
+        )
         assert caplog.records == []
 
-        # 4. Auto-routing router with only non-adaptive routes keeps thinking blocks.
+        # 4. Auto-routing router with only non-adaptive routes keeps thinking blocks
+        #    and never adds drop_block.
         caplog.clear()
         non_adaptive_router = RouterLLM(
             llms_for_routing={
@@ -853,6 +1003,7 @@ def test_router_llm_resolves_adaptive_routes_and_logs_real_model_name(
         ]
         assert len(non_adaptive_asst) == 1
         assert len(non_adaptive_asst[0].get("thinking_blocks", [])) == 1
+        assert "block_binding" not in (captured[-1].get("thinking") or {})
         assert caplog.records == []
 
 
@@ -971,18 +1122,25 @@ async def test_mixed_auto_router_strips_only_when_adaptive_route_is_selected(
         assert len(sonnet_asst[1].get("thinking_blocks", [])) == 2
         assert caplog.records == []
 
-        # 2. Route to adaptive Opus 5.5 (sync): prefix keeps its valid thinking block,
-        #    kept-tail drops its stale thinking blocks, and Opus model name is logged.
+        # 2. Route to adaptive Opus 5.5 (sync): opts into drop_block + beta header,
+        #    keeps thinking blocks so litellm preserves thinking=adaptive, and logs
+        #    the Opus model name.
         caplog.clear()
         router._next_route = "opus"
         with caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"):
             router.completion(messages)
 
         assert len(captured) == 2
+        assert captured[1].get("thinking", {}).get("block_binding") == {
+            "prefix_mismatch_behavior": "drop_block"
+        }
+        assert ANTHROPIC_THINKING_BINDING_BETA in str(
+            (captured[1].get("extra_headers") or {}).get("anthropic-beta", "")
+        )
         opus_asst = [m for m in captured[1]["messages"] if m["role"] == "assistant"]
         assert len(opus_asst) == 2
         assert len(opus_asst[0].get("thinking_blocks", [])) == 1
-        assert "thinking_blocks" not in opus_asst[1]
+        assert len(opus_asst[1].get("thinking_blocks", [])) == 2
         assert len(caplog.records) == 1
         assert "anthropic/claude-opus-5-5" in caplog.records[0].getMessage()
 
@@ -996,13 +1154,16 @@ async def test_mixed_auto_router_strips_only_when_adaptive_route_is_selected(
             m for m in captured[2]["messages"] if m["role"] == "assistant"
         ]
         assert len(sonnet_async_asst[1].get("thinking_blocks", [])) == 2
+        assert "block_binding" not in (captured[2].get("thinking") or {})
 
         router._next_route = "opus"
         await router.acompletion(async_messages)
-        opus_async_asst = [
-            m for m in captured[3]["messages"] if m["role"] == "assistant"
-        ]
-        assert "thinking_blocks" not in opus_async_asst[1]
+        assert captured[3].get("thinking", {}).get("block_binding") == {
+            "prefix_mismatch_behavior": "drop_block"
+        }
+        assert ANTHROPIC_THINKING_BINDING_BETA in str(
+            (captured[3].get("extra_headers") or {}).get("anthropic-beta", "")
+        )
 
 
 @pytest.mark.asyncio
@@ -1013,7 +1174,7 @@ async def test_fallback_strategy_adapts_thinking_stripping_per_target_model(
     condensed_view = _make_keep_first_condensed_view()
 
     # Case A: Manual Sonnet 4.6 primary fails transiently -> adaptive Opus 5.5 fallback
-    # must strip the invalidated kept-tail thinking blocks before calling Opus.
+    # must opt into drop_block + beta header before calling Opus.
     opus_fallback = LLM(
         model="anthropic/claude-opus-5-5",
         api_key=SecretStr("k"),
@@ -1053,15 +1214,22 @@ async def test_fallback_strategy_adapts_thinking_stripping_per_target_model(
     assert len(captured_a) == 2
     primary_asst = [m for m in captured_a[0]["messages"] if m["role"] == "assistant"]
     fallback_asst = [m for m in captured_a[1]["messages"] if m["role"] == "assistant"]
-    # Primary Sonnet 4.6 kept its tail thinking blocks.
+    # Primary Sonnet 4.6 kept its tail thinking blocks without drop_block.
     assert len(primary_asst[0].get("thinking_blocks", [])) == 1
     assert len(primary_asst[1].get("thinking_blocks", [])) == 2
-    # Fallback Opus 5.5 kept valid prefix block and stripped invalidated tail blocks.
+    assert "block_binding" not in (captured_a[0].get("thinking") or {})
+    # Fallback Opus 5.5 enabled drop_block + beta header and preserved blocks.
+    assert captured_a[1].get("thinking", {}).get("block_binding") == {
+        "prefix_mismatch_behavior": "drop_block"
+    }
+    assert ANTHROPIC_THINKING_BINDING_BETA in str(
+        (captured_a[1].get("extra_headers") or {}).get("anthropic-beta", "")
+    )
     assert len(fallback_asst[0].get("thinking_blocks", [])) == 1
-    assert "thinking_blocks" not in fallback_asst[1]
+    assert len(fallback_asst[1].get("thinking_blocks", [])) == 2
     assert any(
         "anthropic/claude-opus-5-5" in r.getMessage()
-        and "thinking block" in r.getMessage().lower()
+        and "drop_block" in r.getMessage().lower()
         for r in caplog.records
     )
 
@@ -1092,14 +1260,15 @@ async def test_fallback_strategy_adapts_thinking_stripping_per_target_model(
         await sonnet_primary.acompletion(messages_async)
 
     assert len(captured_async) == 2
-    async_fb_asst = [
-        m for m in captured_async[1]["messages"] if m["role"] == "assistant"
-    ]
-    assert len(async_fb_asst[0].get("thinking_blocks", [])) == 1
-    assert "thinking_blocks" not in async_fb_asst[1]
+    assert captured_async[1].get("thinking", {}).get("block_binding") == {
+        "prefix_mismatch_behavior": "drop_block"
+    }
+    assert ANTHROPIC_THINKING_BINDING_BETA in str(
+        (captured_async[1].get("extra_headers") or {}).get("anthropic-beta", "")
+    )
 
     # Case B: Adaptive Opus 5.5 primary fails transiently -> manual Sonnet 4.6 fallback
-    # must still receive the kept-tail thinking blocks intact (not mutated by Opus).
+    # must still receive the kept-tail thinking blocks intact and no drop_block.
     sonnet_fallback = LLM(
         model="anthropic/claude-sonnet-4-6",
         api_key=SecretStr("k"),
@@ -1134,15 +1303,17 @@ async def test_fallback_strategy_adapts_thinking_stripping_per_target_model(
         opus_primary.completion(messages_b)
 
     assert len(captured_b) == 2
-    opus_attempt_asst = [
-        m for m in captured_b[0]["messages"] if m["role"] == "assistant"
-    ]
     sonnet_fb_asst = [m for m in captured_b[1]["messages"] if m["role"] == "assistant"]
-    # Primary Opus 5.5 stripped tail blocks on its own attempt.
-    assert len(opus_attempt_asst[0].get("thinking_blocks", [])) == 1
-    assert "thinking_blocks" not in opus_attempt_asst[1]
-    # Fallback Sonnet 4.6 received thinking=enabled AND the kept-tail thinking blocks.
+    # Primary Opus 5.5 used drop_block on its attempt.
+    assert captured_b[0].get("thinking", {}).get("block_binding") == {
+        "prefix_mismatch_behavior": "drop_block"
+    }
+    # Fallback Sonnet 4.6 received thinking=enabled, no drop_block, and tail blocks.
     assert captured_b[1].get("thinking", {}).get("type") == "enabled"
+    assert "block_binding" not in (captured_b[1].get("thinking") or {})
+    assert ANTHROPIC_THINKING_BINDING_BETA not in str(
+        (captured_b[1].get("extra_headers") or {}).get("anthropic-beta", "")
+    )
     assert len(sonnet_fb_asst[0].get("thinking_blocks", [])) == 1
     assert len(sonnet_fb_asst[1].get("thinking_blocks", [])) == 2
 
@@ -1242,3 +1413,378 @@ async def test_custom_condenser_returning_fresh_view_strips_stale_tail_thinking(
     ]
     assert len(passthrough_asst[0].get("thinking_blocks", [])) == 1
     assert "thinking_blocks" not in passthrough_asst[1]
+
+
+def test_keep_first_2_preserves_adaptive_thinking_and_merges_beta_headers() -> None:
+    """With default keep_first=2, adaptive Opus keeps thinking=adaptive (never dropped
+    by litellm.modify_params) and merges anthropic-beta without mutating extra_headers.
+    """
+    sys_evt = SystemPromptEvent(
+        id="sys",
+        system_prompt=TextContent(text="system"),
+        tools=[],
+    )
+    user_evt = MessageEvent(
+        id="u0",
+        source="user",
+        llm_message=Message(role="user", content=[TextContent(text="start")]),
+    )
+    a1 = _make_action("a1", "c1", [ThinkingBlock(thinking="forgotten", signature="s1")])
+    o1 = _make_obs("o1", "a1", "c1")
+    a2 = _make_action("a2", "c2", [ThinkingBlock(thinking="kept tail", signature="s2")])
+    o2 = _make_obs("o2", "a2", "c2")
+    cond = Condensation(
+        id="cond1",
+        forgotten_event_ids={"a1", "o1"},
+        summary="Summary of a1/o1.",
+        summary_offset=2,
+        llm_response_id="sum1",
+    )
+
+    uncondensed_view = View.from_events([sys_evt, user_evt, a1, o1, a2, o2])
+    condensed_view = View.from_events([sys_evt, user_evt, a1, o1, a2, o2, cond])
+
+    existing_headers = {"Anthropic-Beta": "context-1m-2025-08-07"}
+    opus = LLM(
+        model="anthropic/claude-opus-5-5",
+        api_key=SecretStr("sk-ant-test"),
+        reasoning_effort="high",
+        extra_headers=existing_headers,
+        usage_id="opus-beta-merge",
+    )
+
+    # Uncondensed: normal adaptive thinking without block_binding or extra beta flag.
+    uncondensed_msgs = prepare_llm_messages(uncondensed_view, llm=opus)
+    body_before, headers_before = _transform_to_anthropic_wire(opus, uncondensed_msgs)
+    assert body_before.get("thinking") == {"type": "adaptive", "display": "summarized"}
+    assert body_before.get("output_config") == {"effort": "high"}
+    assert ANTHROPIC_THINKING_BINDING_BETA not in str(
+        headers_before.get("anthropic-beta", "")
+    )
+
+    # Condensed with keep_first=2: thinking stays adaptive (NOT popped to None),
+    # block_binding.prefix_mismatch_behavior == "drop_block", and existing
+    # anthropic-beta header is preserved alongside the new beta flag.
+    condensed_msgs = prepare_llm_messages(condensed_view, llm=opus)
+    body_after, headers_after = _transform_to_anthropic_wire(opus, condensed_msgs)
+    assert body_after.get("thinking") == {
+        "type": "adaptive",
+        "display": "summarized",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
+    assert body_after.get("output_config") == {"effort": "high"}
+    beta_tokens = {
+        tok.strip()
+        for tok in str(headers_after.get("anthropic-beta", "")).split(",")
+        if tok.strip()
+    }
+    assert "context-1m-2025-08-07" in beta_tokens
+    assert ANTHROPIC_THINKING_BINDING_BETA in beta_tokens
+    # Original llm.extra_headers dict must not have been mutated.
+    assert opus.extra_headers == {"Anthropic-Beta": "context-1m-2025-08-07"}
+
+    # Explicit caller block_binding policy (e.g. "error") is respected verbatim.
+    body_explicit, _ = _transform_to_anthropic_wire(
+        opus,
+        condensed_msgs,
+        thinking={
+            "type": "adaptive",
+            "display": "omitted",
+            "block_binding": {"prefix_mismatch_behavior": "error"},
+        },
+    )
+    assert body_explicit.get("thinking") == {
+        "type": "adaptive",
+        "display": "omitted",
+        "block_binding": {"prefix_mismatch_behavior": "error"},
+    }
+
+
+def test_disabled_adaptive_thinking_and_openrouter_strip_client_side() -> None:
+    """When thinking is disabled on an adaptive model or routed via OpenRouter,
+    fall back to client-side stripping without turning thinking on or sending
+    Anthropic beta headers.
+    """
+    condensed_view = _make_keep_first_condensed_view()
+    msgs = prepare_llm_messages(condensed_view)
+
+    # 1. reasoning_effort="none" on adaptive Opus
+    opus_none = LLM(
+        model="anthropic/claude-opus-5-5",
+        api_key=SecretStr("sk-ant-test"),
+        reasoning_effort="none",
+        usage_id="opus-none",
+    )
+    body_none, headers_none = _transform_to_anthropic_wire(opus_none, msgs)
+    assert body_none.get("thinking") is None
+    assert ANTHROPIC_THINKING_BINDING_BETA not in str(
+        headers_none.get("anthropic-beta", "")
+    )
+    asst_none = [m for m in body_none["messages"] if m["role"] == "assistant"]
+    assert any(b.get("type") == "thinking" for b in asst_none[0]["content"])
+    assert not any(
+        b.get("type") in ("thinking", "redacted_thinking")
+        for b in asst_none[1]["content"]
+    )
+
+    # 2. Per-call thinking={"type": "disabled"} override on adaptive Opus
+    opus_enabled = LLM(
+        model="anthropic/claude-opus-5-5",
+        api_key=SecretStr("sk-ant-test"),
+        reasoning_effort="high",
+        usage_id="opus-override-disabled",
+    )
+    formatted_dis, _, _, call_kwargs_dis, _ = opus_enabled._prepare_completion_params(
+        msgs,
+        tools=None,
+        add_security_risk_prediction=False,
+        kwargs={"thinking": {"type": "disabled"}},
+    )
+    asst_dis = [m for m in formatted_dis if m["role"] == "assistant"]
+    assert "thinking_blocks" not in asst_dis[1]
+    assert call_kwargs_dis.get("thinking") == {"type": "disabled"}
+    assert ANTHROPIC_THINKING_BINDING_BETA not in str(
+        (call_kwargs_dis.get("extra_headers") or {}).get("anthropic-beta", "")
+    )
+
+    # 3. OpenRouter adaptive Claude route strips client-side (no Anthropic beta header)
+    openrouter_opus = LLM(
+        model="openrouter/anthropic/claude-opus-4.6",
+        api_key=SecretStr("sk-or-test"),
+        reasoning_effort="high",
+        usage_id="or-opus",
+    )
+    formatted_or, _, _, call_kwargs_or, _ = openrouter_opus._prepare_completion_params(
+        msgs,
+        tools=None,
+        add_security_risk_prediction=False,
+        kwargs={},
+    )
+    asst_or = [m for m in formatted_or if m["role"] == "assistant"]
+    assert len(asst_or[0].get("thinking_blocks", [])) == 1
+    assert "thinking_blocks" not in asst_or[1]
+    assert "thinking" not in call_kwargs_or
+    assert ANTHROPIC_THINKING_BINDING_BETA not in str(
+        (call_kwargs_or.get("extra_headers") or {}).get("anthropic-beta", "")
+    )
+
+
+class _RepeatingCutViewCondenser(CondenserBase):
+    """Custom view-only condenser that cuts the same middle slice on every step
+    once the history exceeds ``threshold`` events, without emitting a Condensation.
+    """
+
+    threshold: int = 8
+    cut_start: int = 2
+    cut_end: int = 4
+
+    def condense(self, view: View, agent_llm: LLM | None = None) -> View | Condensation:  # noqa: ARG002
+        if len(view.events) <= self.threshold:
+            return view
+        return View(events=view.events[: self.cut_start] + view.events[self.cut_end :])
+
+
+def test_custom_view_condenser_conversation_run_end_to_end(tmp_path: Path) -> None:
+    """Real Conversation.run() with a custom view-only condenser that cuts the same
+    middle events on every step succeeds without 400 errors and keeps adaptive
+    thinking enabled across post-cut turns.
+    """
+    agent_llm = _PrefixBindingAnthropicLLM(
+        model="anthropic/claude-opus-5-5",
+        tool_turns=6,
+    )
+    agent = Agent(
+        llm=agent_llm,
+        tools=[Tool(name="echo_tool_7457")],
+        condenser=_RepeatingCutViewCondenser(threshold=6, cut_start=2, cut_end=4),
+        system_prompt_kwargs={"cli_mode": True},
+    )
+    conversation = Conversation(agent=agent, workspace=str(tmp_path))
+    conversation.send_message("Run 6 steps with a custom view condenser.")
+    conversation.run()
+
+    errors = [
+        e for e in conversation.state.events if isinstance(e, ConversationErrorEvent)
+    ]
+    assert errors == []
+    assert conversation.state.execution_status == ConversationExecutionStatus.FINISHED
+    # Every turn kept adaptive thinking enabled.
+    assert len(agent_llm._seen_requests) == 7
+    assert all(
+        req.get("thinking", {}).get("type") == "adaptive"
+        for req in agent_llm._seen_requests
+    )
+    # Once the custom condenser started cutting, drop_block + beta header were sent
+    # and the final turn's post-cut thinking blocks stayed valid without 400.
+    assert any(
+        req.get("thinking", {}).get("block_binding")
+        == {"prefix_mismatch_behavior": "drop_block"}
+        and ANTHROPIC_THINKING_BINDING_BETA in str(hdr.get("anthropic-beta", ""))
+        for req, hdr in zip(agent_llm._seen_requests, agent_llm._seen_headers)
+    )
+
+
+def test_events_to_messages_marks_invalidation_using_llm_batch_id() -> None:
+    """events_to_messages groups actions by llm_batch_id (matching #7540), even when
+    llm_response_id is shared across distinct batches.
+    """
+    a1 = ActionEvent(
+        id="a1",
+        thought=[TextContent(text="batch 1")],
+        action=_ThinkingBindingEchoAction(value="1"),
+        tool_name="echo_tool_7457",
+        tool_call_id="c1",
+        tool_call=MessageToolCall(
+            id="c1",
+            name="echo_tool_7457",
+            arguments=json.dumps({"value": "1"}),
+            origin="completion",
+            attempt_id="batch_1",
+        ),
+        llm_response_id="shared_resp_id",
+        thinking_blocks=[ThinkingBlock(thinking="t1", signature="sig1")],
+    )
+    a2 = ActionEvent(
+        id="a2",
+        thought=[TextContent(text="batch 2")],
+        action=_ThinkingBindingEchoAction(value="2"),
+        tool_name="echo_tool_7457",
+        tool_call_id="c2",
+        tool_call=MessageToolCall(
+            id="c2",
+            name="echo_tool_7457",
+            arguments=json.dumps({"value": "2"}),
+            origin="completion",
+            attempt_id="batch_2",
+        ),
+        llm_response_id="shared_resp_id",
+        thinking_blocks=[ThinkingBlock(thinking="t2", signature="sig2")],
+    )
+
+    messages = LLMConvertibleEvent.events_to_messages(
+        [a1, a2],
+        prefix_modified_event_ids={"a2"},
+    )
+    assert len(messages) == 2
+    assert messages[0]._prefix_modified_thinking is False
+    assert messages[1]._prefix_modified_thinking is True
+
+
+def test_openai_transport_extra_body_and_header_shapes_for_drop_block() -> None:
+    """Verify non-Anthropic transports, litellm_extra_body thinking overrides, and
+    None/list anthropic-beta headers are handled cleanly without mutation.
+    """
+    condensed_view = _make_keep_first_condensed_view()
+    msgs = prepare_llm_messages(condensed_view)
+
+    # 1. OpenAI-transport gateway (openai/prod/claude-opus-5-5): LiteLLM drops
+    #    `thinking` on the openai adapter, so SDK must strip client-side instead
+    #    of leaving stale thinking_blocks attached without drop_block.
+    openai_gateway = LLM(
+        model="openai/prod/claude-opus-5-5",
+        base_url="https://proxy.example.com/v1",
+        api_key=SecretStr("sk-proxy-test"),
+        reasoning_effort="high",
+        usage_id="openai-gw-opus",
+    )
+    formatted_gw, _, _, kwargs_gw, _ = openai_gateway._prepare_completion_params(
+        msgs,
+        tools=None,
+        add_security_risk_prediction=False,
+        kwargs={},
+    )
+    asst_gw = [m for m in formatted_gw if m["role"] == "assistant"]
+    assert len(asst_gw[0].get("thinking_blocks", [])) == 1
+    assert "thinking_blocks" not in asst_gw[1]
+    assert "thinking" not in kwargs_gw
+    assert ANTHROPIC_THINKING_BINDING_BETA not in str(
+        (kwargs_gw.get("extra_headers") or {}).get("anthropic-beta", "")
+    )
+
+    # 2. litellm_extra_body={"thinking": {"type": "disabled"}} on openhands proxy
+    #    must strip client-side and must not enable drop_block or mutate extra_body.
+    disabled_extra_body = {"thinking": {"type": "disabled"}}
+    oh_disabled = LLM(
+        model="openhands/claude-opus-5-5",
+        api_key=SecretStr("sk-oh-test"),
+        reasoning_effort="high",
+        litellm_extra_body=disabled_extra_body,
+        usage_id="oh-disabled-eb",
+    )
+    formatted_eb_dis, _, _, kwargs_eb_dis, _ = oh_disabled._prepare_completion_params(
+        msgs,
+        tools=None,
+        add_security_risk_prediction=False,
+        kwargs={},
+    )
+    asst_eb_dis = [m for m in formatted_eb_dis if m["role"] == "assistant"]
+    assert "thinking_blocks" not in asst_eb_dis[1]
+    assert "thinking" not in kwargs_eb_dis
+    assert kwargs_eb_dis.get("extra_body") == {"thinking": {"type": "disabled"}}
+    assert oh_disabled.litellm_extra_body == {"thinking": {"type": "disabled"}}
+
+    # 3. litellm_extra_body={"thinking": {"type": "adaptive", "display": "omitted"}}
+    #    must fold into top-level thinking with drop_block (so extra_body cannot
+    #    clobber block_binding on litellm_proxy) without mutating litellm_extra_body.
+    adaptive_extra_body = {
+        "thinking": {"type": "adaptive", "display": "omitted"},
+        "custom_flag": True,
+    }
+    oh_adaptive = LLM(
+        model="openhands/claude-opus-5-5",
+        api_key=SecretStr("sk-oh-test"),
+        reasoning_effort="high",
+        litellm_extra_body=adaptive_extra_body,
+        usage_id="oh-adaptive-eb",
+    )
+    formatted_eb_ad, _, _, kwargs_eb_ad, _ = oh_adaptive._prepare_completion_params(
+        msgs,
+        tools=None,
+        add_security_risk_prediction=False,
+        kwargs={},
+    )
+    asst_eb_ad = [m for m in formatted_eb_ad if m["role"] == "assistant"]
+    assert len(asst_eb_ad[1].get("thinking_blocks", [])) == 2
+    assert kwargs_eb_ad.get("thinking") == {
+        "type": "adaptive",
+        "display": "omitted",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
+    assert kwargs_eb_ad.get("extra_body") == {"custom_flag": True}
+    assert ANTHROPIC_THINKING_BINDING_BETA in str(
+        (kwargs_eb_ad.get("extra_headers") or {}).get("anthropic-beta", "")
+    )
+    assert oh_adaptive.litellm_extra_body == {
+        "thinking": {"type": "adaptive", "display": "omitted"},
+        "custom_flag": True,
+    }
+
+    # 4. extra_headers["anthropic-beta"] with None or list[str] values must not
+    #    stringify "None" or "['...']" into the beta header.
+    opus = LLM(
+        model="anthropic/claude-opus-5-5",
+        api_key=SecretStr("sk-ant-test"),
+        reasoning_effort="high",
+        usage_id="opus-hdr-shapes",
+    )
+    _, _, _, kwargs_none_hdr, _ = opus._prepare_completion_params(
+        msgs,
+        tools=None,
+        add_security_risk_prediction=False,
+        kwargs={"extra_headers": {"anthropic-beta": None}},
+    )
+    assert (
+        kwargs_none_hdr["extra_headers"]["anthropic-beta"]
+        == ANTHROPIC_THINKING_BINDING_BETA
+    )
+
+    _, _, _, kwargs_list_hdr, _ = opus._prepare_completion_params(
+        msgs,
+        tools=None,
+        add_security_risk_prediction=False,
+        kwargs={"extra_headers": {"Anthropic-Beta": ["beta-a", "beta-b, beta-a"]}},
+    )
+    assert kwargs_list_hdr["extra_headers"]["anthropic-beta"] == (
+        f"beta-a, beta-b, {ANTHROPIC_THINKING_BINDING_BETA}"
+    )
+    assert "Anthropic-Beta" not in kwargs_list_hdr["extra_headers"]
