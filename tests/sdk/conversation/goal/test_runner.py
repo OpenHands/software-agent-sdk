@@ -1,13 +1,27 @@
 """Tests for the /goal driver loop and command parsing."""
 
+from contextlib import closing
+from unittest.mock import Mock
+from uuid import uuid4
+
 import pytest
 
 from openhands.sdk.agent import Agent
-from openhands.sdk.conversation import Conversation
+from openhands.sdk.conversation import Conversation, LocalConversation
 from openhands.sdk.conversation.base import BaseConversation
-from openhands.sdk.conversation.goal import GoalOutcome, run_goal
-from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.conversation.goal import (
+    Complete,
+    Continue,
+    GoalAsked,
+    GoalOutcome,
+    run_goal,
+)
+from openhands.sdk.event import MessageEvent
+from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.testing import TestLLM
+from openhands.sdk.tool import Tool
+from openhands.tools.ask_user import AskUserTool
+from tests.sdk.conversation.confirmation_batch import think_call
 
 
 def _text_llm(*texts: str) -> TestLLM:
@@ -63,3 +77,103 @@ def test_run_goal_rejects_invalid_input(objective, max_iterations):
             _text_llm("{}"),
             max_iterations=max_iterations,
         )
+
+
+def test_question_after_correction_preserves_accounting(tmp_path):
+    ask = MessageToolCall(
+        id="ask1",
+        name="ask_user",
+        origin="completion",
+        arguments='{"question":"Which?", "options":[{"label":"A"},{"label":"B"}]}',
+    )
+    llm = TestLLM.from_messages(
+        [
+            Message(role="assistant", content=[TextContent(text="draft")]),
+            Message(role="assistant", content=[], tool_calls=[ask]),
+        ]
+    )
+    agent = Agent(llm=llm, tools=[Tool(name=AskUserTool.name)])
+    check = Mock(return_value=Continue("clarify"))
+    with closing(LocalConversation(agent=agent, workspace=tmp_path)) as conversation:
+        result = run_goal(conversation, "write", evaluate=check)
+        assert result.status == "interrupted" and result.reason == "pending_ask"
+        assert result.ask and result.ask.question == "Which?"
+        assert result.iterations == result.followups == 1
+        check.assert_called_once()
+        waiting = run_goal(conversation, "write", _text_llm(_DONE))
+        assert isinstance(waiting, GoalAsked) and waiting.ask_id == result.ask.ask_id
+
+
+@pytest.mark.parametrize("inspect", [True, False])
+def test_last_iteration_can_be_inspected_without_extending_budget(tmp_path, inspect):
+    step = Message(role="assistant", content=[], tool_calls=[think_call("a").tool_call])
+    agent = Agent(
+        llm=TestLLM.from_messages([step]), tools=[], include_default_tools=["ThinkTool"]
+    )
+    with closing(
+        LocalConversation(agent=agent, workspace=tmp_path, max_iteration_per_run=1)
+    ) as conversation:
+        conversation.send_message("prepare")
+        result = run_goal(
+            conversation,
+            "prepare",
+            send_objective=False,
+            inspect_iteration_limit=inspect,
+            evaluate=lambda ctx: Continue("more"),
+            max_followups=0,
+        )
+        user = [
+            e
+            for e in conversation.state.events
+            if isinstance(e, MessageEvent) and e.source == "user"
+        ]
+        assert len(user) == 1
+        if inspect:
+            assert result.status == "capped" and result.followups == 0
+            assert result.records[0].boundary == "iteration_limit"
+        else:
+            assert result.status == "interrupted" and not result.records
+
+
+def test_repeated_settled_boundary_does_not_authorize_another_check():
+    with closing(_conversation("done")) as conversation:
+        conversation.send_message("previous")
+        conversation.run()
+        check = Mock(return_value=Complete())
+        result = run_goal(
+            conversation, "next", send_objective=False, run=lambda: None, evaluate=check
+        )
+        assert result.reason == "no_new_work"
+        check.assert_not_called()
+
+
+def test_explicit_goal_id_cannot_be_replayed_after_ambiguous_evaluation(tmp_path):
+    cid = uuid4()
+
+    def open_session():
+        return closing(
+            LocalConversation(
+                agent=Agent(llm=_text_llm("draft"), tools=[]),
+                workspace=tmp_path,
+                persistence_dir=str(tmp_path / "saved"),
+                conversation_id=cid,
+                delete_on_close=False,
+            )
+        )
+
+    with open_session() as conversation:
+        first = run_goal(
+            conversation,
+            "write",
+            goal_id="submission",
+            evaluate=Mock(side_effect=TimeoutError()),
+        )
+        assert first.status == "error"
+        assert isinstance(first.error, TimeoutError)
+    with open_session() as conversation:
+        check = Mock(return_value=Complete())
+        retry = run_goal(conversation, "write", goal_id="submission", evaluate=check)
+        assert (
+            retry.status == "interrupted" and retry.reason == "reconciliation_required"
+        )
+        check.assert_not_called()

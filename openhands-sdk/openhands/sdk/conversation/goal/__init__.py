@@ -1,22 +1,7 @@
-"""The ``/goal`` command: judge-driven, self-continuing goal completion.
+"""Drive a goal with an application policy or a transcript judge."""
 
-A conversation-level command (not a critic) that drives the agent toward an
-objective: it sends the objective, runs the agent, judges completion with a
-second LLM, and re-prompts until the goal is done or a cap is reached.
-
-The decision logic lives in :class:`GoalController` (transport-agnostic, no
-I/O); :func:`run_goal` is a thin synchronous driver over it. An async
-agent-server task can reuse the same controller with its own I/O loop.
-
-Usage::
-
-    from openhands.sdk.conversation.goal import run_goal
-
-    outcome = run_goal(conversation, "make pytest pass for mathx.py", judge_llm)
-"""
-
+from openhands.sdk.conversation.goal.boundary import GoalAsked, goal_admission
 from openhands.sdk.conversation.goal.controller import (
-    GoalAsked,
     GoalContinue,
     GoalController,
     GoalDone,
@@ -26,19 +11,44 @@ from openhands.sdk.conversation.goal.controller import (
     GoalStep,
 )
 from openhands.sdk.conversation.goal.judge import GoalVerdict, judge_goal
-from openhands.sdk.conversation.goal.runner import run_goal
+from openhands.sdk.conversation.goal.policy import (
+    Complete,
+    Continue,
+    Delivery,
+    GoalContext,
+    GoalDecision,
+    GoalRecord,
+    GoalResult,
+    Stop,
+)
+from openhands.sdk.conversation.goal.runner import (
+    deliver_goal_message,
+    run_goal,
+    run_goal_loop,
+)
 
 
 __all__ = [
+    "Complete",
+    "Continue",
+    "Delivery",
     "GoalAsked",
+    "GoalContext",
     "GoalContinue",
     "GoalController",
+    "GoalDecision",
     "GoalDone",
     "GoalOutcome",
+    "GoalRecord",
+    "GoalResult",
     "GoalStatus",
     "GoalStatusName",
     "GoalStep",
     "GoalVerdict",
+    "Stop",
+    "deliver_goal_message",
+    "goal_admission",
     "judge_goal",
     "run_goal",
+    "run_goal_loop",
 ]

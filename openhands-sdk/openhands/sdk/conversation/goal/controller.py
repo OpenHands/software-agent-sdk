@@ -1,26 +1,33 @@
-"""The transport-agnostic brain of the ``/goal`` loop.
-
-``GoalController`` decides -- after each agent run finishes -- whether to
-continue (with a followup message) or stop (with a ``GoalOutcome``). It performs
-NO I/O: a *driver* (the sync ``run_goal``, or an async agent-server task) owns
-sending messages and running the agent; the controller only judges and decides.
-That split lets the sync and async drivers share identical decision logic.
-"""
-
+import hashlib
+import json
 from collections.abc import Sequence
 from typing import Literal
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from openhands.sdk.conversation.goal.judge import GoalVerdict, judge_goal
+from openhands.sdk.conversation import LocalConversation
+from openhands.sdk.conversation.goal.boundary import (
+    GoalAsked,
+    can_continue,
+    is_current,
+    snapshot,
+)
+from openhands.sdk.conversation.goal.judge import GoalVerdict, ajudge_goal, judge_goal
+from openhands.sdk.conversation.goal.policy import (
+    Complete,
+    Continue,
+    Delivery,
+    Goal,
+    GoalContext,
+    GoalDecision,
+    resolve,
+)
 from openhands.sdk.conversation.goal.prompts import FOLLOWUP_PROMPT
 from openhands.sdk.event import Event
 from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.llm import LLM
-from openhands.sdk.logger import get_logger
-
-
-logger = get_logger(__name__)
 
 
 class GoalOutcome(BaseModel):
@@ -52,6 +59,10 @@ class GoalStatus(BaseModel):
     iteration: int = Field(ge=0, description="Audit rounds completed so far.")
     max_iterations: int = Field(ge=1)
     objective: str
+    goal_id: str | None = None
+    policy_id: str | None = None
+    evaluation_id: str | None = None
+    delivery: Delivery | None = None
     verdict: GoalVerdict | None = Field(
         default=None, description="Last judge verdict; set once the loop ends."
     )
@@ -72,82 +83,104 @@ class GoalDone(BaseModel):
     outcome: GoalOutcome
 
 
-class GoalAsked(BaseModel):
-    """Decision to stop for now: the agent asked the user a question.
-
-    The run ended on an ``ask_user`` call that only the user can answer, so a
-    driver sends nothing more (a followup would land over the question) and
-    stops; the user answers, then the goal can be resumed. No round is
-    counted and the judge is not called.
-    """
-
-    ask_id: str = Field(description="The pending `ask_user` call.")
-    question: str
-
-
 GoalStep = GoalContinue | GoalDone | GoalAsked
-"""One decision returned by :meth:`GoalController.on_run_finished`."""
+
+
+def _judge_decision(ctx: GoalContext, verdict: GoalVerdict) -> Complete | Continue:
+    if verdict.complete:
+        return Complete(value=verdict)
+    feedback = FOLLOWUP_PROMPT.format(
+        iteration=ctx.round,
+        missing=verdict.missing or "Some requirements are not yet verified.",
+    )
+    return Continue(feedback, value=verdict)
+
+
+def _policy_id(llm: LLM) -> str:
+    endpoint = urlsplit(llm.base_url or "")
+    identity = (
+        llm.model,
+        endpoint.scheme,
+        endpoint.hostname,
+        endpoint.port,
+        endpoint.path,
+        llm.api_version,
+    )
+    return "llm/v1/" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 class GoalController:
-    """Judges goal completion and decides continue-vs-stop, without doing I/O.
-
-    A driver calls :meth:`start` once to get the first message to send, then
-    calls :meth:`on_run_finished` after every agent run to get the next
-    decision. The controller owns the iteration count and the ``max_iterations``
-    cap, so drivers stay trivial.
-    """
+    """Adapt the LLM judge to the original Goal step interface."""
 
     def __init__(
-        self, objective: str, judge_llm: LLM, *, max_iterations: int = 10
+        self,
+        objective: str,
+        judge_llm: LLM,
+        *,
+        max_iterations: int = 10,
+        goal_id: str | None = None,
     ) -> None:
-        if not objective.strip():
-            raise ValueError("Goal objective must not be empty.")
-        if max_iterations < 1:
+        if type(max_iterations) is not int or max_iterations < 1:
             raise ValueError("max_iterations must be >= 1.")
+        self.goal_id = uuid4().hex if goal_id is None else goal_id
+        self.policy_id = _policy_id(judge_llm)
+        self.goal = Goal(objective, max_iterations - 1, self.goal_id)
         self.objective = objective
         self.judge_llm = judge_llm
         self.max_iterations = max_iterations
         self.iteration = 0
 
     def start(self) -> str:
-        """Return the first message a driver should send (the objective)."""
         return self.objective
 
-    def on_run_finished(self, events: Sequence[Event]) -> GoalStep:
-        """Judge the objective after a run and decide whether to continue.
+    def snapshot(
+        self, conversation: LocalConversation
+    ) -> GoalContext | GoalAsked | None:
+        ctx = snapshot(conversation, self.goal, self.iteration)
+        return None if isinstance(ctx, str) else ctx
 
-        Audits ``events`` with the judge LLM, counts the round once the judge
-        has returned a verdict, and returns a :class:`GoalContinue` (with a
-        followup) or a terminal :class:`GoalDone` (with a :class:`GoalOutcome`).
-        A judge call that raises leaves the count unchanged: a failed or
-        abandoned audit is not a completed round. A run that ended on a
-        question for the user returns :class:`GoalAsked` without judging.
-        """
+    def evaluate(self, ctx: GoalContext) -> GoalDecision:
+        return _judge_decision(
+            ctx, judge_goal(self.judge_llm, ctx.objective, ctx.events)
+        )
+
+    async def aevaluate(self, ctx: GoalContext) -> GoalDecision:
+        verdict = await ajudge_goal(self.judge_llm, ctx.objective, ctx.events)
+        return _judge_decision(ctx, verdict)
+
+    def commit(
+        self,
+        conversation: LocalConversation,
+        ctx: GoalContext,
+        decision: GoalDecision,
+    ) -> GoalStep | None:
+        if ctx.round != self.iteration + 1 or not is_current(conversation, ctx):
+            return None
+        return self._step(ctx, decision, can_continue(conversation))
+
+    def on_run_finished(self, events: Sequence[Event]) -> GoalStep:
         pending = find_pending_ask(events)
         if pending is not None:
             return GoalAsked(ask_id=pending.ask_id, question=pending.question)
-        verdict = judge_goal(self.judge_llm, self.objective, events)
-        self.iteration += 1
-        logger.info(
-            "Goal audit %d/%d: score=%.2f complete=%s",
-            self.iteration,
-            self.max_iterations,
-            verdict.score,
-            verdict.complete,
-        )
-        if verdict.complete:
-            return GoalDone(
+        ctx = self.goal.context(self.iteration, events=tuple(events))
+        return self._step(ctx, self.evaluate(ctx), True)
+
+    def _step(
+        self, ctx: GoalContext, decision: GoalDecision, allowed: bool
+    ) -> GoalStep:
+        verdict = decision.value
+        if not isinstance(verdict, GoalVerdict):
+            raise TypeError("Expected an LLM judge verdict.")
+        status = resolve(ctx, decision, can_continue=allowed)
+        if status in ("complete", "capped"):
+            step = GoalDone(
                 outcome=GoalOutcome(
-                    status="complete", iterations=self.iteration, verdict=verdict
+                    status=status, iterations=ctx.round, verdict=verdict
                 )
             )
-        if self.iteration >= self.max_iterations:
-            return GoalDone(
-                outcome=GoalOutcome(
-                    status="capped", iterations=self.iteration, verdict=verdict
-                )
-            )
-        missing = verdict.missing or "Some requirements are not yet verified."
-        followup = FOLLOWUP_PROMPT.format(iteration=self.iteration, missing=missing)
-        return GoalContinue(followup=followup, verdict=verdict)
+        elif isinstance(decision, Continue):
+            step = GoalContinue(followup=decision.feedback, verdict=verdict)
+        else:
+            raise TypeError("Unexpected LLM decision.")
+        self.iteration = ctx.round
+        return step

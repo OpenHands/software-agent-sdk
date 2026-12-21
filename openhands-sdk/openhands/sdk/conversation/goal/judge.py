@@ -56,6 +56,21 @@ def judge_goal(judge_llm: LLM, objective: str, events: Sequence[Event]) -> GoalV
         conservative low score so the caller keeps working rather than
         falsely finishing.
     """
+    llm, messages = _prepare_judge(judge_llm, objective, events)
+    return _parse_verdict(llm.completion(messages=messages).message)
+
+
+async def ajudge_goal(
+    judge_llm: LLM, objective: str, events: Sequence[Event]
+) -> GoalVerdict:
+    llm, messages = _prepare_judge(judge_llm, objective, events)
+    response = await llm.acompletion(messages=messages)
+    return _parse_verdict(response.message)
+
+
+def _prepare_judge(
+    judge_llm: LLM, objective: str, events: Sequence[Event]
+) -> tuple[LLM, list[Message]]:
     convertible = [e for e in events if isinstance(e, LLMConvertibleEvent)]
     transcript = _render_transcript(convertible)
     system_prompt = JUDGE_SYSTEM_PROMPT
@@ -66,17 +81,10 @@ def judge_goal(judge_llm: LLM, objective: str, events: Sequence[Event]) -> GoalV
     # of an on_token callback when stream=True.
     if judge_llm.stream:
         judge_llm = judge_llm.model_copy(update={"stream": False})
-    # Build a canonical system + user pair: steering/format instructions live in
-    # the system message, the objective + transcript payload in the user message.
-    response = judge_llm.completion(
-        messages=[
-            Message(role="system", content=[TextContent(text=system_prompt)]),
-            Message(role="user", content=[TextContent(text=user_prompt)]),
-        ]
-    )
-    verdict = _parse_verdict(response.message)
-    logger.debug("judge_goal verdict: %s", verdict)
-    return verdict
+    return judge_llm, [
+        Message(role="system", content=[TextContent(text=system_prompt)]),
+        Message(role="user", content=[TextContent(text=user_prompt)]),
+    ]
 
 
 def _render_transcript(events: Sequence[LLMConvertibleEvent]) -> str:
@@ -125,6 +133,6 @@ def _parse_verdict(message: Message) -> GoalVerdict:
 
     return GoalVerdict(
         score=score,
-        complete=bool(data.get("complete", score >= 1.0)),
+        complete=data.get("complete") is True,
         missing=str(data.get("missing") or ""),
     )
