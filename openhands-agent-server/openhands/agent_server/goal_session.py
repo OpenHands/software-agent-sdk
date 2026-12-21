@@ -20,6 +20,8 @@ from openhands.sdk.conversation.goal import (
 from openhands.sdk.conversation.goal.boundary import made_progress
 from openhands.sdk.conversation.goal.prompts import RESUME_PROMPT
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.event import ActionEvent, HookExecutionEvent, MessageEvent
+from openhands.sdk.event.ask_user import is_from_user
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID
 from openhands.sdk.llm import LLM
@@ -37,6 +39,25 @@ def last_goal_event(
     return None
 
 
+def _new_work_since_block(
+    conversation: LocalConversation, receipt: ConversationStateUpdateEvent
+) -> bool:
+    state = conversation.state
+    for event in state.walk_back(until=receipt.id):
+        if event.source == "agent" and isinstance(event, (ActionEvent, MessageEvent)):
+            return True
+        # Internal recovery messages also use source="user" and no sender.
+        if event.id == conversation._submitted_message_id and is_from_user(event):
+            start = state.events.get_index(receipt.id) + 1
+            return event.id not in state.blocked_messages and not any(
+                isinstance(hook, HookExecutionEvent)
+                and hook.message_id == event.id
+                and hook.blocked
+                for hook in state.events[start:]
+            )
+    return False
+
+
 def _resumable(conversation: LocalConversation) -> GoalStatus:
     event = last_goal_event(conversation)
     if event is None:
@@ -49,6 +70,12 @@ def _resumable(conversation: LocalConversation) -> GoalStatus:
         e.id == anchor for e in conversation.state.walk_back(until=anchor)
     ):
         raise ValueError("no_resumable_goal")
+    if (
+        last.delivery == "blocked"
+        and last.iteration
+        and not _new_work_since_block(conversation, event)
+    ):
+        raise ValueError("goal_feedback_blocked")
     return last
 
 

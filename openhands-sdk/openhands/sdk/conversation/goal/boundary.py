@@ -79,13 +79,13 @@ def _pending(
     if pending is not None:
         return GoalAsked(ask_id=pending.ask_id, question=pending.question)
     status = conversation.state.execution_status
+    if status == Execution.RUNNING:
+        return "running"
     if (
         status == Execution.WAITING_FOR_CONFIRMATION
         or ConversationState.get_unmatched_actions(events)
     ):
         return "pending_approval"
-    if status == Execution.RUNNING:
-        return "running"
     if status == Execution.DELETING or (
         isinstance(conversation, LocalConversation) and conversation._goal_interrupted()
     ):

@@ -20,11 +20,18 @@ from openhands.sdk.conversation.goal import (
     GoalAsked,
     GoalOutcome,
     deliver_goal_message,
+    goal_admission,
     run_goal,
 )
 from openhands.sdk.conversation.message_request import SendMessageRequest
-from openhands.sdk.event import HookExecutionEvent, MessageEvent, SystemPromptEvent
+from openhands.sdk.event import (
+    ActionEvent,
+    HookExecutionEvent,
+    MessageEvent,
+    SystemPromptEvent,
+)
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
+from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Tool
 from openhands.sdk.workspace import RemoteWorkspace
@@ -153,6 +160,39 @@ def test_repeated_settled_boundary_does_not_authorize_another_check():
         )
         assert result.reason == "no_new_work"
         check.assert_not_called()
+
+
+def test_repeated_judge_goal_id_cannot_run_or_charge_again():
+    judge = _text_llm(_DONE, _DONE)
+    with closing(_conversation("done", "again")) as conversation:
+        run_goal(conversation, "write", judge, goal_id="submission")
+        count = len(conversation.state.events)
+        with pytest.raises(RuntimeError, match="reconciliation_required"):
+            run_goal(conversation, "write", judge, goal_id="submission")
+        assert len(conversation.state.events) == count
+        assert judge.call_count == 1
+
+
+def test_running_action_only_requests_approval_after_the_agent_parks(tmp_path):
+    admissions = []
+
+    def observe(event):
+        if isinstance(event, ActionEvent):
+            admissions.append(goal_admission(conversation))
+
+    calls = [think_call(key).tool_call for key in ("a", "b")]
+    step = Message(role="assistant", content=[], tool_calls=calls)
+    agent = Agent(
+        llm=TestLLM.from_messages([step]), tools=[], include_default_tools=["ThinkTool"]
+    )
+    with closing(
+        LocalConversation(agent=agent, workspace=tmp_path, callbacks=[observe])
+    ) as conversation:
+        conversation.set_confirmation_policy(AlwaysConfirm())
+        conversation.send_message("prepare")
+        conversation.run()
+        assert admissions == ["running", "running"]
+        assert goal_admission(conversation) == "pending_approval"
 
 
 def test_explicit_goal_id_cannot_be_replayed_after_ambiguous_evaluation(tmp_path):

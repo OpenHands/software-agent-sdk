@@ -1009,3 +1009,104 @@ async def test_resume_cannot_bypass_a_blocked_objective(event_service, tmp_path)
         assert judge.call_count == 0
     finally:
         await event_service.close()
+
+
+async def _block_correction(event_service, tmp_path):
+    command = python_command(
+        "import sys; sys.exit(2 if 'Outstanding: tests' in sys.stdin.read() else 0)"
+    )
+    event_service.stored.hook_config = HookConfig(
+        user_prompt_submit=[HookMatcher(hooks=[HookDefinition(command=command)])]
+    )
+    await _start(event_service, tmp_path, "draft", "manual repair")
+    judge = _scripted(_NOT_DONE, _DONE, usage_id="judge")
+    await event_service.start_goal_loop("build x", judge_llm=judge, max_iterations=2)
+    await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
+    receipts = _goal_status_updates(event_service)
+    assert receipts[-1]["delivery"] == "blocked"
+    return judge, receipts
+
+
+@pytest.mark.asyncio
+async def test_blocked_correction_requires_fresh_input_on_this_branch(
+    event_service, tmp_path
+):
+    try:
+        judge, receipts = await _block_correction(event_service, tmp_path)
+        for _ in range(2):
+            with pytest.raises(ValueError, match="goal_feedback_blocked"):
+                await event_service.resume_goal_loop(judge_llm=judge)
+        assert _goal_status_updates(event_service) == receipts
+        assert judge.call_count == 1
+    finally:
+        await event_service.close()
+
+    service = _reopen(event_service, tmp_path)
+    await service.start()
+    conversation = service.get_conversation()
+    conversation.switch_llm(_scripted("fixed", usage_id="restarted-agent"))
+    try:
+        with conversation.state:
+            conversation._on_event(
+                MessageEvent(
+                    source="user",
+                    llm_message=Message(
+                        role="user", content=[TextContent(text="Recovery")]
+                    ),
+                )
+            )
+            conversation._on_event(ConversationStateUpdateEvent(key="telemetry"))
+            tip = conversation.state.leaf_event_id
+        message = Message(
+            role="user", content=[TextContent(text="I resolved the blocker.")]
+        )
+        await service.send_message(message)
+        await service.navigate_to(tip)
+        with pytest.raises(ValueError, match="goal_feedback_blocked"):
+            await service.resume_goal_loop(judge_llm=judge)
+        assert _goal_status_updates(service) == receipts
+        assert judge.call_count == 1
+
+        await service.send_message(message)
+        await service.resume_goal_loop(judge_llm=judge)
+        assert service._goal_loop_task is not None
+        await asyncio.wait_for(service._goal_loop_task, timeout=15)
+        result = _goal_status_updates(service)[-1]
+        assert result["status"] == "complete"
+        assert result["goal_id"] == receipts[-1]["goal_id"]
+        assert result["iteration"] == judge.call_count == 2
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_blocked_correction_recovers_after_new_persisted_work(
+    event_service, tmp_path
+):
+    try:
+        judge, receipts = await _block_correction(event_service, tmp_path)
+        denied = Message(role="user", content=[TextContent(text="Outstanding: tests")])
+        await event_service.send_message(denied, run=True)
+        await event_service.wait_for_run_completion()
+        with pytest.raises(ValueError, match="goal_feedback_blocked"):
+            await event_service.resume_goal_loop(judge_llm=judge)
+        assert _goal_status_updates(event_service) == receipts
+
+        await event_service.send_message(
+            Message(role="user", content=[TextContent(text="Fix the draft.")]), run=True
+        )
+        await event_service.wait_for_run_completion()
+    finally:
+        await event_service.close()
+
+    service = _reopen(event_service, tmp_path)
+    await service.start()
+    try:
+        service.get_conversation().switch_llm(_scripted("fixed", usage_id="resumed"))
+        await service.resume_goal_loop(judge_llm=judge)
+        assert service._goal_loop_task is not None
+        await asyncio.wait_for(service._goal_loop_task, timeout=15)
+        assert _goal_status_updates(service)[-1]["status"] == "complete"
+        assert judge.call_count == 2
+    finally:
+        await service.close()

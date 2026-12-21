@@ -233,7 +233,7 @@ def run_goal_loop(
     goal_id: str | None = None,
     can_run: Callable[[], bool] | None = None,
 ) -> GoalResult:
-    """Drive a custom transport that owns the initial prompt and admission guards."""
+    """Drive a custom transport that owns admission and goal ID reconciliation."""
     goal = Goal(objective, max_followups, uuid4().hex if goal_id is None else goal_id)
     return _drive(goal, run, evaluate, deliver, can_run)
 
@@ -245,6 +245,7 @@ def run_goal(
     judge_llm: LLM,
     *,
     max_iterations: int = 10,
+    goal_id: str | None = None,
 ) -> GoalOutcome | GoalAsked: ...
 
 
@@ -283,7 +284,9 @@ def run_goal(
     if judge_llm is not None:
         if max_followups is not None:
             raise ValueError("Use max_iterations with a judge LLM.")
-        controller = GoalController(objective, judge_llm, max_iterations=max_iterations)
+        controller = GoalController(
+            objective, judge_llm, max_iterations=max_iterations, goal_id=goal_id
+        )
         goal, evaluate = controller.goal, controller.evaluate
     else:
         if max_iterations != 10:
