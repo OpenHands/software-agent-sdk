@@ -277,6 +277,7 @@ class LLMSummarizingCondenser(RollingCondenser):
             summary=summary,
             summary_offset=summary_offset,
             llm_response_id=llm_response.id,
+            llm_attempt_id=llm_response.attempt_id,
         )
 
     def _get_forgotten_events(
@@ -495,6 +496,7 @@ class LLMSummarizingCondenser(RollingCondenser):
             summary=summary,
             summary_offset=summary_offset,
             llm_response_id=llm_response.id,
+            llm_attempt_id=llm_response.attempt_id,
         )
 
     async def aget_condensation(
@@ -570,7 +572,7 @@ class LLMSummarizingCondenser(RollingCondenser):
 
 # Sizing for the standard summarizing condenser. Kept here so the default agent and
 # spawned sub-agents stay in sync.
-_DEFAULT_MAX_SIZE: Final[int] = 80
+_DEFAULT_MAX_SIZE: Final[int] = 240
 _DEFAULT_KEEP_FIRST: Final[int] = 4
 
 

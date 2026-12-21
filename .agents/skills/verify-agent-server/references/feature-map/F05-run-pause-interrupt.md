@@ -36,6 +36,7 @@ Routes: `POST /api/conversations/{conversation_id}/run`,
 - `F05.unknown-id-run`: `POST /run` on an unknown id returns 404.
 - `F05.unknown-id-pause`: `POST /pause` and `POST /interrupt` on an unknown id return the documented 404.
 - `F05.control-errors`: all three routes answer 401 without or with a wrong session key and 422 for a malformed id, and the idle conversation they targeted is untouched (still `idle`, no `PauseEvent`).
+- `F05.archived-refused`: `POST /run`, `/pause` and `/interrupt` on an archived conversation return 404 `Not Found` and leave it untouched (still `idle`, no new event, no `PauseEvent`); after `POST .../unarchive` the same pause is accepted.
 - `F05.run-conflict`: `POST /run` while a run is active returns 409 `Conversation already running...`, and the active run keeps going without a second model call.
 - `F05.pause-running`: pause during a long model call returns 200 at once; the events socket, status search and event log say `paused`, and `/run` stays 409 while the step is still in flight.
 - `F05.pause-running-get`: after a pause during a long model call, `GET /api/conversations/{id}` and `base_state.json` report `paused` like every other view.
@@ -393,6 +394,31 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   id with 422 naming `conversation_id`; `Q` is still `idle` with no new
   event, while the same session key drives every other bullet (the positive
   control).
+- **Archived conversations refuse control (`F05.archived-refused`).** `Z`
+  is a fresh idle conversation with one queued message, archived with
+  `POST .../archive` (owned by F04) and deleted at the end, so it changes
+  no later status count.
+  ```sh
+  Z=$(control-agent-server conversation start --tools none --no-autotitle --print-id)
+  control-agent-server conversation send "$Z" --text 'QA_F05_ARCHIVED' --no-run
+  control-agent-server api POST "/api/conversations/$Z/archive" --expect 200 --check archived_at exists --quiet
+  NZ=$(control-agent-server api GET "/api/conversations/$Z/events/count" --field .)
+  control-agent-server api POST "/api/conversations/$Z/run" --expect 404 --check detail eq 'Not Found' --save F05.archived-refused/run
+  control-agent-server api POST "/api/conversations/$Z/pause" --expect 404 --check detail eq 'Not Found' --save F05.archived-refused/pause
+  control-agent-server api POST "/api/conversations/$Z/interrupt" --expect 404 --check detail eq 'Not Found' --save F05.archived-refused/interrupt
+  control-agent-server api GET "/api/conversations/$Z" --check execution_status eq idle --check archived_at exists --quiet
+  control-agent-server api GET "/api/conversations/$Z/events/count" --check . eq "$NZ"
+  control-agent-server api GET "/api/conversations/$Z/events/count" --query kind=$PAUSE_KIND --check . eq 0
+  control-agent-server api POST "/api/conversations/$Z/unarchive" --expect 200 --check archived_at eq null --quiet
+  control-agent-server api POST "/api/conversations/$Z/pause" --expect 200
+  control-agent-server api GET "/api/conversations/$Z/events/count" --query kind=$PAUSE_KIND --check . eq 1 --until-ok 15
+  control-agent-server api DELETE "/api/conversations/$Z" --expect 200
+  ```
+  Archiving releases the runtime, so the three control routes find no
+  conversation to act on and answer 404 `{"detail": "Not Found"}`, exactly
+  as for an unknown id, while `GET` still returns it (`idle`, `archived_at`
+  set) and its log gains nothing. Unarchiving restores it: the same pause
+  is 200 and records one `PauseEvent`.
 - **Run while running (`F05.run-conflict`).** `P`'s model call hangs, so the
   run stays `running`.
   ```sh

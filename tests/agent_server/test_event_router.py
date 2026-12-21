@@ -1,6 +1,7 @@
 """Tests for event_router.py endpoints."""
 
 import asyncio
+import time
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,36 +27,47 @@ from openhands.agent_server.event_router import (
     normalize_datetime_to_server_timezone,
 )
 from openhands.agent_server.event_service import EventService
-from openhands.agent_server.models import SendMessageRequest, StartConversationRequest
+from openhands.agent_server.models import (
+    SendMessageRequest,
+    StartConversationRequest,
+    StoredConversation,
+)
 from openhands.agent_server.persistence import ServerStores
 from openhands.sdk import LLM, Agent, Message
+from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.types import CONVERSATION_SENDER_PREFIX
 from openhands.sdk.errors import NotFound
+from openhands.sdk.event import UserRejectObservation
 from openhands.sdk.event.llm_convertible.message import MessageEvent
 from openhands.sdk.io.memory import InMemoryFileStore
 from openhands.sdk.llm.message import ImageContent, TextContent
 from openhands.sdk.workspace import LocalWorkspace
 from tests.agent_server.conftest import install_test_context, update_test_context
+from tests.sdk.conversation.confirmation_batch import (
+    decisions,
+    make_agent,
+    park_batch,
+    think_call,
+)
 
 
-def test_normalize_datetime_naive_passthrough():
-    """Naive datetimes should be returned unchanged."""
+def test_normalize_datetime_naive_assumed_server_local():
+    """Naive datetimes are read as server local time and converted to UTC."""
     naive_dt = datetime(2025, 1, 15, 10, 30, 0)
     result = normalize_datetime_to_server_timezone(naive_dt)
 
-    assert result == naive_dt
-    assert result.tzinfo is None
+    assert result.tzinfo is UTC
+    assert result == naive_dt.astimezone()
 
 
-def test_normalize_datetime_utc_converted_to_naive():
-    """UTC datetime should be converted to server local time and made naive."""
+def test_normalize_datetime_utc_unchanged():
+    """UTC datetimes keep their value."""
     utc_dt = datetime(2025, 1, 15, 10, 30, 0, tzinfo=UTC)
     result = normalize_datetime_to_server_timezone(utc_dt)
 
-    assert result.tzinfo is None
-    expected = utc_dt.astimezone(None).replace(tzinfo=None)
-    assert result == expected
+    assert result.tzinfo is UTC
+    assert result == utc_dt
 
 
 def test_normalize_datetime_preserves_microseconds():
@@ -73,9 +85,8 @@ def test_normalize_datetime_fixed_offset_timezone():
 
     result = normalize_datetime_to_server_timezone(ist_dt)
 
-    assert result.tzinfo is None
-    expected = ist_dt.astimezone(None).replace(tzinfo=None)
-    assert result == expected
+    assert result.tzinfo is UTC
+    assert result == datetime(2025, 1, 15, 10, 30, 0, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -994,6 +1005,51 @@ class TestSearchEventsEndpoint:
             client.app.dependency_overrides.clear()
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires time.tzset")
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({"timestamp__gte": "2025-11-02T06:30:00Z"}, ["second"]),
+        ({"timestamp__lt": "2025-11-02T06:30:00Z"}, ["first"]),
+    ],
+)
+@pytest.mark.parametrize("operation", ["search", "count"])
+def test_timestamp_filters_preserve_dst_fold(
+    client, sample_conversation_id, tmp_path, monkeypatch, params, expected, operation
+):
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        event_log = EventLog(InMemoryFileStore())
+        for event_id, timestamp in [
+            ("first", "2025-11-02T05:45:00+00:00"),
+            ("second", "2025-11-02T06:45:00+00:00"),
+        ]:
+            event_log.append(
+                MessageEvent(
+                    id=event_id,
+                    source="user",
+                    timestamp=timestamp,
+                    llm_message=Message(role="user"),
+                )
+            )
+        service = EventService(stored=MagicMock(), conversations_dir=tmp_path)
+        service._persisted_events = event_log
+        client.app.dependency_overrides[get_read_event_service] = lambda: service
+        endpoint = f"/api/conversations/{sample_conversation_id}/events"
+
+        response = client.get(f"{endpoint}/{operation}", params=params)
+        assert response.status_code == 200
+        if operation == "search":
+            assert [event["id"] for event in response.json()["items"]] == expected
+        else:
+            assert response.json() == len(expected)
+    finally:
+        client.app.dependency_overrides.clear()
+        monkeypatch.undo()
+        time.tzset()
+
+
 class TestReadEventServiceSeam:
     """The read seam must serve archived history without handing out a runtime.
 
@@ -1129,3 +1185,37 @@ def test_unknown_event_id_is_404_and_null_in_batch(client, sample_conversation_i
         assert client.post(f"{url}/batch", json=[]).json() == []
     finally:
         client.app.dependency_overrides.clear()
+
+
+def test_respond_to_confirmation_keeps_its_request_and_response(client, tmp_path):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [call] = park_batch(conversation, think_call("call_a"))
+    service = EventService(
+        stored=StoredConversation(
+            id=conversation.id, workspace=LocalWorkspace(working_dir=str(tmp_path))
+        ),
+        agent=make_agent(),
+        conversations_dir=tmp_path,
+    )
+    service._conversation = conversation
+    client.app.dependency_overrides[get_event_service] = lambda: service
+    url = f"/api/conversations/{conversation.id}/events/respond_to_confirmation"
+
+    first = client.post(url, json={"accept": False, "reason": "Not safe"})
+    again = client.post(url, json={"accept": False})
+
+    assert [(r.status_code, r.json()) for r in (first, again)] == [
+        (200, {"success": True}),
+        (200, {"success": True}),
+    ]
+    assert client.post(url, json={}).status_code == 422
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == [
+        ("rejected", [call.id])
+    ]
+    assert [
+        (e.action_id, e.rejection_reason)
+        for e in conversation.state.events
+        if isinstance(e, UserRejectObservation)
+    ] == [(call.id, "Not safe")]

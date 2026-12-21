@@ -13,11 +13,16 @@ Usage: trajectory.py MODE
             deleted between two loads (reported once by the next load)
   live      the run's real model: attempt rows for each model call, with
             credentials left out of the journal
+  alias     the CLI given an `-o` that is the journal itself, a symlink to it
+            or a hard link to it, each on a fresh copy of a closed journal;
+            then a separate output file
 """
 
+import hashlib
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -357,6 +362,47 @@ elif mode == "lost":
         gaps[0]["data"].get("lost_capture_id") == gone.stem
     )
     out["between_lock_exists_after"] = gone.with_suffix(".lock").exists()
+elif mode == "alias":
+    os.environ["OPENHANDS_TRAJECTORY_SPOOL"] = str(SPOOL)
+    cid = uuid.uuid4()
+    conv = conversation(make_llm([{"finish": "done"}]), cid, terminal=False)
+    conv.send_message("finish")
+    conv.run()
+    conv.close()
+    source = journals(cid)[0]
+
+    def digest(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    for kind in ("same", "symlink", "hardlink", "separate"):
+        folder = paths["run"] / f"trajectory-alias-{kind}"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir()
+        journal = folder / "scratch.sqlite3"
+        shutil.copyfile(source, journal)
+        before = (journal.stat().st_size, digest(journal))
+        target = folder / "out.ndjson"
+        if kind == "same":
+            target = journal
+        elif kind == "symlink":
+            target.symlink_to(journal)
+        elif kind == "hardlink":
+            os.link(journal, target)
+        proc = subprocess.run(
+            [sys.executable, "-m", "openhands.sdk.trajectory", "export"]
+            + [str(journal), "-o", str(target)],
+            capture_output=True,
+            text=True,
+        )
+        out[kind] = {
+            "exit": proc.returncode,
+            "size_before": before[0],
+            "size_after": journal.stat().st_size,
+            "journal_unchanged": (journal.stat().st_size, digest(journal)) == before,
+            "stderr": proc.stderr.strip().splitlines()[-1:] if proc.stderr else [],
+        }
+        if kind == "separate":
+            out[kind]["rows"] = len(target.read_bytes().splitlines())
 else:
     raise SystemExit(f"unknown mode {mode}")
 
