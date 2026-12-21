@@ -81,6 +81,7 @@ from openhands.agent_server.project_memory import (
 from openhands.agent_server.project_profiles import runs_in_a_project
 from openhands.agent_server.project_prompts import source_conversation_note
 from openhands.agent_server.project_turns import TurnOutcome
+from openhands.agent_server.project_usage import ProjectUsage, project_usage
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.utils import utc_now
 from openhands.sdk.conversation.request import AgentLaunchAdditions
@@ -807,6 +808,23 @@ async def list_project_conversations(
     return ProjectConversationsResponse(
         project_id=project.id, coordinator=coordinator, conversations=conversations
     )
+
+
+@projects_router.get(
+    "/{project_id}/usage",
+    response_model=ProjectUsage,
+    responses={404: {"description": "Project not found"}},
+)
+async def get_project_usage(
+    project_id: UUID,
+    stores: _Stores,
+    service: ConversationService = Depends(get_conversation_service),
+) -> ProjectUsage:
+    """What the project has cost: every member conversation's LLM usage,
+    summed, with a row per conversation. Resolved and archived members
+    count; each conversation's usage comes from its saved state."""
+    project = _find(await _load(_store(stores)), project_id)
+    return await project_usage(service, project.id, project.coordinator_conversation_id)
 
 
 @projects_router.delete(

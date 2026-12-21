@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from openhands.agent_server import trajectory_upload
+from openhands.agent_server.config import WebhookSpec
 from openhands.agent_server.trajectory_upload import (
     CLOUD_URL_ENV,
     TrajectoryUploader,
@@ -940,7 +941,11 @@ async def test_shutdown_survives_a_failing_scan(spool, receiver, monkeypatch):
     assert uploader._client.is_closed
 
 
-async def test_session_key_and_protocol_headers_are_sent(spool):
+async def deliver(
+    spool: Path,
+    session_api_key: str | None,
+    webhooks: list[WebhookSpec] | None = None,
+) -> tuple[Path, UUID, list[httpx.Request]]:
     seen: list[httpx.Request] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -953,15 +958,21 @@ async def test_session_key_and_protocol_headers_are_sent(spool):
     capture(conversation_id, 1)
     path = journal(spool, conversation_id)
     uploader = TrajectoryUploader.start(
-        "session-key", transport=httpx.MockTransport(handler)
+        session_api_key,
+        webhooks=webhooks or [],
+        transport=httpx.MockTransport(handler),
     )
     assert uploader is not None
     try:
         await until(lambda: not path.exists())
     finally:
         await uploader.close()
+    return path, conversation_id, seen
 
-    get, post = seen
+
+async def test_session_key_and_protocol_headers_are_sent(spool):
+    path, conversation_id, (get, post) = await deliver(spool, "session-key")
+
     assert str(get.url) == (
         f"http://cloud.test/api/v1/webhooks/trajectories/"
         f"{conversation_id.hex}/{path.stem}"
@@ -970,6 +981,58 @@ async def test_session_key_and_protocol_headers_are_sent(spool):
     assert post.headers["X-Session-API-Key"] == "session-key"
     assert post.headers["Content-Type"] == "application/x-ndjson"
     assert post.content.count(b"\n") == 3
+
+
+async def test_the_cloud_webhook_credential_is_sent_without_a_session_key(spool):
+    webhooks = [
+        WebhookSpec(base_url="http://other.test/hooks", headers={"X-Other": "no"}),
+        WebhookSpec(
+            base_url="http://cloud.test/api/v1/webhooks/",
+            headers={"X-Callback-Key": "callback-key"},
+        ),
+    ]
+
+    _, _, requests = await deliver(spool, None, webhooks)
+
+    assert [request.method for request in requests] == ["GET", "POST"]
+    for request in requests:
+        assert request.headers["X-Callback-Key"] == "callback-key"
+        assert "X-Session-API-Key" not in request.headers
+        assert "X-Other" not in request.headers
+
+
+async def test_both_credentials_are_sent_like_the_webhook_calls(spool):
+    webhooks = [
+        WebhookSpec(
+            base_url="http://cloud.test/api/v1",
+            headers={"X-Callback-Key": "callback-key"},
+        )
+    ]
+
+    _, _, requests = await deliver(spool, "session-key", webhooks)
+
+    for request in requests:
+        assert request.headers["X-Callback-Key"] == "callback-key"
+        assert request.headers["X-Session-API-Key"] == "session-key"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://other.test/api/v1/webhooks",
+        "https://cloud.test/api/v1/webhooks",
+        "http://cloud.test/api/v1/web",
+        "http://cloud.test/api/v1/webhooks/trajectories",
+    ],
+)
+async def test_another_servers_webhook_credential_is_not_sent(spool, base_url):
+    webhooks = [WebhookSpec(base_url=base_url, headers={"X-Callback-Key": "no"})]
+
+    _, _, requests = await deliver(spool, "session-key", webhooks)
+
+    for request in requests:
+        assert "X-Callback-Key" not in request.headers
+        assert request.headers["X-Session-API-Key"] == "session-key"
 
 
 def test_not_started_without_configuration(monkeypatch):
