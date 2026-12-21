@@ -82,6 +82,27 @@ def workspace_dir(tmp_path) -> Path:
 
 
 @pytest.mark.asyncio
+async def test_isolated_runtime_accepts_only_its_host_validated_parent(
+    tmp_path, monkeypatch
+):
+    parent, child = uuid4(), uuid4()
+    monkeypatch.setenv("OH_RUNTIME_PARENT_LINK", f"{child}:{parent}")
+    request = _start_request(tmp_path / "workspace", parent, child)
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations"
+    ) as service:
+        for update in (
+            {"parent_conversation_id": uuid4()},
+            {"conversation_id": uuid4()},
+        ):
+            with pytest.raises(InvalidParentConversation):
+                await service.start_conversation(request.model_copy(update=update))
+        info, created = await service.start_conversation(request)
+        assert created
+        assert info.parent_conversation_id == parent
+
+
+@pytest.mark.asyncio
 async def test_start_conversation_records_parent(tmp_path, workspace_dir):
     async with ConversationService(
         conversations_dir=tmp_path / "conversations"
