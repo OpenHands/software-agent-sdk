@@ -119,7 +119,7 @@ export type ACPConversationInfo = ConversationInfo & {
  *   running prompt and starts a new one: it acts as `interrupt`.
  * - `queue`: after the whole turn ends. The message waits in the
  *   conversation's `queued_messages` and starts the next turn. With no turn
- *   in progress it is sent at once.
+ *   in progress, no message held and no question open, it is sent at once.
  * - `interrupt`: now; the running step is cancelled first.
  */
 export type MessageDelivery = 'steer' | 'queue' | 'interrupt';

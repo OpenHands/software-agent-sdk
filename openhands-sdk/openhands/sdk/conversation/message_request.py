@@ -28,7 +28,8 @@ class SendMessageRequest(BaseModel):
             "conversation's `queued_messages` and starts the next turn, one "
             "message per turn, and stays there if the turn ends without "
             "finishing (paused, error, waiting for approval or an answer). "
-            "With no turn in progress it is sent at once, like `steer`. "
+            "With no turn in progress, no message held and no question "
+            "open, it is sent at once, like `steer`. "
             "`interrupt`: now; the running step is cancelled first, as "
             "POST /interrupt does."
         ),

@@ -15,6 +15,7 @@ import {
   SecretValue,
 } from '../types/base';
 import { IWorkspace } from '../workspace/base';
+import { MessageDelivery } from '../models/conversation';
 
 /**
  * Base conversation options that all conversation types share
@@ -99,8 +100,10 @@ export interface IConversation {
    *
    * @param message - Either a string (which will be converted to a user message)
    *                  or a Message object
+   * @param options.delivery - When a working agent gets it; see
+   *                  {@link MessageDelivery}. Defaults to `steer`.
    */
-  sendMessage(message: string | Message): Promise<void>;
+  sendMessage(message: string | Message, options?: { delivery?: MessageDelivery }): Promise<void>;
 
   /**
    * Execute the agent to process messages and perform actions.

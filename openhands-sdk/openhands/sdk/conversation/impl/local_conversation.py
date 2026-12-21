@@ -2723,8 +2723,10 @@ class LocalConversation(BaseConversation):
         finishes, the run loop sends the first queued message and starts the
         next turn with it, one message per turn. If the turn ends another way
         (paused, error, stuck, waiting for approval or for an answer to a
-        question) the messages stay queued and nothing is sent. With no turn in
-        progress the message is sent now, as with ``delivery="steer"``.
+        question) the messages stay queued and nothing is sent. A message
+        queued then joins them: it neither jumps ahead of them nor answers the
+        open question. With no turn in progress and nothing held the message is
+        sent now, as with ``delivery="steer"``.
 
         Returns:
             The queued message, or ``None`` when it was sent now.
@@ -2734,7 +2736,7 @@ class LocalConversation(BaseConversation):
         if self._park_or_lock_state(lambda: self._inbox.append(queued)):
             return queued
         try:
-            if self._state.execution_status in _TURN_IN_PROGRESS:
+            if self._holds_queue():
                 self._add_to_queue(queued)
                 return queued
             if not self._step_holds_state_lock:
@@ -2743,6 +2745,14 @@ class LocalConversation(BaseConversation):
             return None
         finally:
             self._state.release()
+
+    def _holds_queue(self) -> bool:
+        """Whether a queued message must wait; caller holds the lock."""
+        return (
+            self._state.execution_status in _TURN_IN_PROGRESS
+            or bool(self._state.queued_messages)
+            or find_pending_ask_back(self._state.walk_back()) is not None
+        )
 
     @property
     def queued_messages(self) -> list[QueuedMessage]:
@@ -2813,6 +2823,57 @@ class LocalConversation(BaseConversation):
     def _add_to_queue(self, queued: QueuedMessage) -> None:
         with self._state:
             self._state.queued_messages = [*self._state.queued_messages, queued]
+
+    def _stop_hooks_allow_finish(self) -> bool:
+        """Run the Stop hooks on a finished turn; caller holds the lock.
+
+        On a denial, post the hooks' feedback and set RUNNING so the agent
+        keeps working.
+        """
+        if self._hook_processor is None:
+            return True
+        should_stop, feedback = self._hook_processor.run_stop(reason="agent_finished")
+        if not should_stop:
+            self._deny_finish(feedback)
+        return should_stop
+
+    async def _astop_hooks_allow_finish(self) -> bool | None:
+        """:meth:`_stop_hooks_allow_finish` with the lock released for the hooks.
+
+        ``None`` when the turn is no longer FINISHED once the lock is back (a
+        pause or a new message landed meanwhile).
+        """
+        hook_processor = self._hook_processor
+        if hook_processor is None or not hook_processor.has_stop_hooks():
+            return True
+        async with self._released_state_lock_during_io():
+            stop_ok, stop_results = await hook_processor.arun_stop_hooks(
+                reason="agent_finished"
+            )
+        if self._state.execution_status != ConversationExecutionStatus.FINISHED:
+            return None
+        should_stop, feedback = hook_processor.handle_stop_results(
+            stop_ok, stop_results, reason="agent_finished"
+        )
+        if not should_stop:
+            self._deny_finish(feedback)
+        return should_stop
+
+    def _deny_finish(self, feedback: str | None) -> None:
+        logger.info("Stop hook denied agent stopping")
+        if feedback:
+            prefixed = f"{ACP_STOP_HOOK_FEEDBACK_PREFIX} {feedback}"
+            self._on_event(
+                MessageEvent(
+                    source="environment",
+                    llm_message=Message(
+                        role="user", content=[TextContent(text=prefixed)]
+                    ),
+                )
+            )
+        self._state.transition(
+            ConversationExecutionStatus.RUNNING, "stop hook denied stopping"
+        )
 
     def _start_next_queued_turn(self, pause_requests_at_call: int) -> bool:
         """Send the first queued message as the next turn; caller holds the lock.
@@ -3189,29 +3250,8 @@ class LocalConversation(BaseConversation):
                     ):
                         if find_pending_ask_back(self._state.walk_back()) is not None:
                             break
-                        if self._hook_processor is not None:
-                            should_stop, feedback = self._hook_processor.run_stop(
-                                reason="agent_finished"
-                            )
-                            if not should_stop:
-                                logger.info("Stop hook denied agent stopping")
-                                if feedback:
-                                    prefixed = (
-                                        f"{ACP_STOP_HOOK_FEEDBACK_PREFIX} {feedback}"
-                                    )
-                                    feedback_msg = MessageEvent(
-                                        source="environment",
-                                        llm_message=Message(
-                                            role="user",
-                                            content=[TextContent(text=prefixed)],
-                                        ),
-                                    )
-                                    self._on_event(feedback_msg)
-                                self._state.transition(
-                                    ConversationExecutionStatus.RUNNING,
-                                    "stop hook denied stopping",
-                                )
-                                continue
+                        if not self._stop_hooks_allow_finish():
+                            continue
                         # No hooks or hooks allowed stopping
                         if self._start_next_queued_turn(pause_requests_at_call):
                             iteration = 0
@@ -3289,15 +3329,20 @@ class LocalConversation(BaseConversation):
                         ):
                             # Start the next queued turn here, under this lock: a
                             # message sent in a released gap would make the agent
-                            # step past the limit (FINISHED -> IDLE).
-                            if find_pending_ask_back(
-                                self._state.walk_back()
-                            ) is None and self._start_next_queued_turn(
-                                pause_requests_at_call
+                            # step past the limit (FINISHED -> IDLE). Stop hooks
+                            # decide first; a denial needs a step the limit forbids.
+                            if (
+                                not self._state.queued_messages
+                                or find_pending_ask_back(self._state.walk_back())
+                                is not None
                             ):
-                                iteration = 0
-                                continue
-                            break
+                                break
+                            allowed = self._stop_hooks_allow_finish()
+                            if allowed:
+                                if self._start_next_queued_turn(pause_requests_at_call):
+                                    iteration = 0
+                                    continue
+                                break
                         error_msg = (
                             f"Agent reached maximum iterations limit "
                             f"({self.max_iteration_per_run})."
@@ -3469,47 +3514,10 @@ class LocalConversation(BaseConversation):
                     ):
                         if find_pending_ask_back(self._state.walk_back()) is not None:
                             break
-                        hook_processor = self._hook_processor
-                        if hook_processor is not None and (
-                            hook_processor.has_stop_hooks()
-                        ):
-                            async with self._released_state_lock_during_io():
-                                (
-                                    stop_ok,
-                                    stop_results,
-                                ) = await hook_processor.arun_stop_hooks(
-                                    reason="agent_finished"
-                                )
-                            # A pause or new message may have landed while the
-                            # lock was released; re-evaluate instead of acting
-                            # on a stale FINISHED.
-                            if (
-                                self._state.execution_status
-                                != ConversationExecutionStatus.FINISHED
-                            ):
-                                continue
-                            should_stop, feedback = hook_processor.handle_stop_results(
-                                stop_ok, stop_results, reason="agent_finished"
-                            )
-                            if not should_stop:
-                                logger.info("Stop hook denied agent stopping")
-                                if feedback:
-                                    prefixed = (
-                                        f"{ACP_STOP_HOOK_FEEDBACK_PREFIX} {feedback}"
-                                    )
-                                    feedback_msg = MessageEvent(
-                                        source="environment",
-                                        llm_message=Message(
-                                            role="user",
-                                            content=[TextContent(text=prefixed)],
-                                        ),
-                                    )
-                                    self._on_event(feedback_msg)
-                                self._state.transition(
-                                    ConversationExecutionStatus.RUNNING,
-                                    "stop hook denied stopping",
-                                )
-                                continue
+                        # None: a pause or new message landed while the hooks
+                        # ran; re-evaluate instead of acting on a stale FINISHED.
+                        if not await self._astop_hooks_allow_finish():
+                            continue
                         if self._start_next_queued_turn(pause_requests_at_call):
                             iteration = 0
                             continue
@@ -3679,15 +3687,24 @@ class LocalConversation(BaseConversation):
                             ):
                                 # Start the next queued turn here, under this lock: a
                                 # message sent in a released gap would make the agent
-                                # step past the limit (FINISHED -> IDLE).
-                                if find_pending_ask_back(
-                                    self._state.walk_back()
-                                ) is None and self._start_next_queued_turn(
-                                    pause_requests_at_call
+                                # step past the limit (FINISHED -> IDLE). Stop hooks
+                                # decide first; a denial needs a step the limit forbids.
+                                if (
+                                    not self._state.queued_messages
+                                    or find_pending_ask_back(self._state.walk_back())
+                                    is not None
                                 ):
-                                    iteration = 0
-                                    continue
-                                break
+                                    break
+                                allowed = await self._astop_hooks_allow_finish()
+                                if allowed is None:
+                                    break
+                                if allowed:
+                                    if self._start_next_queued_turn(
+                                        pause_requests_at_call
+                                    ):
+                                        iteration = 0
+                                        continue
+                                    break
                             error_msg = (
                                 f"Agent reached maximum iterations limit "
                                 f"({self.max_iteration_per_run})."
@@ -3865,15 +3882,22 @@ class LocalConversation(BaseConversation):
                         ):
                             # Start the next queued turn here, under this lock: a
                             # message sent in a released gap would make the agent
-                            # step past the limit (FINISHED -> IDLE).
-                            if find_pending_ask_back(
-                                self._state.walk_back()
-                            ) is None and self._start_next_queued_turn(
-                                pause_requests_at_call
+                            # step past the limit (FINISHED -> IDLE). Stop hooks
+                            # decide first; a denial needs a step the limit forbids.
+                            if (
+                                not self._state.queued_messages
+                                or find_pending_ask_back(self._state.walk_back())
+                                is not None
                             ):
-                                iteration = 0
-                                continue
-                            break
+                                break
+                            allowed = await self._astop_hooks_allow_finish()
+                            if allowed is None:
+                                break
+                            if allowed:
+                                if self._start_next_queued_turn(pause_requests_at_call):
+                                    iteration = 0
+                                    continue
+                                break
                         error_msg = (
                             f"Agent reached maximum iterations limit "
                             f"({self.max_iteration_per_run})."

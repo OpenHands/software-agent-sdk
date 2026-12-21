@@ -1131,6 +1131,8 @@ class TestRemoteConversation:
         assert sent is True
         assert calls[-2][0][:2] == ("DELETE", f"{base}/queued_messages/q1")
         assert calls[-1][0][:2] == ("POST", f"{base}/queued_messages/q2/send_now")
+        # Like send_message: an idle conversation waits for an explicit run().
+        assert calls[-1].kwargs["params"] == {"run": "false"}
 
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"

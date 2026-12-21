@@ -20,6 +20,7 @@ from openhands.sdk.event import (
     MessageEvent,
     ObservationEvent,
 )
+from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import (
@@ -30,6 +31,7 @@ from openhands.sdk.tool import (
     ToolExecutor,
     register_tool,
 )
+from tests.command_utils import python_command
 
 
 # Longer than the assertions below, so a blocked send_message fails them
@@ -371,6 +373,78 @@ def test_run_queued_message_is_held_when_the_turn_fails(tmp_path):
     assert len(errors) == 1 and isinstance(errors[0], ConversationRunError)
     assert "user:later" not in _trace(conversation)
     assert _queued_texts(conversation) == ["later"]
+    assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+
+def test_queue_joins_the_held_messages_instead_of_sending_now(tmp_path):
+    llm = _GatedLLM.from_messages([_text("unused")])
+    conversation = _conversation(tmp_path, llm)
+    conversation.send_message("start")
+    runner, errors = _run_in_thread(conversation)
+    _queue_during_tool(conversation, "later")
+    GATE.release.set()
+    runner.join(TOOL_TIMEOUT_SECS)
+    assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+    assert conversation.queue_message("after that") is not None
+
+    assert _queued_texts(conversation) == ["later", "after that"]
+    assert "user:after that" not in _trace(conversation)
+
+
+def test_queue_does_not_answer_an_open_question(tmp_path, monkeypatch):
+    from openhands.sdk.conversation.impl import local_conversation
+
+    conversation = _conversation(tmp_path, TestLLM.from_messages([_text("unused")]))
+    monkeypatch.setattr(
+        local_conversation, "find_pending_ask_back", lambda events: object()
+    )
+
+    assert conversation.queue_message("after you hear back") is not None
+
+    assert _queued_texts(conversation) == ["after you hear back"]
+    assert _trace(conversation) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_arun", [False, True])
+async def test_stop_hooks_decide_before_a_queued_turn_at_the_limit(tmp_path, use_arun):
+    calls = tmp_path / "stop-hook-calls"
+    deny_first = python_command(
+        "from pathlib import Path; import sys; "
+        f"calls = Path({str(calls)!r}); first = not calls.exists(); "
+        "calls.write_text(calls.read_text() + 'x' if not first else 'x'); "
+        "print('fix the tests', file=sys.stderr); sys.exit(2 if first else 0)"
+    )
+    llm = TestLLM.from_messages([_tool_call_message(), _text("answered")])
+    conversation = Conversation(
+        agent=Agent(llm=llm, tools=[Tool(name=_StepHoldTool.name)]),
+        workspace=str(tmp_path),
+        visualizer=None,
+        hook_config=HookConfig(
+            stop=[HookMatcher(hooks=[HookDefinition(command=deny_first)])]
+        ),
+    )
+    assert isinstance(conversation, LocalConversation)
+    conversation.max_iteration_per_run = 2
+    conversation.send_message("start")
+
+    async def queue() -> None:
+        await asyncio.to_thread(_queue_during_tool, conversation, "q1")
+        GATE.release.set()
+
+    if use_arun:
+        await asyncio.gather(conversation.arun(), queue())
+    else:
+        runner, _ = _run_in_thread(conversation)
+        await queue()
+        await asyncio.to_thread(runner.join, TOOL_TIMEOUT_SECS)
+
+    assert calls.read_text() == "x"
+    trace = _trace(conversation)
+    assert "user:q1" not in trace
+    assert "fix the tests" in trace[-1]
+    assert _queued_texts(conversation) == ["q1"]
     assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
 
 

@@ -1250,7 +1250,29 @@ def test_queued_message_routes(
     )
 
     assert response.status_code == status
-    getattr(mock_event_service, service_method).assert_awaited_once_with("abc")
+    if service_method == "send_queued_message_now":
+        mock_event_service.send_queued_message_now.assert_awaited_once_with(
+            "abc", run=True
+        )
+    else:
+        mock_event_service.remove_queued_message.assert_awaited_once_with("abc")
+
+
+def test_send_queued_message_now_can_leave_the_agent_idle(
+    client, sample_conversation_id, mock_event_service
+):
+    mock_event_service.send_queued_message_now = AsyncMock(return_value=True)
+    client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+
+    response = client.post(
+        f"/api/conversations/{sample_conversation_id}/queued_messages/abc/send_now",
+        params={"run": "false"},
+    )
+
+    assert response.status_code == 200
+    mock_event_service.send_queued_message_now.assert_awaited_once_with(
+        "abc", run=False
+    )
 
 
 def test_respond_to_confirmation_keeps_its_request_and_response(client, tmp_path):

@@ -1461,16 +1461,21 @@ class RemoteConversation(BaseConversation):
         )
 
     def send_queued_message_now(self, queued_message_id: str) -> bool:
+        # Mirror local semantics, as send_message does: an idle conversation
+        # needs an explicit run().
         return self._change_queued_message(
-            "POST", f"queued_messages/{queued_message_id}/send_now"
+            "POST",
+            f"queued_messages/{queued_message_id}/send_now",
+            params={"run": "false"},
         )
 
-    def _change_queued_message(self, method: str, path: str) -> bool:
+    def _change_queued_message(self, method: str, path: str, **kwargs) -> bool:
         response = _send_request(
             self._client,
             method,
             f"{CONVERSATIONS_PATH}/{self._id}/{path}",
             acceptable_status_codes={404},
+            **kwargs,
         )
         return response.status_code != 404
 

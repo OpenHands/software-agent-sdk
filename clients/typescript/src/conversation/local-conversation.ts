@@ -20,6 +20,7 @@ import {
 } from '../types/base';
 import { LocalWorkspace } from '../workspace/local-workspace';
 import { IWorkspace } from '../workspace/base';
+import { MessageDelivery } from '../models/conversation';
 import { IConversation, IConversationState, IEventsList, BaseConversationOptions } from './base';
 import { ILLM, ChatMessage, Tool, ToolCall, TokenStreamEvent } from '../llm/base';
 import { generateSystemPrompt, TOOL_DESCRIPTIONS } from '../prompts';
@@ -476,9 +477,18 @@ export class LocalConversation implements IConversation {
   }
 
   /**
-   * Send a message to the agent.
+   * Send a message to the agent. This in-process loop only steers: it has
+   * no message queue and no interrupt, so other deliveries are refused.
    */
-  async sendMessage(message: string | Message): Promise<void> {
+  async sendMessage(
+    message: string | Message,
+    options: { delivery?: MessageDelivery } = {}
+  ): Promise<void> {
+    if (options.delivery !== undefined && options.delivery !== 'steer') {
+      throw new Error(
+        `LocalConversation supports only delivery "steer", not "${options.delivery}"`
+      );
+    }
     const content = typeof message === 'string' ? message : JSON.stringify(message);
 
     // Add user message to history

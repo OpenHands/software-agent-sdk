@@ -1148,8 +1148,11 @@ class EventService:
             await self._publish_queued_messages()
         return removed
 
-    async def send_queued_message_now(self, queued_message_id: str) -> bool:
-        """Steer a queued message now and run for it, as a steered send would.
+    async def send_queued_message_now(
+        self, queued_message_id: str, run: bool = True
+    ) -> bool:
+        """Steer a queued message now and, with ``run``, run for it, as a
+        steered send would.
 
         ``False`` if no such message is queued.
         """
@@ -1161,7 +1164,8 @@ class EventService:
         )
         if found:
             await self._publish_queued_messages()
-            await self._run_for_saved_message(explicit_interrupt_generation, None)
+            if run:
+                await self._run_for_saved_message(explicit_interrupt_generation, None)
         return found
 
     def queued_messages(self) -> list[QueuedMessage]:

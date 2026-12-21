@@ -582,17 +582,21 @@ async def remove_queued_message(
 )
 async def send_queued_message_now(
     queued_message_id: str,
+    run: bool = Query(
+        default=True,
+        description="Start a run for the message if the agent is not running.",
+    ),
     event_service: EventService = Depends(get_event_service),
 ) -> Success:
     """Stop waiting for the turn to end and send a queued message now.
 
-    It is delivered as `steer` would deliver it, and the agent runs if it was
-    not running.
+    It is delivered as `steer` would deliver it. With `run` (the default) the
+    agent runs if it was not running, as for `POST .../events` with `run`.
     """
     _refuse_during_gateway_run(event_service)
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
-        if not await event_service.send_queued_message_now(queued_message_id):
+        if not await event_service.send_queued_message_now(queued_message_id, run=run):
             raise NotFound()
     return Success()
 
