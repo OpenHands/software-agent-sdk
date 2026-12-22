@@ -20,6 +20,12 @@ export { Workspace, createWorkspace, createWorkspaceAuto } from './workspace/wor
 export { RemoteState } from './conversation/remote-state';
 export { RemoteEventsList } from './events/remote-events-list';
 export type { EventSearchOptions, RemoteEventsListOptions } from './events/remote-events-list';
+export { ConversationEventTail } from './events/event-tail';
+export type {
+  ConversationEventSearcher,
+  ConversationEventTailOptions,
+  EventTailPosition,
+} from './events/event-tail';
 
 // Stuck Detection
 export { StuckDetector, DEFAULT_STUCK_THRESHOLDS } from './conversation/stuck-detector';
@@ -567,6 +573,7 @@ import { LocalWorkspace } from './workspace/local-workspace';
 import { Workspace, createWorkspace, createWorkspaceAuto } from './workspace/workspace';
 import { RemoteState } from './conversation/remote-state';
 import { RemoteEventsList } from './events/remote-events-list';
+import { ConversationEventTail } from './events/event-tail';
 import { WebSocketCallbackClient } from './events/websocket-client';
 import { BashWebSocketClient } from './events/bash-websocket-client';
 import {
@@ -631,6 +638,7 @@ export default {
   createWorkspaceAuto,
   RemoteState,
   RemoteEventsList,
+  ConversationEventTail,
   WebSocketCallbackClient,
   BashWebSocketClient,
   HttpClient,

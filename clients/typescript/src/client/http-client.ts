@@ -192,14 +192,6 @@ export function isRunNotStartedError(value: unknown): value is RunNotStartedErro
 }
 
 /**
- * Rethrows a 429 from a request that saves input and then starts the run as a
- * {@link RunNotStartedError}; any other error is returned unchanged.
- */
-export function asRunNotStartedError(error: unknown): unknown {
-  return isHttpError(error) && error.status === 429 ? new RunNotStartedError(error) : error;
-}
-
-/**
  * Whether `value` is an {@link HttpError}, including one created by another
  * copy of this package (for example when an app and a library each bundle
  * their own), where `instanceof HttpError` is false. The other copy must be

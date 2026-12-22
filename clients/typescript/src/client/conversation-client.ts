@@ -1,5 +1,6 @@
 import {
-  asRunNotStartedError,
+  isHttpError,
+  RunNotStartedError,
   HttpClient,
   HttpError,
   type FetchLike,
@@ -518,6 +519,10 @@ export class ConversationClient {
     return response.data;
   }
 
+  /**
+   * The agent's final answer: the text of its last `finish` call or, without
+   * one, its last message. Empty while the agent has given none.
+   */
   async getAgentFinalResponse(
     conversationId: string,
     callOptions?: CallOptions
@@ -826,4 +831,13 @@ export class ConversationClient {
 
 function isSetSecurityAnalyzerRequest(value: unknown): value is SetSecurityAnalyzerRequest {
   return typeof value === 'object' && value !== null && 'security_analyzer' in value;
+}
+
+/**
+ * A 429 from a request that saves input and then starts the run means the
+ * input is saved; it becomes a {@link RunNotStartedError}. Other errors are
+ * returned unchanged.
+ */
+function asRunNotStartedError(error: unknown): unknown {
+  return isHttpError(error) && error.status === 429 ? new RunNotStartedError(error) : error;
 }
