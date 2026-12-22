@@ -2196,6 +2196,13 @@ class EventService:
         self._goal_loop_task = asyncio.create_task(
             self._run_goal_loop(controller, resume=resume)
         )
+        # Cancellation before the first tick skips the coroutine's finally.
+        self._goal_loop_task.add_done_callback(self._settle_goal_loop)
+
+    def _settle_goal_loop(self, task: asyncio.Task) -> None:
+        if self._goal_loop_task is task:
+            self._goal_loop_task = None
+            self._unpin_run_session()
 
     async def _run_goal_loop(
         self,
@@ -2336,18 +2343,17 @@ class EventService:
             # from a round's run) is returned here.
             self._unpin_run_session()
 
-    async def stop_goal_loop(self) -> bool:
-        """Cancel any active Goal and report whether it was running."""
+    async def stop_goal_loop(self, *, wait: bool = True) -> bool:
+        """Cancel any active Goal, optionally waiting for cleanup."""
         task = self._goal_loop_task
         if task is None or task.done():
             return False
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
-        if self._goal_loop_task is task:
-            # Cancellation before the first tick skips the coroutine's finally.
-            self._goal_loop_task = None
-            self._unpin_run_session()
+        if not task.cancelling():
+            task.cancel()
+        if wait:
+            with suppress(asyncio.CancelledError):
+                await task
+            self._settle_goal_loop(task)
         return True
 
     def _last_goal_loop_status(self) -> dict | None:
@@ -2563,10 +2569,11 @@ class EventService:
             self._rerun_requested = False
             self._acp_internal_rerun_requested = False
             await self.run_state_op(self._conversation.pause)
+            if self._conversation.pause_pending:
+                await self.stop_goal_loop(wait=False)
+                return
             await self.stop_goal_loop()
-            # A pending pause changes no state yet; publishing would wait for the step.
-            if not self._conversation.pause_pending:
-                await self._publish_state_update()
+            await self._publish_state_update()
 
     async def interrupt(self, *, internal_acp_rerun: bool = False):
         """Immediately cancel an in-flight async LLM call.
