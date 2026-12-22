@@ -106,7 +106,6 @@ def _run_local_goal(
     for round in range(1, max_followups + 2):
         with state:
             _require_confirmation_off(state)
-            _require_no_pending_actions(state.active_branch())
             if revision is not None and revision[1] != conversation._pause_requests:
                 return GoalResult("interrupted", iterations, "paused")
             if revision is not None and revision != (
@@ -116,6 +115,7 @@ def _run_local_goal(
                 state.execution_status,
             ):
                 return GoalResult("interrupted", iterations, "new_input")
+            _require_no_pending_actions(state.active_branch())
             if ask := _ask(state.walk_back()):
                 return GoalResult("interrupted", iterations, "needs_answer", ask=ask)
             if state.execution_status in (Execution.RUNNING, Execution.DELETING):
@@ -251,9 +251,10 @@ def _run_remote_judge(
         if current and current.get("leaf_event_id") != (info or {}).get(
             "leaf_event_id"
         ):
-            updated = _settled_remote_branch(conversation, current)
+            updated = _remote_branch(conversation, current)
             if _revision(reversed(updated)) != _revision(reversed(events)):
                 raise RuntimeError("Goal interrupted: new_input")
+            _require_no_pending_actions(updated)
         if _remote_budget_exhausted(current):
             return GoalOutcome(
                 status="capped", iterations=controller.iteration, verdict=step.verdict

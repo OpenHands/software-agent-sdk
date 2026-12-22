@@ -518,6 +518,28 @@ def test_remote_judge_requires_a_settled_run(status):
     assert judge.call_count == 0
 
 
+def test_correction_is_interrupted_when_navigating_to_a_tool_call(tmp_path):
+    llm = TestLLM.from_messages([_call("finish", message="done")])
+    with closing(
+        Conversation(
+            agent=Agent(llm=llm, tools=[]), workspace=str(tmp_path), visualizer=None
+        )
+    ) as conversation:
+
+        def evaluate(check):
+            action = next(
+                e for e in check.conversation.state.events if isinstance(e, ActionEvent)
+            )
+            check.conversation.navigate_to(action.id)
+            return Continue("fix")
+
+        result = run_goal(conversation, "build x", evaluate=evaluate)
+        assert result == GoalResult("interrupted", 1, "new_input")
+        assert llm.call_count == 1
+        with pytest.raises(ValueError, match="Resolve pending tool calls"):
+            run_goal(conversation, "another task", evaluate=evaluate)
+
+
 def test_navigation_during_goal_startup_abandons_attempt(monkeypatch):
     with closing(_conversation("prior answer")) as conversation:
         conversation.send_message("prior objective")
