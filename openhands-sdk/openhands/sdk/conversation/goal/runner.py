@@ -74,9 +74,12 @@ def run_goal(
         _require_confirmation_off(conversation.state)
         with bind_capture(conversation):
             step = controller.on_run_finished(conversation.state.events)
-        _require_confirmation_off(conversation.state)
         if isinstance(step, GoalDone):
             return step.outcome
         if isinstance(step, GoalAsked):
             return step
-        conversation.send_message(step.followup, sender=GOAL_LOOP_SENDER)
+        with state if isinstance(state, ConversationState) else nullcontext():
+            _require_confirmation_off(state)
+            if isinstance(state, ConversationState):
+                _require_no_pending_actions(state.active_branch())
+            conversation.send_message(step.followup, sender=GOAL_LOOP_SENDER)

@@ -124,12 +124,16 @@ def test_goal_refuses_older_unmatched_action_on_active_branch(tmp_path):
         assert outcome.status == "complete"
 
 
-def test_goal_stops_before_judging_when_confirmation_enabled_during_run(tmp_path):
-    llm = TestLLM.from_messages([think_batch_message(), _reply("should not run")])
+@pytest.mark.parametrize("with_tools", [True, False])
+def test_goal_stops_before_judging_when_confirmation_enabled_during_run(
+    tmp_path, with_tools
+):
+    reply = think_batch_message() if with_tools else _reply("done")
+    llm = TestLLM.from_messages([reply, _reply("should not run")])
     judge = TestLLM.from_messages([_reply(_DONE)])
 
     def enable_confirmation(event):
-        if isinstance(event, ActionEvent):
+        if isinstance(event, (ActionEvent, MessageEvent)) and event.source == "agent":
             conversation.set_confirmation_policy(AlwaysConfirm())
 
     with closing(
@@ -142,21 +146,24 @@ def test_goal_stops_before_judging_when_confirmation_enabled_during_run(tmp_path
     ) as conversation:
         with pytest.raises(ValueError, match="Turn off confirmation"):
             run_goal(conversation, "Build it", judge)
-        assert (
-            conversation.state.execution_status
-            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        expected = (
+            ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+            if with_tools
+            else ConversationExecutionStatus.FINISHED
         )
-        assert (
-            len([e for e in conversation.state.events if isinstance(e, ActionEvent)])
-            == 2
-        )
+        assert conversation.state.execution_status == expected
+        actions = [e for e in conversation.state.events if isinstance(e, ActionEvent)]
+        assert len(actions) == (2 if with_tools else 0)
     assert judge.call_count == 0
     assert llm.call_count == 1
 
 
-@pytest.mark.parametrize("verdict", [_DONE, _CONTINUE])
-def test_goal_refuses_verdict_if_confirmation_enabled_during_judge(
-    tmp_path, monkeypatch, verdict
+@pytest.mark.parametrize(
+    ("verdict", "limit", "expected"),
+    [(_DONE, 2, "complete"), (_CONTINUE, 1, "capped"), (_CONTINUE, 2, "refused")],
+)
+def test_confirmation_during_judge_blocks_only_followups(
+    tmp_path, monkeypatch, verdict, limit, expected
 ):
     agent_llm = TestLLM.from_messages([_reply("done")])
     judge = TestLLM.from_messages([_reply(verdict)])
@@ -176,8 +183,12 @@ def test_goal_refuses_verdict_if_confirmation_enabled_during_judge(
             visualizer=None,
         )
     ) as conversation:
-        with pytest.raises(ValueError, match="Turn off confirmation"):
-            run_goal(conversation, "Build it", judge)
+        if expected == "refused":
+            with pytest.raises(ValueError, match="Turn off confirmation"):
+                run_goal(conversation, "Build it", judge, max_iterations=limit)
+        else:
+            outcome = run_goal(conversation, "Build it", judge, max_iterations=limit)
+            assert isinstance(outcome, GoalOutcome) and outcome.status == expected
         assert (
             len(
                 [

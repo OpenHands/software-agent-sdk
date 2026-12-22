@@ -1058,6 +1058,7 @@ class EventService:
             def _send_goal_message() -> None:
                 with state:
                     _require_confirmation_off(state)
+                    _require_no_pending_actions(state.active_branch())
                     send_message(message)
 
             await self.run_state_op(_send_goal_message)
@@ -2237,7 +2238,7 @@ class EventService:
 
             def _persist() -> None:
                 with conversation._state:
-                    if status != "interrupted":
+                    if active:
                         _require_confirmation_off(conversation._state)
                     conversation._state.goal = status_payload
 

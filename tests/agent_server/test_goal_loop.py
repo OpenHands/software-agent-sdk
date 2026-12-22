@@ -214,9 +214,12 @@ async def test_goal_requires_confirmation_off_for_start_and_resume(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("verdict", [_DONE, _NOT_DONE])
-async def test_goal_interrupts_if_confirmation_enabled_during_judge(
-    event_service, tmp_path, verdict
+@pytest.mark.parametrize(
+    ("verdict", "limit", "expected"),
+    [(_DONE, 2, "complete"), (_NOT_DONE, 1, "capped"), (_NOT_DONE, 2, "interrupted")],
+)
+async def test_confirmation_during_judge_blocks_only_followups(
+    event_service, tmp_path, verdict, limit, expected
 ):
     await _start(event_service, tmp_path, "done")
     judge = cast(
@@ -227,14 +230,20 @@ async def test_goal_interrupts_if_confirmation_enabled_during_judge(
         ),
     )
     try:
-        await event_service.start_goal_loop("build x", judge_llm=judge)
+        await event_service.start_goal_loop(
+            "build x", judge_llm=judge, max_iterations=limit
+        )
         task = event_service._goal_loop_task
         assert await asyncio.to_thread(judge._entered.wait, 5)
         await event_service.set_confirmation_policy(AlwaysConfirm())
         judge._gate.set()
         await asyncio.wait_for(task, timeout=15)
-        assert _goal_status_updates(event_service)[-1]["status"] == "interrupted"
-        assert event_service._goal_loop_outcome is None
+        assert _goal_status_updates(event_service)[-1]["status"] == expected
+        outcome = event_service._goal_loop_outcome
+        if expected == "interrupted":
+            assert outcome is None
+        else:
+            assert outcome is not None and outcome.status == expected
         messages = [
             e
             for e in event_service.get_conversation().state.events
