@@ -6,11 +6,14 @@ import httpx
 import pytest
 
 from openhands.sdk.agent import Agent
-from openhands.sdk.conversation import Conversation
+from openhands.sdk.conversation import Conversation, LocalConversation
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.goal import GoalOutcome, run_goal
 from openhands.sdk.conversation.impl.remote_conversation import RemoteState
-from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.conversation.state import (
+    ConversationExecutionStatus,
+    ConversationState,
+)
 from openhands.sdk.event import ActionEvent, MessageEvent
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.security.confirmation_policy import (
@@ -19,7 +22,7 @@ from openhands.sdk.security.confirmation_policy import (
     NeverConfirm,
 )
 from openhands.sdk.testing import TestLLM
-from tests.sdk.conversation.confirmation_batch import think_batch_message
+from tests.sdk.conversation.confirmation_batch import think_batch_message, think_call
 
 
 _DONE = '{"score": 1.0, "complete": true, "missing": ""}'
@@ -79,6 +82,43 @@ def test_goal_refuses_pending_batch_after_confirmation_is_disabled(tmp_path):
         assert judge.call_count == 0
         assert llm.call_count == 1
         conversation.respond_to_confirmation(False)
+        outcome = run_goal(conversation, "Build it", judge)
+        assert isinstance(outcome, GoalOutcome)
+        assert outcome.status == "complete"
+
+
+def test_goal_refuses_older_unmatched_action_on_active_branch(tmp_path):
+    llm = TestLLM.from_messages([_reply("done")])
+    judge = TestLLM.from_messages([_reply(_DONE)])
+    with closing(
+        Conversation(
+            agent=Agent(llm=llm, tools=[], include_default_tools=["ThinkTool"]),
+            workspace=str(tmp_path),
+            visualizer=None,
+        )
+    ) as conversation:
+        assert isinstance(conversation, LocalConversation)
+        conversation.send_message("Earlier prompt")
+        root = conversation.state.leaf_event_id
+        action = think_call("older")
+        conversation._on_event(action)
+        conversation._on_event(
+            MessageEvent(source="agent", llm_message=_reply("Later"))
+        )
+        assert conversation.state.waiting_actions() == []
+        assert [
+            e.id
+            for e in ConversationState.get_unmatched_actions(
+                conversation.state.active_branch()
+            )
+        ] == [action.id]
+        before = list(conversation.state.events)
+        with pytest.raises(ValueError, match="Resolve pending tool calls"):
+            run_goal(conversation, "Build it", judge)
+        assert list(conversation.state.events) == before
+        assert judge.call_count == llm.call_count == 0
+
+        conversation.navigate_to(root)
         outcome = run_goal(conversation, "Build it", judge)
         assert isinstance(outcome, GoalOutcome)
         assert outcome.status == "complete"

@@ -190,6 +190,25 @@ async def test_goal_requires_confirmation_off_for_start_and_resume(
         assert conversation._state.waiting_actions() == pending
         assert judge.call_count == 0
         assert event_service._goal_loop_task is None
+
+        with conversation._state:
+            conversation._state.transition(ConversationExecutionStatus.PAUSED, "test")
+            conversation._on_event(
+                MessageEvent(
+                    source="agent",
+                    llm_message=Message(
+                        role="assistant", content=[TextContent(text="Later")]
+                    ),
+                ),
+            )
+            assert conversation._state.waiting_actions() == []
+        before = list(conversation.state.events)
+        with pytest.raises(ValueError, match="Resolve pending tool calls"):
+            await event_service.start_goal_loop("build x", judge_llm=judge)
+        with pytest.raises(ValueError, match="Resolve pending tool calls"):
+            await event_service.resume_goal_loop(judge_llm=judge)
+        assert list(conversation.state.events) == before
+        assert judge.call_count == 0
     finally:
         await event_service.close()
 

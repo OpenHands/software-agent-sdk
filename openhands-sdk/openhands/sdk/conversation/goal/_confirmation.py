@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from contextlib import nullcontext
 
 from openhands.sdk.conversation.base import ConversationStateProtocol
@@ -6,6 +7,7 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
+from openhands.sdk.event import Event
 from openhands.sdk.security.confirmation_policy import (
     ConfirmationPolicyBase,
     NeverConfirm,
@@ -27,3 +29,8 @@ def _require_confirmation_off(state: ConversationStateProtocol) -> dict | None:
     if status == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION:
         raise ValueError("Resolve pending tool approvals before running a goal.")
     return info
+
+
+def _require_no_pending_actions(events: Sequence[Event]) -> None:
+    if ConversationState.get_unmatched_actions(events):
+        raise ValueError("Resolve pending tool calls before running a goal.")

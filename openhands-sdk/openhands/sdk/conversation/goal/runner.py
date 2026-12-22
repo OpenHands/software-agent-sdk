@@ -13,15 +13,20 @@ overall objective.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
-from openhands.sdk.conversation.goal._confirmation import _require_confirmation_off
+from openhands.sdk.conversation.goal._confirmation import (
+    _require_confirmation_off,
+    _require_no_pending_actions,
+)
 from openhands.sdk.conversation.goal.controller import (
     GoalAsked,
     GoalController,
     GoalDone,
     GoalOutcome,
 )
+from openhands.sdk.conversation.state import ConversationState
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
 from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.trajectory.capture import bind_capture
@@ -54,7 +59,11 @@ def run_goal(
         max_iterations: Hard cap on audit rounds before giving up.
     """
     controller = GoalController(objective, judge_llm, max_iterations=max_iterations)
-    _require_confirmation_off(conversation.state)
+    state = conversation.state
+    with state if isinstance(state, ConversationState) else nullcontext():
+        _require_confirmation_off(state)
+        if isinstance(state, ConversationState):
+            _require_no_pending_actions(state.active_branch())
     pending = find_pending_ask(conversation.state.events)
     if pending is not None:
         return GoalAsked(ask_id=pending.ask_id, question=pending.question)
