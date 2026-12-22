@@ -7,7 +7,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Self, cast
 
-from pydantic import BaseModel, Field, PrivateAttr, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
+from pydantic.json_schema import SkipJsonSchema
 
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.context.view import View
@@ -320,9 +329,7 @@ class ConversationState(OpenHandsModel):
         description="Latest /goal loop status as a GoalStatus payload, or None.",
     )
     goal_receipt: GoalReceipt | None = Field(default=None)
-    goal_log_cursor: int | None = Field(
-        default=None, description="Last event sequence covered by the goal snapshot."
-    )
+    goal_log_cursor: SkipJsonSchema[int | None] = Field(default=None, exclude=True)
 
     # Hook configuration for the conversation
     hook_config: HookConfig | None = Field(
@@ -363,6 +370,19 @@ class ConversationState(OpenHandsModel):
     _dirty: bool = PrivateAttr(default=False)  # pending unsaved field changes
     # The pending changes already failed to save and that error was raised once.
     _save_failure_raised: bool = PrivateAttr(default=False)
+
+    @model_serializer(mode="wrap")
+    def _serialize_goal_cursor(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ):
+        payload = handler(self)
+        if (
+            self.goal_log_cursor is not None
+            and isinstance(info.context, dict)
+            and info.context.get("persist_goal_cursor")
+        ):
+            payload["goal_log_cursor"] = self.goal_log_cursor
+        return payload
 
     @model_validator(mode="before")
     @classmethod
@@ -735,7 +755,7 @@ class ConversationState(OpenHandsModel):
         If a cipher is configured, secrets will be encrypted. Otherwise, they
         will be redacted (serialized as '**********').
         """
-        context = cipher_context(self._cipher)
+        context = {**cipher_context(self._cipher), "persist_goal_cursor": True}
         # Warn if secrets exist but no cipher is configured
         if not self._cipher and self.secret_registry.secret_sources:
             logger.warning(
