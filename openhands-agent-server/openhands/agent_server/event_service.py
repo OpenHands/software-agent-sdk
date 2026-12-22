@@ -1052,7 +1052,7 @@ class EventService:
         # A normal user message supersedes any active /goal loop in this
         # conversation. The goal loop's own messages pass _from_goal_loop=True.
         if not (_from_goal_loop or keep_goal_loop):
-            await self.stop_goal_loop()
+            await self.stop_goal_loop(preserve_attempt=False)
         explicit_interrupt_generation = self._explicit_interrupt_generation
         if _from_goal_loop and sender is None:
             sender = GOAL_LOOP_SENDER
@@ -2256,7 +2256,7 @@ class EventService:
                 )
             self._goal_loop_outcome = session.outcome
 
-    async def stop_goal_loop(self) -> bool:
+    async def stop_goal_loop(self, *, preserve_attempt: bool = True) -> bool:
         """Cancel the active ``/goal`` loop inside this conversation.
 
         Returns True if a loop was active. Unlike ``interrupt()``, this targets
@@ -2269,6 +2269,7 @@ class EventService:
         session = self._goal_session
         if session is not None:
             session.stop_requested = True
+            session.preserve_attempt_on_stop = preserve_attempt
         # A task cancelled before its first instruction skips its finally block.
         if (session is None or session.started) and not task.cancelling():
             task.cancel()
@@ -2414,6 +2415,7 @@ class EventService:
                 self._acp_internal_rerun_requested = False
                 if self._goal_session is not None:
                     self._goal_session.stop_requested = True
+                    self._goal_session.preserve_attempt_on_stop = True
             self._conversation.interrupt()
             # Wait for the run task to finish so we can publish the final
             # state update (PAUSED + InterruptEvent) cleanly. The shield keeps

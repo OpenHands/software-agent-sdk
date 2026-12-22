@@ -1,6 +1,9 @@
 """Tests for judge_goal / GoalVerdict (the goal-completion judge kernel)."""
 
+import asyncio
+from collections.abc import Callable
 from contextlib import closing
+from threading import Event, get_ident
 from typing import cast
 
 import pytest
@@ -17,7 +20,7 @@ from openhands.sdk.conversation.goal import (
 )
 from openhands.sdk.conversation.goal.judge import ajudge_goal
 from openhands.sdk.event import MessageEvent
-from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.llm import LLM, LLMResponse, Message, TextContent
 from openhands.sdk.testing import TestLLM
 
 
@@ -26,6 +29,68 @@ def _judge(*texts: str) -> TestLLM:
         [Message(role="assistant", content=[TextContent(text=text)]) for text in texts],
         usage_id="judge",
     )
+
+
+class _SyncOnlyJudge(LLM):
+    _respond: Callable[[list[Message]], LLMResponse] = PrivateAttr()
+
+    def completion(self, messages: list[Message], *args, **kwargs) -> LLMResponse:
+        return self._respond(messages)
+
+
+@pytest.fixture
+def sync_only_judge(monkeypatch) -> _SyncOnlyJudge:
+    async def unexpected_completion(*args, **kwargs):
+        raise AssertionError("Bypassed the synchronous completion override")
+
+    monkeypatch.setattr(LLM, "acompletion", unexpected_completion)
+    return _SyncOnlyJudge(model="gpt-4o", usage_id="judge")
+
+
+async def test_async_judge_preserves_sync_completion_override(sync_only_judge):
+    scripted = _judge("Invalid response", '{"score": 1, "complete": true}')
+    caller_thread = get_ident()
+
+    def respond(messages):
+        assert get_ident() != caller_thread
+        return scripted.completion(messages)
+
+    sync_only_judge._respond = respond
+    verdict = await ajudge_goal(sync_only_judge, "build it", [], require_valid=True)
+
+    assert verdict.complete
+    assert scripted.call_count == 2
+
+
+async def test_async_sync_only_judge_drains_cancelled_call(sync_only_judge):
+    scripted = _judge("Invalid response", '{"score": 1, "complete": true}')
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = Event()
+
+    def respond(messages):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=5)
+        return scripted.completion(messages)
+
+    sync_only_judge._respond = respond
+    task = asyncio.create_task(
+        ajudge_goal(sync_only_judge, "build it", [], require_valid=True)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert task.cancelled()
+    assert scripted.call_count == 1
 
 
 class _StreamGuardLLM(TestLLM):

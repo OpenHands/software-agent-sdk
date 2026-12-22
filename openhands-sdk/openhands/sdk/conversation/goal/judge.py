@@ -6,6 +6,7 @@ critic machinery. The ``/goal`` runner uses it to drive continuation, but it
 can equally back a status command, a stop hook, or a server endpoint.
 """
 
+import asyncio
 import contextlib
 import json
 import math
@@ -20,7 +21,7 @@ from openhands.sdk.conversation.goal.prompts import (
     JUDGE_USER_PROMPT,
 )
 from openhands.sdk.event import Event, LLMConvertibleEvent
-from openhands.sdk.llm import LLM, Message, TextContent, content_to_str
+from openhands.sdk.llm import LLM, LLMResponse, Message, TextContent, content_to_str
 from openhands.sdk.logger import get_logger
 
 
@@ -72,11 +73,31 @@ async def ajudge_goal(
 ) -> GoalVerdict:
     llm, messages = _prepare_judge(judge_llm, objective, events)
     for _ in range(2 if require_valid else 1):
-        response = await llm.acompletion(messages=messages)
+        response = await _acomplete(llm, messages)
         verdict = _parse_verdict(response.message)
         if verdict is not None:
             return verdict
     return _invalid_verdict(require_valid)
+
+
+async def _acomplete(llm: LLM, messages: list[Message]) -> LLMResponse:
+    if (
+        type(llm).acompletion is not LLM.acompletion
+        or type(llm).completion is LLM.completion
+    ):
+        return await llm.acompletion(messages=messages)
+
+    worker = asyncio.create_task(asyncio.to_thread(llm.completion, messages=messages))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Drain the synchronous request before releasing ownership.
+        while not worker.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(worker)
+        if not worker.cancelled():
+            worker.exception()
+        raise
 
 
 def _prepare_judge(

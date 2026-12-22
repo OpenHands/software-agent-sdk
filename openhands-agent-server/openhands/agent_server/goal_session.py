@@ -108,8 +108,21 @@ def _settled_running_attempt(
     }
     if any(
         isinstance(event, AgentErrorEvent)
-        and event.recovery_reason == "server_restart"
         and event.action_id not in observed
+        and (
+            event.recovery_reason == "server_restart"
+            or event.cancelled
+            # Legacy event serialization omits cancellation metadata.
+            or (
+                event.action_id is None
+                and event.error
+                in (
+                    "Tool call cancelled by interrupt.",
+                    "Tool call interrupted before completion. "
+                    "The conversation was paused.",
+                )
+            )
+        )
         for event in active
         if event.id != anchor
     ):
@@ -199,6 +212,7 @@ class GoalSession:
     closed: bool = False
     started: bool = False
     stop_requested: bool = False
+    preserve_attempt_on_stop: bool = False
 
     @classmethod
     def prepare(
@@ -691,9 +705,9 @@ class GoalSession:
                         anchor=self.conversation.state._resolve_active_leaf(),
                     )
                     return
-                resume_run = (
-                    preserve_attempt
-                    and last.phase == "running"
+                resume_run = last.phase == "running" and (
+                    self.preserve_attempt_on_stop
+                    or preserve_attempt
                     and (
                         (
                             self.runner is not None
