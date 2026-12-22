@@ -17,8 +17,11 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,7 +29,10 @@ from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelRespons
 from pydantic import SecretStr
 
 from openhands.sdk import LLM, Agent, Conversation, Message, TextContent
+from openhands.sdk.conversation import RemoteConversation
 from openhands.sdk.conversation.base import BaseConversation
+from openhands.sdk.conversation.exceptions import ConversationRunError
+from openhands.sdk.conversation.impl import remote_conversation as remote_module
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -38,6 +44,7 @@ from openhands.sdk.event import (
     UserRejectObservation,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.conversation_state import FULL_STATE_KEY
 from openhands.sdk.llm import MessageToolCall
 from openhands.sdk.llm.exceptions import (
     LLMBadRequestError,
@@ -705,6 +712,110 @@ def _agent() -> Agent:
     # A known model keeps agent setup from looking up vision profiles over HTTP.
     llm = LLM(model="gpt-4o-mini", api_key=SecretStr("test"), usage_id="parity")
     return Agent(llm=llm, tools=[Tool(name="ParityEchoTool")])
+
+
+def test_remote_run_returns_pending_actions_without_websocket(
+    server, scripted_llm, monkeypatch
+):
+    workspace = RemoteWorkspace(
+        host=server["host"], working_dir=str(server["workspace_path"])
+    )
+    scripted_llm.replies.extend([_echo_call("first"), _echo_call("second")])
+    with closing(
+        RemoteConversation(agent=_agent(), workspace=workspace, visualizer=None)
+    ) as conversation:
+        conversation.set_confirmation_policy(AlwaysConfirm())
+        assert conversation._ws_client is not None
+        conversation._ws_client.stop()
+        monkeypatch.setattr(
+            remote_module,
+            "time",
+            SimpleNamespace(monotonic=lambda: time.monotonic() * 20),
+        )
+        conversation.send_message("Echo twice")
+        try:
+            conversation.run(poll_interval=0.1, timeout=100)
+        except ConversationRunError as exc:
+            state = conversation.state.refresh_from_server()
+            pytest.fail(f"{exc}. Server status: {state['execution_status']}")
+        events = conversation.state.events
+        assert conversation.state.execution_status.value == "waiting_for_confirmation"
+        assert [e.tool_call_id for e in events if isinstance(e, ActionEvent)] == [
+            "first"
+        ]
+        assert not any(isinstance(event, ObservationEvent) for event in events)
+
+        conversation.run(poll_interval=0.1, timeout=100)
+        assert conversation.state.execution_status.value == "waiting_for_confirmation"
+        assert [e.tool_call_id for e in events if isinstance(e, ObservationEvent)] == [
+            "first"
+        ]
+        assert [e.tool_call_id for e in events if isinstance(e, ActionEvent)] == [
+            "first",
+            "second",
+        ]
+
+
+@pytest.mark.parametrize("explicit_approval", [False, True])
+def test_approval_run_waits_past_previous_confirmation_snapshot(
+    server, scripted_llm, monkeypatch, explicit_approval
+):
+    workspace = RemoteWorkspace(
+        host=server["host"], working_dir=str(server["workspace_path"])
+    )
+    scripted_llm.replies.extend([_echo_call("pending", BLOCK_TEXT), _reply("Finished")])
+    snapshot_held = threading.Event()
+    deliver_snapshot = threading.Event()
+
+    def delay_waiting_snapshot(event: Event) -> None:
+        if (
+            isinstance(event, ConversationStateUpdateEvent)
+            and event.key == FULL_STATE_KEY
+            and event.value.get("execution_status") == "waiting_for_confirmation"
+        ):
+            snapshot_held.set()
+            deliver_snapshot.wait(timeout=10)
+
+    TOOL_ENTERED.clear()
+    TOOL_RELEASED.clear()
+    with (
+        closing(
+            RemoteConversation(
+                agent=_agent(),
+                workspace=workspace,
+                callbacks=[delay_waiting_snapshot],
+                visualizer=None,
+            )
+        ) as conversation,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        conversation.set_confirmation_policy(AlwaysConfirm())
+        monkeypatch.setattr(
+            remote_module,
+            "time",
+            SimpleNamespace(monotonic=lambda: time.monotonic() * 20),
+        )
+        conversation.send_message("Echo slowly")
+        try:
+            conversation.run(poll_interval=0.1, timeout=100)
+            assert snapshot_held.wait(timeout=5)
+            if explicit_approval:
+                approval = pool.submit(conversation.respond_to_confirmation, True)
+            else:
+                approval = pool.submit(conversation.run, poll_interval=0.1, timeout=200)
+            assert TOOL_ENTERED.wait(timeout=5)
+            assert conversation._run_armed.wait(timeout=5)
+            deliver_snapshot.set()
+            with pytest.raises(TimeoutError):
+                approval.result(timeout=3)
+        finally:
+            deliver_snapshot.set()
+            TOOL_RELEASED.set()
+        approval.result(timeout=10)
+        assert any(
+            isinstance(event, ObservationEvent) and event.tool_call_id == "pending"
+            for event in conversation.state.events
+        )
 
 
 def _same_for_callers(local: Any, remote: Any) -> bool:
