@@ -1946,6 +1946,7 @@ class EventService:
                             ConversationErrorEvent(
                                 source="environment",
                                 code=type(exc.original_exception).__name__,
+                                **error_origin_fields(exc.original_exception),
                                 detail=str(exc.original_exception),
                             )
                         )
