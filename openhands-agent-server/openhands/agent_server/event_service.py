@@ -65,6 +65,7 @@ from openhands.sdk.conversation.goal import (
     GoalStep,
     GoalVerdict,
 )
+from openhands.sdk.conversation.goal.controller import GoalPromptBlocked
 from openhands.sdk.conversation.goal.prompts import RESUME_PROMPT
 from openhands.sdk.conversation.impl.local_conversation import (
     ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID,
@@ -2279,6 +2280,10 @@ class EventService:
                 await self.send_message(
                     _user(step.followup), run=False, _from_goal_loop=True
                 )
+        except GoalPromptBlocked:
+            logger.info("Goal interrupted by a UserPromptSubmit hook")
+            if not self._closing:
+                await _emit_status(active=False, status="interrupted")
         except asyncio.CancelledError:
             logger.info("Goal loop cancelled")
             # Explicit stop or user interjection: record a resumable

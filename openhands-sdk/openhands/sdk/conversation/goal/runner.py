@@ -51,6 +51,10 @@ def run_goal(
         objective: The goal to pursue and audit against.
         judge_llm: The second LLM that grades completion.
         max_iterations: Hard cap on audit rounds before giving up.
+
+    Raises:
+        GoalPromptBlocked: A UserPromptSubmit hook blocked the objective or a
+            follow-up. No audit round is spent on the blocked message.
     """
     controller = GoalController(objective, judge_llm, max_iterations=max_iterations)
     pending = find_pending_ask(conversation.state.events)

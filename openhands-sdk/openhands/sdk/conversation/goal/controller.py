@@ -14,13 +14,47 @@ from pydantic import BaseModel, Field
 
 from openhands.sdk.conversation.goal.judge import GoalVerdict, judge_goal
 from openhands.sdk.conversation.goal.prompts import FOLLOWUP_PROMPT
-from openhands.sdk.event import Event
+from openhands.sdk.event import (
+    Event,
+    HookExecutionEvent,
+    LLMConvertibleEvent,
+    MessageEvent,
+)
 from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.llm import LLM
 from openhands.sdk.logger import get_logger
 
 
 logger = get_logger(__name__)
+
+
+class GoalPromptBlocked(RuntimeError):
+    """UserPromptSubmit vetoed a Goal message, so there is no attempt to audit."""
+
+
+def _check_goal_prompt(events: Sequence[Event]) -> None:
+    # A blocked message ends a run as FINISHED without an agent response.
+    # The local log appends hook results before the message, but the remote
+    # cache sorts by timestamp and can put them after it. Match only the
+    # unanswered prompt's id. The remote API need not preserve its sender.
+    prompt_id: str | None = None
+    vetoes: set[str] = set()
+    for event in reversed(events):
+        if (
+            isinstance(event, HookExecutionEvent)
+            and event.hook_event_type == "UserPromptSubmit"
+            and event.blocked
+            and event.message_id is not None
+        ):
+            vetoes.add(event.message_id)
+        elif isinstance(event, LLMConvertibleEvent):
+            if prompt_id is not None:
+                break
+            if not isinstance(event, MessageEvent) or event.source != "user":
+                return
+            prompt_id = event.id
+    if prompt_id is not None and prompt_id in vetoes:
+        raise GoalPromptBlocked("UserPromptSubmit blocked the goal message")
 
 
 class GoalOutcome(BaseModel):
@@ -123,10 +157,13 @@ class GoalController:
         A judge call that raises leaves the count unchanged: a failed or
         abandoned audit is not a completed round. A run that ended on a
         question for the user returns :class:`GoalAsked` without judging.
+        A vetoed Goal prompt raises :class:`GoalPromptBlocked` before the
+        judge runs or the audit counter advances.
         """
         pending = find_pending_ask(events)
         if pending is not None:
             return GoalAsked(ask_id=pending.ask_id, question=pending.question)
+        _check_goal_prompt(events)
         verdict = judge_goal(self.judge_llm, self.objective, events)
         self.iteration += 1
         logger.info(
