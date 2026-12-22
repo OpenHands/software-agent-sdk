@@ -155,7 +155,13 @@ export { BashWebSocketClient } from './events/bash-websocket-client';
 export type { BashWebSocketClientOptions } from './events/bash-websocket-client';
 
 // HTTP client
-export { HttpClient, HttpError, isHttpError } from './client/http-client';
+export {
+  HttpClient,
+  HttpError,
+  isHttpError,
+  isRunNotStartedError,
+  RunNotStartedError,
+} from './client/http-client';
 export { CredentialRefreshError } from './client/credentials';
 export type { ApiKeyProvider, AuthScheme, CredentialOptions } from './client/credentials';
 export { HooksClient } from './client/hooks-client';
@@ -558,7 +564,13 @@ import { RemoteState } from './conversation/remote-state';
 import { RemoteEventsList } from './events/remote-events-list';
 import { WebSocketCallbackClient } from './events/websocket-client';
 import { BashWebSocketClient } from './events/bash-websocket-client';
-import { HttpClient, HttpError, isHttpError } from './client/http-client';
+import {
+  HttpClient,
+  HttpError,
+  isHttpError,
+  isRunNotStartedError,
+  RunNotStartedError,
+} from './client/http-client';
 import { HooksClient } from './client/hooks-client';
 import { MCPClient } from './client/mcp-client';
 import { WorkspacesClient } from './client/workspaces-client';
@@ -614,6 +626,8 @@ export default {
   HttpClient,
   HttpError,
   isHttpError,
+  RunNotStartedError,
+  isRunNotStartedError,
   HooksClient,
   MCPClient,
   WorkspacesClient,

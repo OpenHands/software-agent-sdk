@@ -161,6 +161,44 @@ export class HttpError extends Error {
   }
 }
 
+const RUN_NOT_STARTED_BRAND = Symbol.for('@openhands/typescript-client/RunNotStartedError');
+
+/**
+ * The server saved the input (a message or an `ask_user` answer) but did not
+ * start the run, because its run capacity is full (HTTP 429). Do not send the
+ * input again, or the agent gets it twice: start the run with
+ * `runConversation` (`POST /run`) later, after {@link HttpError.retryAfterMs}
+ * when the server gives it.
+ */
+export class RunNotStartedError extends HttpError {
+  constructor(error: HttpError) {
+    super(error.status, error.statusText, error.response, error.message, error.headers);
+    this.name = 'RunNotStartedError';
+    this.cause = error;
+    Object.defineProperty(this, RUN_NOT_STARTED_BRAND, { value: true });
+  }
+}
+
+/**
+ * Whether `value` is a {@link RunNotStartedError}, including one created by
+ * another copy of this package.
+ */
+export function isRunNotStartedError(value: unknown): value is RunNotStartedError {
+  return (
+    value instanceof RunNotStartedError ||
+    (isHttpError(value) &&
+      (value as unknown as Record<symbol, unknown>)[RUN_NOT_STARTED_BRAND] === true)
+  );
+}
+
+/**
+ * Rethrows a 429 from a request that saves input and then starts the run as a
+ * {@link RunNotStartedError}; any other error is returned unchanged.
+ */
+export function asRunNotStartedError(error: unknown): unknown {
+  return isHttpError(error) && error.status === 429 ? new RunNotStartedError(error) : error;
+}
+
 /**
  * Whether `value` is an {@link HttpError}, including one created by another
  * copy of this package (for example when an app and a library each bundle
@@ -180,7 +218,7 @@ function parseRetryAfter(value: string | undefined): number | undefined {
   const text = value?.trim();
   if (!text) return undefined;
   if (/^\d+$/.test(text)) return Number(text) * 1000;
-  const date = Date.parse(text);
+  const date = /GMT$/i.test(text) ? Date.parse(text) : NaN;
   if (Number.isNaN(date)) return undefined;
   return Math.max(0, date - Date.now());
 }

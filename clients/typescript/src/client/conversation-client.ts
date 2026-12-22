@@ -1,4 +1,10 @@
-import { HttpClient, HttpError, type FetchLike, type CallOptions } from './http-client';
+import {
+  asRunNotStartedError,
+  HttpClient,
+  HttpError,
+  type FetchLike,
+  type CallOptions,
+} from './http-client';
 import type { ApiKeyProvider, AuthScheme } from './credentials';
 import { getCachedAgentServerInfo } from './agent-server-compatibility';
 import {
@@ -322,20 +328,27 @@ export class ConversationClient {
     return response.data;
   }
 
+  /**
+   * Save an event (normally a user message) in the conversation. With
+   * `run: true` (in `options` or the event) the server also starts the run.
+   * When the event was saved but the run could not start, this rejects with
+   * `RunNotStartedError`: retry {@link runConversation}, not the event.
+   */
   async sendEvent(
     conversationId: string,
     event: object,
     options: SendConversationEventOptions = {},
     callOptions?: CallOptions
   ): Promise<void> {
-    await this.client.post(
-      `/api/conversations/${conversationId}/events`,
-      {
-        ...event,
-        ...(options.run === undefined ? {} : { run: options.run }),
-      },
-      callOptions
-    );
+    const body: object & { run?: unknown } = {
+      ...event,
+      ...(options.run === undefined ? {} : { run: options.run }),
+    };
+    try {
+      await this.client.post(`/api/conversations/${conversationId}/events`, body, callOptions);
+    } catch (error) {
+      throw body.run === true ? asRunNotStartedError(error) : error;
+    }
   }
 
   /**
@@ -365,7 +378,9 @@ export class ConversationClient {
    * Answer the agent's pending `ask_user` question and run the agent: pick an
    * option (`optionIndex`, from 0), give words (`text`), or both. The server
    * answers 400 when `askId` is not the pending question (already answered by
-   * a tap or a chat reply) and 409 while the `ask_user` feature is off.
+   * a tap or a chat reply) and 409 while the `ask_user` feature is off. A
+   * saved answer whose run could not start rejects with
+   * `RunNotStartedError`: retry {@link runConversation}, not the answer.
    */
   async answerAskUser(
     conversationId: string,
@@ -373,16 +388,20 @@ export class ConversationClient {
     answer: { optionIndex?: number; text?: string },
     callOptions?: CallOptions
   ): Promise<AskUserAnswerEvent> {
-    const response = await this.client.post<AskUserAnswerEvent>(
-      `/api/conversations/${conversationId}/ask_user/answer`,
-      {
-        ask_id: askId,
-        ...(answer.optionIndex === undefined ? {} : { option_index: answer.optionIndex }),
-        ...(answer.text === undefined ? {} : { text: answer.text }),
-      },
-      callOptions
-    );
-    return response.data;
+    try {
+      const response = await this.client.post<AskUserAnswerEvent>(
+        `/api/conversations/${conversationId}/ask_user/answer`,
+        {
+          ask_id: askId,
+          ...(answer.optionIndex === undefined ? {} : { option_index: answer.optionIndex }),
+          ...(answer.text === undefined ? {} : { text: answer.text }),
+        },
+        callOptions
+      );
+      return response.data;
+    } catch (error) {
+      throw asRunNotStartedError(error);
+    }
   }
 
   async pauseConversation(conversationId: string, callOptions?: CallOptions): Promise<Success> {
