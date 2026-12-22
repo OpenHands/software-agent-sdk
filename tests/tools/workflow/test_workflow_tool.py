@@ -254,6 +254,26 @@ def test_format_exception_includes_exception_group_details() -> None:
             id="private_wf_access",
         ),
         pytest.param(
+            "\nasync def main(wf):\n"
+            "    alias = wf\n"
+            "    return alias._parent_conversation\n",
+            "private wf attributes",
+            id="private_wf_access_through_alias",
+        ),
+        pytest.param(
+            "\nasync def main(wf):\n"
+            "    alias = wf\n"
+            "    other = alias\n"
+            "    return other._manager\n",
+            "private wf attributes",
+            id="private_wf_access_through_chained_aliases",
+        ),
+        pytest.param(
+            "\nasync def main(wf):\n    return object_._private\n",
+            "private wf attributes",
+            id="private_attribute_on_other_root",
+        ),
+        pytest.param(
             "\nasync def main(wf):\n    wf.close()\n", "wf.close", id="wf_close"
         ),
         pytest.param(
@@ -271,6 +291,14 @@ def test_format_exception_includes_exception_group_details() -> None:
 def test_validate_workflow_script_rejects(script: str, match: str) -> None:
     with pytest.raises(WorkflowScriptError, match=match):
         validate_workflow_script(script)
+
+
+def test_validate_workflow_script_allows_public_methods_through_wf_alias() -> None:
+    validate_workflow_script(
+        "\nasync def main(wf):\n"
+        "    alias = wf\n"
+        "    return await alias.run_agent(prompt='inspect')\n"
+    )
 
 
 def test_workflow_executor_returns_error_observation_without_conversation() -> None:
