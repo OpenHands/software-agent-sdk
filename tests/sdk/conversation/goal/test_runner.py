@@ -277,7 +277,9 @@ def test_new_activity_during_check(activity, decision):
         return decision
 
     result = run_goal(conversation, "build x", evaluate=evaluate, max_followups=0)
-    if activity == "reaction":
+    if activity == "message" and isinstance(decision, Complete):
+        assert result.status == "complete"
+    elif activity == "reaction":
         assert result.status == (
             "complete" if isinstance(decision, Complete) else "capped"
         )
@@ -494,3 +496,30 @@ def test_navigation_during_goal_startup_abandons_attempt(monkeypatch):
         assert result.status == "interrupted"
         assert result.reason == "new_input"
         assert conversation.state.leaf_event_id == previous
+
+
+@pytest.mark.parametrize("done", [True, False])
+def test_judge_keeps_a_pass_but_never_corrects_over_new_input(monkeypatch, done):
+    from openhands.sdk.conversation.goal import controller
+
+    judge = _text_llm(_DONE if done else _NOT_DONE)
+    audit = controller.judge_goal
+    with closing(_conversation("done")) as conversation:
+
+        def interject(*args, **kwargs):
+            conversation.send_message("next request")
+            return audit(*args, **kwargs)
+
+        monkeypatch.setattr(controller, "judge_goal", interject)
+        if done:
+            outcome = run_goal(conversation, "build x", judge)
+            assert isinstance(outcome, GoalOutcome) and outcome.status == "complete"
+        else:
+            with pytest.raises(RuntimeError, match="new_input"):
+                run_goal(conversation, "build x", judge)
+        assert judge.call_count == 1
+        assert [
+            content_to_str(e.llm_message.content)[0]
+            for e in conversation.state.events
+            if isinstance(e, MessageEvent) and e.source == "user"
+        ] == ["build x", "next request"]

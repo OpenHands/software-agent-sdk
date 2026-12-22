@@ -4605,3 +4605,42 @@ def test_runtime_added_mcp_tools_keep_their_names_after_server_restart(
     assert [
         (event["tool_name"], event["observation"]["is_error"]) for event in observations
     ] == [("docs_fetch", False), ("docs_fetch", False)]
+
+
+@pytest.mark.parametrize("done", [True, False])
+def test_remote_judge_does_not_correct_over_new_input(
+    server_env, patched_llm, monkeypatch, done
+):
+    from openhands.sdk.conversation.goal import GoalOutcome, controller
+
+    workspace = RemoteWorkspace(
+        host=server_env["host"], working_dir=str(server_env["workspace_path"])
+    )
+    verdict = json.dumps({"score": int(done), "complete": done, "missing": "tests"})
+    judge = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text=verdict)])]
+    )
+    audit = controller.judge_goal
+    with closing(
+        Conversation(
+            agent=Agent(
+                llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[]
+            ),
+            workspace=workspace,
+            visualizer=None,
+        )
+    ) as conversation:
+
+        def interject(*args, **kwargs):
+            conversation.send_message("next request")
+            return audit(*args, **kwargs)
+
+        monkeypatch.setattr(controller, "judge_goal", interject)
+        if done:
+            outcome = run_goal(conversation, "build x", judge)
+            assert isinstance(outcome, GoalOutcome) and outcome.status == "complete"
+        else:
+            with pytest.raises(RuntimeError, match="new_input"):
+                run_goal(conversation, "build x", judge)
+        assert judge.call_count == 1
+        assert conversation.state.execution_status.value == "idle"
