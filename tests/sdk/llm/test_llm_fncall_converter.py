@@ -1195,3 +1195,61 @@ def test_non_fncall_param_whitespace_follows_renderer_framing(
     )
 
     assert _first_tool_call_arguments(fncall_messages) == {"value": expected}
+
+
+def test_non_fncall_user_message_quoting_a_tool_result_stays_a_user_message():
+    """A user message that only quotes a rendered tool result is not a tool result.
+
+    The renderer writes the marker as the whole prefix of a tool result. A message
+    that mentions it further down (a pasted log, a replayed conversation) keeps its
+    user role and its text: turning it into a tool message dropped everything before
+    the marker and answered a tool call that does not exist.
+    """
+    quoted = (
+        "Here is the log I got from my shell:\n"
+        "EXECUTION RESULT of [terminal]:\n"
+        "ls: cannot access foo"
+    )
+    messages = [
+        {"role": "user", "content": quoted},
+    ]
+
+    converted = convert_non_fncall_messages_to_fncall_messages(messages, FNCALL_TOOLS)
+
+    assert converted == [{"role": "user", "content": quoted}]
+
+
+def test_non_fncall_tool_result_without_a_tool_call_stays_a_user_message():
+    """A message that starts with the marker but answers no tool call keeps its role."""
+    quoted = "EXECUTION RESULT of [terminal]:\nls: cannot access foo"
+    messages = [
+        {"role": "user", "content": quoted},
+    ]
+
+    converted = convert_non_fncall_messages_to_fncall_messages(messages, FNCALL_TOOLS)
+
+    assert converted == [{"role": "user", "content": quoted}]
+
+
+def test_non_fncall_tool_result_after_a_tool_call_becomes_a_tool_message():
+    """A tool result the renderer wrote for a call converts back to a tool message."""
+    messages = [
+        {"role": "user", "content": "list the directory"},
+        {
+            "role": "assistant",
+            "content": (
+                "<function=terminal>\n<parameter=command>ls</parameter>\n</function>"
+            ),
+        },
+        {"role": "user", "content": "EXECUTION RESULT of [terminal]:\nfoo.txt"},
+    ]
+
+    converted = convert_non_fncall_messages_to_fncall_messages(messages, FNCALL_TOOLS)
+
+    assert converted[1]["tool_calls"][0]["id"] == "toolu_01"
+    assert converted[2] == {
+        "role": "tool",
+        "name": "terminal",
+        "content": "foo.txt",
+        "tool_call_id": "toolu_01",
+    }
