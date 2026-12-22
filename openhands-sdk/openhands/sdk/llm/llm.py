@@ -1897,9 +1897,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
 
         Raises:
             LLMNoResponseError: If the response has no choices, or its only
-                choice carries no text content, no tool calls, and no
-                reasoning. Raising here, inside the retry boundary, ensures
-                both cases are retried.
+                choice carries no text content or tool calls (including
+                reasoning-only completions). Raising here, inside the retry
+                boundary, ensures these provider failures are retried.
         """
         raw_resp: ModelResponse | None = None
         if use_mock_tools:
@@ -1931,30 +1931,57 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 "Response choices is less than 1. Response: " + str(resp)
             )
 
-        # A content-free completion is a provider failure, not agent behaviour
-        # (#6085): returning it would persist an empty agent message whose
-        # corrective nudge does not break the stuck detector's agent streak.
-        # A completion cut off by the output-token cap (e.g. the profile
-        # pre-flight ping with max_tokens=1) is deterministic, so retrying it
-        # would only repeat the same empty answer.
+        # A content-bearing or tool-calling completion is usable. A completion
+        # cut off by the output-token cap (e.g. the profile pre-flight ping
+        # with max_tokens=1) is deterministic, so retrying it would only
+        # repeat the same answer.
         choice = resp["choices"][0]
+        finish_reason = choice.get("finish_reason")
+        if finish_reason == "length":
+            return resp
         message = Message.from_llm_chat_message(choice["message"])
         has_content = any(
             isinstance(c, TextContent) and bool(c.text.strip()) for c in message.content
         )
-        if not (
-            choice.get("finish_reason") == "length"
-            or has_content
-            or message.tool_calls
-            or message.reasoning_content
+        if has_content or message.tool_calls:
+            return resp
+
+        has_reasoning = bool(
+            message.reasoning_content
             or message.thinking_blocks
-            or (self._is_openrouter_chat() and read_details(choice["message"]))
-        ):
-            raise LLMNoResponseError(
-                "Response choices[0] message has no content, tool calls, or "
-                "reasoning. Response: " + str(resp)
+            or message.responses_reasoning_item is not None
+            or (
+                message.chat_replay is not None
+                and bool(message.chat_replay.reasoning_details)
             )
-        return resp
+            or (self._is_openrouter_chat() and read_details(choice["message"]))
+        )
+        if has_reasoning:
+            completion_tokens: int | None = None
+            reasoning_tokens: int | None = None
+            if provider_usage is not None and provider_usage.tokens:
+                completion_tokens = provider_usage.tokens.get("completion_tokens")
+                reasoning_tokens = provider_usage.tokens.get("reasoning_tokens")
+            usage = resp.get("usage")
+            if usage is not None:
+                if completion_tokens is None:
+                    completion_tokens = usage.completion_tokens
+                if reasoning_tokens is None:
+                    details = usage.completion_tokens_details
+                    if details is not None:
+                        reasoning_tokens = details.reasoning_tokens
+            raise LLMNoResponseError(
+                "Provider returned a completion that carried reasoning but no "
+                "usable content or tool calls "
+                f"(finish_reason={finish_reason!r}, "
+                f"completion_tokens={completion_tokens}, "
+                f"reasoning_tokens={reasoning_tokens})."
+            )
+
+        raise LLMNoResponseError(
+            "Response choices[0] message has no content, tool calls, or "
+            "reasoning. Response: " + str(resp)
+        )
 
     def generate(
         self,
