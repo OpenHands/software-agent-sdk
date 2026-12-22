@@ -187,7 +187,7 @@ def test_condense_alongside_other_tools_clears_nothing():
     assert "Remember PELICAN." in _text(llm.requests[-1])
 
 
-@pytest.mark.parametrize("mixed", [True])
+@pytest.mark.parametrize("mixed", [True, False])
 @pytest.mark.parametrize("use_async", [False, True])
 def test_resume_condense_checks_only_the_active_branch(mixed, use_async):
     single = _condense()
