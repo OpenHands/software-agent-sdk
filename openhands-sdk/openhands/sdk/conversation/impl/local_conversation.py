@@ -440,6 +440,7 @@ class LocalConversation(BaseConversation):
         # Counts pause() calls; run()/arun() compare it with the value they saw
         # when called (see _start_running).
         self._pause_requests = 0
+        self._navigation_count = 0
         self._step_holds_state_lock = False
         # Messages sent while a step holds the state lock, saved when it ends.
         self._inbox: list[tuple[Message, str | None]] = []
@@ -1281,6 +1282,7 @@ class LocalConversation(BaseConversation):
         with self._state:
             if event_id is not None and event_id not in self._state.events:
                 raise ValueError(f"Unknown event_id: {event_id}")
+            self._navigation_count += 1
             self._state.leaf_event_id = event_id  # autosaves base_state.json
             # Mark an explicit empty HEAD so it is not misread as a legacy/unset
             # leaf (which would resolve back to the last event). See
@@ -2953,6 +2955,7 @@ class LocalConversation(BaseConversation):
                 queued.append(event.id)
         self._signal_pickup(queued[::-1])
 
+    @observe(name="conversation.run")
     def run(self) -> None:
         """Runs the conversation until the agent finishes.
 
@@ -2976,16 +2979,19 @@ class LocalConversation(BaseConversation):
         self._run_with_capture()
 
     @observe(name="conversation.run")
-    def _run_with_capture(self, expected_pauses: int | None = None) -> None:
+    def _run_goal_attempt(self, goal_start: tuple[int, int]) -> None:
+        self._run_with_capture(goal_start)
+
+    def _run_with_capture(self, goal_start: tuple[int, int] | None = None) -> None:
         with (
             llm_call_context_scope(self._llm_call_context),
             capture_run(self._trajectory, self._execution_status),
         ):
             try:
-                if expected_pauses is None:
+                if goal_start is None:
                     self._run()
                 else:
-                    self._run(expected_pauses)
+                    self._run(goal_start)
             finally:
                 if self._turn_signals:
                     send_turn_finished(str(self._state.id))
@@ -2993,14 +2999,15 @@ class LocalConversation(BaseConversation):
     def _execution_status(self) -> str:
         return self._state.execution_status.value
 
-    def _run(self, expected_pauses: int | None = None) -> None:
+    def _run(self, goal_start: tuple[int, int] | None = None) -> None:
         """Implement :meth:`run` inside the active LLM context scope."""
         from openhands.sdk.conversation.goal._confirmation import (
             _require_confirmation_off,
+            _require_no_pending_actions,
         )
 
         pause_requests_at_call = (
-            self._pause_requests if expected_pauses is None else expected_pauses
+            self._pause_requests if goal_start is None else goal_start[0]
         )
         # Ensure agent is fully initialized (loads plugins and initializes agent)
         self._ensure_agent_ready()
@@ -3008,9 +3015,13 @@ class LocalConversation(BaseConversation):
         self._cancel_token = CancellationToken()
 
         with self._state:
-            if expected_pauses is not None:
+            if goal_start is not None:
                 _require_confirmation_off(self._state)
-            started = self._start_running(pause_requests_at_call)
+                if self._navigation_count == goal_start[1]:
+                    _require_no_pending_actions(self._state.active_branch())
+            started = (
+                goal_start is None or self._navigation_count == goal_start[1]
+            ) and self._start_running(pause_requests_at_call)
 
         iteration = 0
         _run_start_event_count = len(self._state.events)
@@ -3027,7 +3038,10 @@ class LocalConversation(BaseConversation):
                     ]:
                         break
 
-                    if expected_pauses is not None:
+                    if goal_start is not None:
+                        if self._navigation_count != goal_start[1]:
+                            self._pause_now()
+                            break
                         if self._pause_requests != pause_requests_at_call:
                             break
                         _require_confirmation_off(self._state)

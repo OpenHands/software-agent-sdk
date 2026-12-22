@@ -126,14 +126,17 @@ def _run_local_goal(
             if conversation._budget_exceeded_detail():
                 return GoalResult("capped", iterations, "budget")
             pauses = conversation._pause_requests
+            navigation = conversation._navigation_count
             conversation._ensure_agent_ready()
             conversation.send_message(message, sender=GOAL_LOOP_SENDER)
             if state.last_user_message_id in state.blocked_messages:
                 return GoalResult("interrupted", iterations, "blocked")
             start = len(state.events)
-        conversation._run_with_capture(pauses)
+        conversation._run_goal_attempt((pauses, navigation))
         with state:
             _require_confirmation_off(state)
+            if conversation._navigation_count != navigation:
+                return GoalResult("interrupted", iterations, "new_input")
             if (
                 conversation._pause_requests != pauses
                 or state.execution_status == Execution.PAUSED
@@ -224,6 +227,8 @@ def _run_remote_judge(
     info = _require_confirmation_off(conversation.state)
     if pending := _ask(reversed(_settled_remote_branch(conversation, info))):
         return pending
+    if info and info["execution_status"] in (Execution.RUNNING, Execution.DELETING):
+        raise RuntimeError("Goal interrupted: busy")
     if _remote_budget_exhausted(info):
         raise RuntimeError("Goal interrupted: budget")
     message = controller.start()
@@ -242,8 +247,8 @@ def _run_remote_judge(
             if info
             else conversation.state.execution_status
         )
-        if status == Execution.PAUSED:
-            raise RuntimeError("Goal interrupted: paused")
+        if status not in (Execution.FINISHED, Execution.STUCK):
+            raise RuntimeError(f"Goal interrupted: {status.value}")
         with bind_capture(conversation):
             step = controller.on_run_finished(events)
         current = _require_confirmation_off(conversation.state)

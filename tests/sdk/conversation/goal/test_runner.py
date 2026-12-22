@@ -467,3 +467,50 @@ def test_remote_goal_refuses_unmatched_action_even_with_confirmation_off():
     conversation.send_message.assert_not_called()
     conversation.run.assert_not_called()
     assert judge.call_count == 0
+
+
+@pytest.mark.parametrize("status", ["idle", "running", "deleting", "paused"])
+def test_remote_judge_requires_a_settled_run(status):
+    from unittest.mock import MagicMock
+
+    from openhands.sdk.conversation.impl.remote_conversation import (
+        RemoteConversation,
+        RemoteState,
+    )
+    from openhands.sdk.security.confirmation_policy import NeverConfirm
+
+    conversation = MagicMock(spec=RemoteConversation)
+    state = MagicMock(spec=RemoteState)
+    conversation.state = state
+    active = {
+        "confirmation_policy": NeverConfirm().model_dump(),
+        "execution_status": "idle",
+    }
+    state.refresh_from_server.side_effect = [
+        active,
+        active,
+        dict(active, execution_status=status),
+    ]
+    state.events._fetch_events.return_value = []
+    judge = _text_llm(_DONE)
+    with pytest.raises(RuntimeError, match=status):
+        run_goal(conversation, "build x", judge)
+    assert judge.call_count == 0
+
+
+def test_navigation_during_goal_startup_abandons_attempt(monkeypatch):
+    with closing(_conversation("prior answer")) as conversation:
+        conversation.send_message("prior objective")
+        conversation.run()
+        previous = conversation.state.leaf_event_id
+        monkeypatch.setattr(
+            conversation,
+            "_wait_for_late_mcp_tools",
+            lambda: conversation.navigate_to(previous),
+        )
+        result = run_goal(
+            conversation, "new objective", evaluate=lambda _: pytest.fail("stale check")
+        )
+        assert result.status == "interrupted"
+        assert result.reason == "new_input"
+        assert conversation.state.leaf_event_id == previous

@@ -2166,14 +2166,18 @@ class EventService:
     ) -> None:
         conversation = self.get_conversation()
 
-        def _require_startable() -> None:
+        def _require_startable() -> bool:
             with conversation._state:
                 _require_confirmation_off(conversation._state)
                 _require_no_pending_actions(conversation._state.active_branch())
                 if find_pending_ask_back(conversation._state.walk_back()) is not None:
                     raise ValueError("pending_ask")
+                state = conversation._state
+                return state.last_user_message_id in state.blocked_messages
 
-        await self.run_state_op(_require_startable)
+        blocked = await self.run_state_op(_require_startable)
+        if blocked and not controller.iteration:
+            resume = False
         if self._closing:
             raise ServiceInactive()
         # Reserve capacity before spawning the loop so a full server refuses
@@ -2250,9 +2254,7 @@ class EventService:
 
         try:
             await _emit_status(active=True, status="running")
-            nudge = (
-                RESUME_PROMPT if resume and controller.iteration else controller.start()
-            )
+            nudge = RESUME_PROMPT if resume else controller.start()
             await self.send_message(_user(nudge), run=False, _from_goal_loop=True)
             while True:
                 try:
@@ -2335,18 +2337,17 @@ class EventService:
             self._unpin_run_session()
 
     async def stop_goal_loop(self) -> bool:
-        """Cancel the active ``/goal`` loop inside this conversation.
-
-        Returns True if a loop was active. Unlike ``interrupt()``, this targets
-        the background goal loop itself and records an ``interrupted`` status so
-        :meth:`resume_goal_loop` can continue it later.
-        """
+        """Cancel any active Goal and report whether it was running."""
         task = self._goal_loop_task
         if task is None or task.done():
             return False
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+        if self._goal_loop_task is task:
+            # Cancellation before the first tick skips the coroutine's finally.
+            self._goal_loop_task = None
+            self._unpin_run_session()
         return True
 
     def _last_goal_loop_status(self) -> dict | None:
@@ -2562,6 +2563,7 @@ class EventService:
             self._rerun_requested = False
             self._acp_internal_rerun_requested = False
             await self.run_state_op(self._conversation.pause)
+            await self.stop_goal_loop()
             # A pending pause changes no state yet; publishing would wait for the step.
             if not self._conversation.pause_pending:
                 await self._publish_state_update()
@@ -2579,6 +2581,8 @@ class EventService:
                 self._rerun_requested = False
                 self._acp_internal_rerun_requested = False
             self._conversation.interrupt()
+            if not internal_acp_rerun:
+                await self.stop_goal_loop()
             # Wait for the run task to finish so we can publish the final
             # state update (PAUSED + InterruptEvent) cleanly. The shield keeps
             # the 5s timeout from force-cancelling a cleanup that still needs
@@ -2960,6 +2964,7 @@ class EventService:
         if not self._conversation:
             raise ServiceInactive()
 
+        await self.stop_goal_loop()
         return await self.run_state_op(self._conversation.navigate_to, event_id)
 
     def _get_agent_final_response_sync(self) -> str:

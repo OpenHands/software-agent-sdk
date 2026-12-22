@@ -399,11 +399,13 @@ async def test_user_message_stops_running_goal_loop(event_service, tmp_path):
     # being processed.
     await _start(event_service, tmp_path, "noop")
     try:
-        event_service._goal_loop_task = asyncio.create_task(asyncio.sleep(30))
+        task = asyncio.create_task(asyncio.sleep(30))
+        event_service._goal_loop_task = task
         await event_service.send_message(
             Message(role="user", content=[TextContent(text="hello")]), run=False
         )
-        assert event_service._goal_loop_task.done()
+        assert task.cancelled()
+        assert event_service._goal_loop_task is None
     finally:
         await event_service.close()
 
@@ -807,27 +809,75 @@ def _persist_goal_status(service: EventService, **value) -> None:
 
 
 @pytest.mark.asyncio
-async def test_goal_reaction_during_judgment_does_not_repeat_work(
-    event_service, tmp_path
+@pytest.mark.parametrize("verdict", [_DONE, _NOT_DONE])
+@pytest.mark.parametrize("activity", ["navigate", "pause", "interrupt", "reaction"])
+async def test_goal_activity_during_judgment(
+    event_service, tmp_path, activity, verdict
 ):
-    await _start(event_service, tmp_path, "done")
+    await _start(event_service, tmp_path, "done", "revised")
     judge = cast(
         _GatedLLM,
         _GatedLLM.from_messages(
-            [Message(role="assistant", content=[TextContent(text=_DONE)])],
+            [
+                Message(role="assistant", content=[TextContent(text=text)])
+                for text in (verdict, _DONE)
+            ],
             usage_id="judge",
         ),
     )
     try:
         await event_service.start_goal_loop("build x", judge_llm=judge)
+        task = event_service._goal_loop_task
         assert await asyncio.to_thread(judge._entered.wait, 5)
-        await asyncio.to_thread(event_service.get_conversation().react, "heart")
+        conversation = event_service.get_conversation()
+        if activity == "navigate":
+            await event_service.navigate_to(conversation.state.active_branch()[0].id)
+        elif activity == "pause":
+            await event_service.pause()
+        elif activity == "interrupt":
+            await event_service.interrupt()
+        else:
+            await asyncio.to_thread(conversation.react, "heart")
         judge._gate.set()
-        await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
-        assert _goal_status_updates(event_service)[-1]["status"] == "complete"
-        assert judge.call_count == 1
+        await asyncio.wait_for(asyncio.wait({task}), timeout=15)
+        status = _goal_status_updates(event_service)[-1]["status"]
+        if activity == "reaction":
+            assert status == "complete"
+            assert judge.call_count == (1 if verdict == _DONE else 2)
+        else:
+            assert status == "interrupted"
+            assert event_service._goal_loop_outcome is None
+            assert judge.call_count <= 1
+            assert (
+                len(
+                    [
+                        e
+                        for e in conversation.state.events
+                        if isinstance(e, MessageEvent) and e.source == "user"
+                    ]
+                )
+                == 1
+            )
     finally:
         judge._gate.set()
+        await event_service.close()
+
+
+@pytest.mark.asyncio
+async def test_goal_cancelled_before_first_tick_returns_capacity(
+    event_service, tmp_path
+):
+    await _start(event_service, tmp_path, "done")
+    event_service._run_semaphore = asyncio.Semaphore(1)
+    try:
+        await event_service.start_goal_loop(
+            "build x", judge_llm=_scripted(_DONE, usage_id="judge")
+        )
+        await event_service.stop_goal_loop()
+        assert event_service._goal_loop_task is None
+        assert event_service._run_session_pins == 0
+        assert not event_service._run_semaphore.locked()
+    finally:
         await event_service.close()
 
 
