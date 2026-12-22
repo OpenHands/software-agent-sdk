@@ -2703,12 +2703,8 @@ class TestEventServiceStartWithRunningStatus:
 
             log._read_event = counted
 
-            # Call start. The goal-status lookup still scans back when no goal
-            # ever ran (issue #7561, kind 4); keep it out of the read count.
-            with patch.object(
-                type(event_service), "_last_goal_loop_status", return_value=None
-            ):
-                await event_service.start()
+            # Call start
+            await event_service.start()
 
             # Verify execution_status was changed to ERROR
             assert mock_state.execution_status == ConversationExecutionStatus.ERROR
