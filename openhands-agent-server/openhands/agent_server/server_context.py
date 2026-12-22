@@ -15,7 +15,7 @@ there is no process-wide default to fall back to.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from starlette.applications import Starlette
@@ -31,6 +31,7 @@ from openhands.agent_server.vscode_service import (
     VSCodeService,
     create_vscode_service,
 )
+from openhands.agent_server.workspace_session import WorkspaceSessionStore
 
 
 # The services import modules that read the context, so they are named here
@@ -56,6 +57,9 @@ class ServerContext:
     """``None`` when VSCode is disabled. The editor belongs to the app rather
     than to one initialisation: ``POST /api/init`` keeps it and only switches
     its token."""
+    workspace_sessions: WorkspaceSessionStore = field(
+        default_factory=WorkspaceSessionStore
+    )
 
 
 def build_server_context(config: Config) -> ServerContext:

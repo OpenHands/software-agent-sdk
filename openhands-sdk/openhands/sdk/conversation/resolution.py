@@ -26,7 +26,7 @@ can be pointed at another model.
 import json
 import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, Field
 
@@ -43,12 +43,9 @@ from openhands.sdk.llm.decision import (
 )
 from openhands.sdk.llm.llm import LLM
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
+from openhands.sdk.llm.llm_response import LLMResponse
 from openhands.sdk.llm.message import Message, TextContent
 from openhands.sdk.logger import get_logger
-
-
-if TYPE_CHECKING:
-    from openhands.sdk.utils.cipher import Cipher
 
 
 logger = get_logger(__name__)
@@ -312,15 +309,18 @@ class LLMDecisionModel(DecisionModel):
     model: str = Field(default="llm", description="Name used for metrics and spans.")
 
     def send(self, state: Any, questions: Mapping[str, Question]) -> DecisionReply:
-        response = self.llm.completion(
-            messages=[
-                Message(role="system", content=[TextContent(text=_LLM_SYSTEM)]),
-                Message(
-                    role="user",
-                    content=[TextContent(text=_llm_prompt(state, questions))],
-                ),
-            ],
-        )
+        response = self.llm.completion(messages=_llm_messages(state, questions))
+        return self._reply(response, questions)
+
+    async def asend(
+        self, state: Any, questions: Mapping[str, Question]
+    ) -> DecisionReply:
+        response = await self.llm.acompletion(messages=_llm_messages(state, questions))
+        return self._reply(response, questions)
+
+    def _reply(
+        self, response: LLMResponse, questions: Mapping[str, Question]
+    ) -> DecisionReply:
         text = "".join(
             c.text for c in response.message.content if isinstance(c, TextContent)
         )
@@ -328,12 +328,12 @@ class LLMDecisionModel(DecisionModel):
             answers=_parse_llm_answers(text, questions), model=self.llm.model
         )
 
-    async def asend(
-        self, state: Any, questions: Mapping[str, Question]
-    ) -> DecisionReply:
-        import asyncio
 
-        return await asyncio.to_thread(self.send, state, questions)
+def _llm_messages(state: Any, questions: Mapping[str, Question]) -> list[Message]:
+    return [
+        Message(role="system", content=[TextContent(text=_LLM_SYSTEM)]),
+        Message(role="user", content=[TextContent(text=_llm_prompt(state, questions))]),
+    ]
 
 
 RESOLUTION_JUDGE_PROFILE_NAME: Final[str] = "resolution_judge"
@@ -347,29 +347,25 @@ _JUDGE_RETRIES: Final[int] = 1
 def resolution_judge(
     fallback: LLM,
     store: LLMProfileStore,
-    *,
-    cipher: "Cipher | None" = None,
 ) -> LLMDecisionModel:
     """The decision model that judges resolution, on the saved
     ``resolution_judge`` profile.
 
     When ``store`` has no such profile yet, a copy of ``fallback`` (the
     conversation's own LLM) is saved under that name first, with its
-    secrets (encrypted when ``cipher`` is given). The judge keeps its own
-    timeout and retries: the profile's would nest inside the judge's retry
-    loop.
+    secrets (encrypted under the cipher ``store`` is bound to). The judge
+    keeps its own timeout and retries: the profile's would nest inside the
+    judge's retry loop.
 
     Raises:
         Exception: Whatever the store raises when the profile can be neither
             loaded nor saved.
     """
     try:
-        llm = store.load(RESOLUTION_JUDGE_PROFILE_NAME, cipher=cipher)
+        llm = store.load(RESOLUTION_JUDGE_PROFILE_NAME)
     except FileNotFoundError:
         llm = fallback.model_copy(update={"usage_id": RESOLUTION_JUDGE_PROFILE_NAME})
-        store.save(
-            RESOLUTION_JUDGE_PROFILE_NAME, llm, include_secrets=True, cipher=cipher
-        )
+        store.save(RESOLUTION_JUDGE_PROFILE_NAME, llm, include_secrets=True)
         logger.info(
             "Saved the %r LLM profile from %s",
             RESOLUTION_JUDGE_PROFILE_NAME,
