@@ -1,6 +1,6 @@
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -8,6 +8,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from openhands.sdk.conversation import LocalConversation
+from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.goal.boundary import (
     GoalAsked,
     can_continue,
@@ -28,6 +29,7 @@ from openhands.sdk.conversation.goal.prompts import FOLLOWUP_PROMPT
 from openhands.sdk.event import Event
 from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.llm import LLM
+from openhands.sdk.llm.router import RouterLLM
 
 
 class GoalOutcome(BaseModel):
@@ -57,6 +59,7 @@ class GoalStatus(BaseModel):
     active: bool = Field(description="Whether the goal loop is still running.")
     status: GoalStatusName
     iteration: int = Field(ge=0, description="Audit rounds completed so far.")
+    attempts: int = Field(default=0, ge=0, description="Agent attempts started.")
     max_iterations: int = Field(ge=1)
     objective: str
     goal_id: str | None = None
@@ -98,15 +101,35 @@ def _judge_decision(ctx: GoalContext, verdict: GoalVerdict) -> Complete | Contin
 
 def _policy_id(llm: LLM) -> str:
     endpoint = urlsplit(llm.base_url or "")
-    identity = (
+    identity: tuple[object, ...] = (
         llm.model,
         endpoint.scheme,
         endpoint.hostname,
         endpoint.port,
         endpoint.path,
         llm.api_version,
+        llm.reasoning_effort,
+        llm.temperature,
+        llm.top_p,
+        llm.top_k,
+        llm.seed,
+        llm.max_output_tokens,
     )
+    if isinstance(llm, RouterLLM):
+        identity += (
+            llm.router_name,
+            llm.selection.model_dump(),
+            [(name, _policy_id(model)) for name, model in llm.llms_for_routing.items()],
+        )
     return "llm/v1/" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _judge_models(llm: LLM) -> Iterator[LLM]:
+    if isinstance(llm, RouterLLM):
+        for model in llm.llms_for_routing.values():
+            yield from _judge_models(model)
+    else:
+        yield llm
 
 
 class GoalController:
@@ -139,10 +162,24 @@ class GoalController:
         ctx = snapshot(conversation, self.goal, self.iteration)
         return None if isinstance(ctx, str) else ctx
 
-    def evaluate(self, ctx: GoalContext) -> GoalDecision:
-        return _judge_decision(
-            ctx, judge_goal(self.judge_llm, ctx.objective, ctx.events)
-        )
+    def register_judge(self, conversation: LocalConversation) -> None:
+        with conversation.state:
+            registry = conversation.llm_registry
+            for model in _judge_models(self.judge_llm):
+                if model.usage_id not in registry.usage_to_llm:
+                    registry.add(model)
+
+    def evaluate(
+        self, ctx: GoalContext, *, conversation: BaseConversation | None = None
+    ) -> GoalDecision:
+        if isinstance(conversation, LocalConversation):
+            self.register_judge(conversation)
+        try:
+            verdict = judge_goal(self.judge_llm, ctx.objective, ctx.events)
+            return _judge_decision(ctx, verdict)
+        finally:
+            if isinstance(conversation, LocalConversation):
+                conversation.state.save_soon()
 
     async def aevaluate(self, ctx: GoalContext) -> GoalDecision:
         verdict = await ajudge_goal(self.judge_llm, ctx.objective, ctx.events)

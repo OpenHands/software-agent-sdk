@@ -6,7 +6,8 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Final, Self, SupportsIndex, overload
 from urllib.parse import urlparse
@@ -183,6 +184,10 @@ def _send_request(
     except httpx.RequestError as e:
         logger.error(f"Request failed: {e}", exc_info=DEBUG)
         raise e
+
+
+class RemoteGoalSuperseded(Exception):
+    pass
 
 
 class WebSocketCallbackClient:
@@ -1181,6 +1186,7 @@ class RemoteConversation(BaseConversation):
         self._cleanup_initiated = False
         self._terminal_status_queue: Queue[str] = Queue()
         self._run_armed = threading.Event()
+        self._goal_request: dict[str, object] | None = None
 
         self._id = conversation_id
         # Register client tool action types locally so WebSocket/persisted
@@ -1242,6 +1248,8 @@ class RemoteConversation(BaseConversation):
                 return
 
             if event.key == "execution_status":
+                if self._goal_request is not None:
+                    return
                 try:
                     status = ConversationExecutionStatus(event.value)
                 except ValueError:
@@ -1439,6 +1447,18 @@ class RemoteConversation(BaseConversation):
             json=payload,
         )
 
+    @contextmanager
+    def _goal_run(self, revision: str | None) -> Iterator[None]:
+        with self._state._lock:
+            if self._goal_request is not None:
+                raise RemoteGoalSuperseded()
+            self._goal_request = {"operation": "run", "revision": revision}
+        try:
+            yield
+        finally:
+            with self._state._lock:
+                self._goal_request = None
+
     @observe(name="conversation.run")
     def run(
         self,
@@ -1461,9 +1481,11 @@ class RemoteConversation(BaseConversation):
                 it ends in ``ERROR`` (e.g. the iteration limit) or ``STUCK``.
                 ``LocalConversation.run()`` returns with that status instead.
         """
+        request = self._goal_request
+        route = "goal/boundary" if request else "run"
         self._start_run(
-            f"{CONVERSATIONS_PATH}/{self._id}/run",
-            None,
+            f"{CONVERSATIONS_PATH}/{self._id}/{route}",
+            request,
             blocking,
             poll_interval,
             timeout,
@@ -1501,6 +1523,8 @@ class RemoteConversation(BaseConversation):
             raise ConversationRunError(self._id, e) from e
 
         if resp.status_code == 409:
+            if self._goal_request is not None:
+                raise RemoteGoalSuperseded()
             logger.info("Conversation is already running; skipping run trigger")
         else:
             logger.info(f"run() triggered successfully: {resp}")
@@ -1673,6 +1697,8 @@ class RemoteConversation(BaseConversation):
         """Handle non-running statuses; return True if the run is complete."""
         if status == ConversationExecutionStatus.RUNNING.value:
             return False
+        if self._goal_request is not None:
+            return True
         if status == ConversationExecutionStatus.ERROR.value:
             self._state.events.reconcile()
             error = self._get_last_conversation_error(since)

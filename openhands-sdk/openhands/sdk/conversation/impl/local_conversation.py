@@ -8,7 +8,6 @@ import threading
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextvars import ContextVar
 from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, Literal, TypeGuard, cast
@@ -177,9 +176,6 @@ from openhands.sdk.workspace import LocalWorkspace
 logger = get_logger(__name__)
 
 type _GoalGeneration = tuple[EventID | None, int, int]
-_GOAL_RUN: ContextVar[tuple[int, _GoalGeneration] | None] = ContextVar(
-    "goal_run", default=None
-)
 
 ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
 ACP_SUPERSEDE_INFLIGHT_PROMPT = "acp_supersede_inflight_prompt"
@@ -453,6 +449,7 @@ class LocalConversation(BaseConversation):
         # Internal recovery nudges also update state.last_user_message_id.
         self._submitted_message_id: EventID | None = None
         self._navigation_generation = 0
+        self._goal_run_guard: Callable[[], bool] | None = None
         self._goal_checkpoint = False
         self._checkpoint_requested = threading.Event()
         self._step_holds_state_lock = False
@@ -1050,12 +1047,9 @@ class LocalConversation(BaseConversation):
         ``WAITING_FOR_CONFIRMATION``); the run loop returns before the first step,
         so pending actions are not confirmed.
         """
-        guard = _GOAL_RUN.get()
-        if (
-            guard
-            and guard[0] == id(self)
-            and (guard[1] != self._goal_generation() or self._goal_waiting())
-        ):
+        with self._inbox_lock:
+            guard = self._goal_run_guard
+        if guard is not None and not guard():
             return False
         self._goal_checkpoint = False
         self._checkpoint_requested.clear()
@@ -2777,12 +2771,21 @@ class LocalConversation(BaseConversation):
             )
 
     @contextlib.contextmanager
-    def _goal_run(self, expected: _GoalGeneration) -> Iterator[None]:
-        token = _GOAL_RUN.set((id(self), expected))
+    def _goal_run(self, expected: _GoalGeneration | None) -> Iterator[None]:
+        def admitted() -> bool:
+            return (
+                expected is None or self._goal_generation() == expected
+            ) and not self._goal_waiting()
+
+        with self._inbox_lock:
+            if self._goal_run_guard is not None:
+                raise RuntimeError("A goal run is already active.")
+            self._goal_run_guard = admitted
         try:
             yield
         finally:
-            _GOAL_RUN.reset(token)
+            with self._inbox_lock:
+                self._goal_run_guard = None
 
     def _goal_waiting(self) -> bool:
         with self._state:
@@ -2830,7 +2833,6 @@ class LocalConversation(BaseConversation):
                 self._state.execution_status,
                 self._goal_generation(),
                 self._goal_interrupted(),
-                self._goal_budget_exhausted(),
             )
 
     def _send_goal_message(
@@ -2839,7 +2841,7 @@ class LocalConversation(BaseConversation):
         *,
         is_current: Callable[[], bool] | None = None,
         resume: bool = False,
-    ) -> Literal["delivered", "blocked", "superseded"]:
+    ) -> tuple[Literal["delivered", "blocked", "superseded"], bool]:
         with self._state:
             generation = self._goal_generation()
             self._ensure_agent_ready()
@@ -2856,18 +2858,29 @@ class LocalConversation(BaseConversation):
                 )
                 or (is_current is not None and not is_current())
             ):
-                return "superseded"
+                return "superseded", False
             revision = self._goal_revision()
 
             def current() -> bool:
-                return self._goal_revision() == revision and (
-                    is_current is None or is_current()
+                return (
+                    not self._goal_budget_exhausted()
+                    and self._goal_revision() == revision
+                    and (is_current is None or is_current())
                 )
 
-            return self._append_user_message(
+            sent = self._append_user_message(
                 Message(role="user", content=[TextContent(text=text)]),
                 GOAL_LOOP_SENDER,
                 goal_guard=current,
+            )
+            if isinstance(sent, str):
+                return sent, False
+            # Publication callbacks can replace the prompt, pause, or switch branches.
+            expected = (sent.id, generation[1], generation[2])
+            return "delivered", (
+                self._goal_generation() == expected
+                and not self._goal_waiting()
+                and (is_current is None or is_current())
             )
 
     def _append_user_message(
@@ -2876,7 +2889,7 @@ class LocalConversation(BaseConversation):
         sender: str | None,
         *,
         goal_guard: Callable[[], bool] | None = None,
-    ) -> Literal["delivered", "blocked", "superseded"]:
+    ) -> MessageEvent | Literal["blocked", "superseded"]:
         with self._state:
             activated_skill_names: list[str] = []
             extended_content: list[TextContent] = []
@@ -2930,7 +2943,7 @@ class LocalConversation(BaseConversation):
             self._state.activated_knowledge_skills.extend(activated_skill_names)
             self._submitted_message_id = user_msg_event.id
             publish(user_msg_event)
-            return "delivered"
+            return user_msg_event
 
     def react(
         self,
@@ -3141,13 +3154,13 @@ class LocalConversation(BaseConversation):
             raise RuntimeError("A goal checkpoint requires an active run.")
         self._checkpoint_requested.set()
 
-    def _settle_goal_checkpoint(self, last_user_message_id: EventID | None) -> bool:
+    def _settle_goal_checkpoint(self, submitted_id: EventID | None) -> bool:
         if not self._checkpoint_requested.is_set():
             return False
         self._checkpoint_requested.clear()
         if (
             self._state.execution_status != ConversationExecutionStatus.RUNNING
-            or self._state.last_user_message_id != last_user_message_id
+            or self._submitted_message_id != submitted_id
             or self._state.waiting_actions()
         ):
             return False
@@ -3235,7 +3248,7 @@ class LocalConversation(BaseConversation):
                     # tools (e.g. switch_llm) running on worker threads skip
                     # re-acquiring it instead of deadlocking (#3485).
                     self._step_holds_state_lock = True
-                    last_user_message_id = self._state.last_user_message_id
+                    submitted_id = self._submitted_message_id
                     try:
                         self._signal_queued_messages()
                         self.agent.step(
@@ -3271,7 +3284,7 @@ class LocalConversation(BaseConversation):
                     ):
                         break
 
-                    if self._settle_goal_checkpoint(last_user_message_id):
+                    if self._settle_goal_checkpoint(submitted_id):
                         break
 
                     budget_detail = self._budget_exceeded_detail()
@@ -3518,6 +3531,7 @@ class LocalConversation(BaseConversation):
                         )
 
                     last_user_message_id = self._state.last_user_message_id
+                    submitted_id = self._submitted_message_id
                     if isinstance(self.agent, ACPAgent):
                         # Re-scan prompt messages under the lock each time we need
                         # the latest tail; the list is usually tiny, and correctness
@@ -3655,7 +3669,7 @@ class LocalConversation(BaseConversation):
                         ):
                             break
 
-                        if self._settle_goal_checkpoint(last_user_message_id):
+                        if self._settle_goal_checkpoint(submitted_id):
                             break
 
                         budget_detail = self._budget_exceeded_detail()
@@ -3828,7 +3842,7 @@ class LocalConversation(BaseConversation):
                     ):
                         break
 
-                    if self._settle_goal_checkpoint(last_user_message_id):
+                    if self._settle_goal_checkpoint(submitted_id):
                         break
 
                     budget_detail = self._budget_exceeded_detail()

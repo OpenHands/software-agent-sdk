@@ -1,14 +1,23 @@
 """Tests for GoalController (the transport-agnostic /goal decision logic)."""
 
-import pytest
+from contextlib import closing
+from uuid import uuid4
 
+import pytest
+from pydantic import SecretStr
+
+from openhands.sdk import Agent, LocalConversation
 from openhands.sdk.conversation.goal import (
     GoalContinue,
     GoalController,
     GoalDone,
+    GoalOutcome,
+    run_goal,
 )
-from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm.router import RouterLLM
 from openhands.sdk.testing import TestLLM
+from tests.conftest import create_mock_litellm_response
 
 
 def _judge(*texts: str) -> TestLLM:
@@ -88,3 +97,86 @@ def test_failed_judge_call_does_not_count_a_round():
 def test_validates_inputs(objective, max_iterations):
     with pytest.raises(ValueError):
         GoalController(objective, _judge("{}"), max_iterations=max_iterations)
+
+
+def test_judge_identity_tracks_routes_and_ignores_credentials():
+    first = LLM(model="gpt-4o-mini", api_key=SecretStr("key"))
+    second = LLM(model="gpt-4o", api_key=SecretStr("key"))
+    router = RouterLLM(llms_for_routing={"one": first, "two": second})
+
+    def policy(llm):
+        return GoalController("work", llm).policy_id
+
+    assert policy(router) != policy(router.with_manual_route("two"))
+    assert policy(router.with_manual_route("one")) != policy(
+        router.with_manual_route("two")
+    )
+    rotated = first.model_copy(update={"api_key": SecretStr("new")})
+    assert policy(router) != policy(
+        RouterLLM(llms_for_routing={"one": second, "two": first})
+    )
+    assert policy(router) == policy(
+        RouterLLM(llms_for_routing={"one": rotated, "two": second})
+    )
+
+
+@pytest.mark.parametrize("routed", [False, True])
+@pytest.mark.parametrize("cap", [False, True])
+def test_separate_judge_usage_counts_towards_budget(tmp_path, monkeypatch, routed, cap):
+    incomplete = '{"score":0.2,"complete":false,"missing":"retry"}'
+    done = '{"score":1,"complete":true,"missing":""}'
+    responses = iter(("draft", incomplete, "fixed", done))
+
+    def transport(**kwargs):
+        response = create_mock_litellm_response(
+            content=next(responses),
+            model=kwargs["model"],
+            response_id=str(uuid4()),
+            prompt_tokens=17,
+            completion_tokens=5,
+        )
+        response._hidden_params["additional_headers"] = {
+            "llm_provider-x-litellm-response-cost": "0.01"
+        }
+        return response
+
+    monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", transport)
+    llm = LLM(
+        model="gpt-4o-mini", api_key=SecretStr("test"), usage_id="agent", num_retries=0
+    )
+    judge = LLM(
+        model="gpt-4o-mini",
+        api_key=SecretStr("test"),
+        usage_id="checker",
+        num_retries=0,
+    )
+    policy = RouterLLM(llms_for_routing={"one": judge}) if routed else judge
+    conversation_id = uuid4()
+
+    def session():
+        return closing(
+            LocalConversation(
+                agent=Agent(llm=llm, tools=[]),
+                workspace=tmp_path,
+                visualizer=None,
+                max_budget_per_run=0.015 if cap else None,
+                persistence_dir=tmp_path / "state",
+                conversation_id=conversation_id,
+            )
+        )
+
+    with session() as conversation:
+        outcome = run_goal(conversation, "task", policy, max_iterations=2)
+        assert isinstance(outcome, GoalOutcome)
+        assert outcome.status == ("capped" if cap else "complete")
+        count = 1 if cap else 2
+        assert outcome.iterations == count
+        combined = conversation.state.stats.get_combined_metrics()
+        assert combined.accumulated_cost == pytest.approx(count * 0.02)
+        assert combined.accumulated_token_usage is not None
+        assert judge.metrics.accumulated_token_usage is not None
+        assert combined.accumulated_token_usage.prompt_tokens == count * 2 * 17
+        assert judge.metrics.accumulated_token_usage.prompt_tokens == count * 17
+    with session() as restored:
+        saved = restored.state.stats.get_combined_metrics()
+        assert saved.accumulated_cost == pytest.approx(count * 0.02)

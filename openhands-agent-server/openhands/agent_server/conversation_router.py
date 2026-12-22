@@ -66,7 +66,9 @@ from openhands.agent_server.models import (
     trim_conversation_response_skills,
 )
 from openhands.agent_server.persistence import run_store
+from openhands.agent_server.remote_goal import goal_boundary
 from openhands.sdk import LLM
+from openhands.sdk.conversation.goal.remote import GoalRequest, RemoteBoundary
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import (
     PROJECT_TAG_KEY,
@@ -523,6 +525,18 @@ async def run_conversation(
         raise Invalid(str(e))
 
     return Success()
+
+
+@conversation_router.post("/{conversation_id}/goal/boundary", include_in_schema=False)
+async def remote_goal_boundary(
+    conversation_id: UUID,
+    request: Annotated[GoalRequest, Body(discriminator="operation")],
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> RemoteBoundary:
+    service = await conversation_service.get_event_service(conversation_id)
+    if service is None:
+        raise NotFound()
+    return await goal_boundary(service, request)
 
 
 @conversation_router.post(

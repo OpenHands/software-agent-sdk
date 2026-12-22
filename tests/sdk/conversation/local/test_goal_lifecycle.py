@@ -11,7 +11,9 @@ from openhands.sdk.conversation.goal import (
     Continue,
     GoalContext,
     GoalResult,
+    deliver_goal_message,
     run_goal,
+    run_goal_loop,
 )
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
 from openhands.sdk.event import (
@@ -114,7 +116,7 @@ def test_recheck_server_cancellation_after_prompt_hook(tmp_path):
         receipt = conversation._send_goal_message(
             "task", is_current=lambda: not cancelled
         )
-        assert cancelled and receipt == "superseded"
+        assert cancelled and receipt == ("superseded", False)
         assert not any(isinstance(e, MessageEvent) for e in conversation.state.events)
 
 
@@ -235,30 +237,47 @@ def test_concurrent_change_supersedes_decision(tmp_path, change, decision):
         assert len(_goal_messages(conversation)) == 1
 
 
-@pytest.mark.parametrize("before_delivery", [True, False])
-def test_goal_never_implicitly_confirms_pending_action(tmp_path, before_delivery):
+@pytest.mark.parametrize("when", ["before_delivery", "before_run", "worker", "custom"])
+def test_goal_never_implicitly_confirms_pending_action(tmp_path, when):
     action = think_call("requires-approval")
 
     def run() -> None:
-        if not before_delivery:
+        if when != "before_delivery":
             with conversation.state:
                 conversation._on_event(action)
-        conversation.run()
+        if when in ("worker", "custom"):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(conversation.run).result(timeout=5)
+        else:
+            conversation.run()
 
     with _conversation(tmp_path, _text("unused")) as conversation:
-        if before_delivery:
+        if when == "before_delivery":
             park_batch(conversation, action)
-        result = run_goal(
-            conversation,
-            "task",
-            evaluate=lambda _: Complete(),
-            max_followups=1,
-            run=run,
-        )
+        if when == "custom":
+            result = run_goal_loop(
+                "task",
+                conversation=conversation,
+                send_objective=True,
+                deliver=lambda text: deliver_goal_message(conversation, text),
+                evaluate=lambda _: Complete(),
+                max_followups=1,
+                run=run,
+            )
+        else:
+            result = run_goal(
+                conversation,
+                "task",
+                evaluate=lambda _: Complete(),
+                max_followups=1,
+                run=run,
+            )
         assert isinstance(result, GoalResult)
         assert result.status == "interrupted" and not result.records
         assert [e.id for e in conversation.state.waiting_actions()] == [action.id]
-        assert len(_goal_messages(conversation)) == (0 if before_delivery else 1)
+        assert len(_goal_messages(conversation)) == (
+            0 if when == "before_delivery" else 1
+        )
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -313,3 +332,129 @@ def test_goal_distinguishes_agent_retry_from_submitted_input(
             last = conversation.state.events[-1]
             assert isinstance(last, MessageEvent)
             assert last.llm_message.content == [TextContent(text="verified")]
+
+
+@pytest.mark.parametrize("prompt", ["task", "correct"])
+@pytest.mark.parametrize("change", ["input", "pause", "navigate"])
+def test_publication_callback_supersedes_subsequent_work(tmp_path, prompt, change):
+    def intervene(event):
+        if not isinstance(event, MessageEvent) or event.sender != GOAL_LOOP_SENDER:
+            return
+        if event.llm_message.content != [TextContent(text=prompt)]:
+            return
+        if change == "pause":
+            conversation.pause()
+        elif change == "navigate":
+            conversation.navigate_to(None)
+        else:
+            conversation.send_message("replacement")
+
+    def check(ctx):
+        return Continue("correct") if ctx.round == 1 else Complete()
+
+    with _conversation(
+        tmp_path, _text("draft"), _text("done"), callbacks=[intervene]
+    ) as conversation:
+        outcome = run_goal(conversation, "task", evaluate=check, max_followups=1)
+        assert outcome.status == "interrupted" and outcome.reason == "superseded"
+        assert outcome.iterations == outcome.followups == int(prompt == "correct")
+        assert len(_goal_messages(conversation)) == outcome.followups + 1
+        replies = [
+            e
+            for e in conversation.state.events
+            if isinstance(e, MessageEvent) and e.source == "agent"
+        ]
+        assert len(replies) == outcome.iterations
+
+
+def test_new_objective_can_resume_a_paused_conversation(tmp_path):
+    with _conversation(tmp_path, _text("done")) as conversation:
+        conversation.pause()
+        result = run_goal(conversation, "task", evaluate=lambda _: Complete())
+        assert result.status == "complete"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_internal_critic_nudge_does_not_skip_requested_checkpoint(
+    tmp_path, monkeypatch, asynchronous
+):
+    def checkpoint(event):
+        if isinstance(event, ActionEvent):
+            conversation.request_goal_checkpoint()
+
+    monkeypatch.setattr(
+        Agent, "_check_iterative_refinement", lambda *_: (True, "recheck")
+    )
+    with _conversation(
+        tmp_path, _batch(finish_call("done")), _text("extra"), callbacks=[checkpoint]
+    ) as conversation:
+        outcome = run_goal(
+            conversation,
+            "task",
+            evaluate=lambda ctx: Complete(ctx.boundary),
+            run=(lambda: asyncio.run(conversation.arun())) if asynchronous else None,
+        )
+        assert outcome.value == "checkpoint"
+        assert isinstance(conversation.agent.llm, TestLLM)
+        assert conversation.agent.llm.call_count == 1
+
+
+@pytest.mark.parametrize("allow_more", [False, True])
+def test_final_inspection_needs_separate_allowance_to_extend(tmp_path, allow_more):
+    def evaluate(ctx):
+        return Continue("correct") if ctx.round == 1 else Complete()
+
+    with _conversation(
+        tmp_path, _batch(think_call("a")), _text("done"), max_iteration_per_run=1
+    ) as conversation:
+        result = run_goal(
+            conversation,
+            "task",
+            evaluate=evaluate,
+            max_followups=1,
+            inspect_iteration_limit=True,
+            can_run=(lambda: True) if allow_more else None,
+        )
+        assert result.status == ("complete" if allow_more else "capped")
+        assert result.followups == int(allow_more)
+        assert len(_goal_messages(conversation)) == 1 + int(allow_more)
+
+
+@pytest.mark.parametrize("decision", [Complete("old"), Continue("retry")])
+def test_custom_transport_drops_stale_result(tmp_path, decision):
+    def inspect(ctx):
+        conversation.send_message("supersede")
+        return decision
+
+    with _conversation(tmp_path, _text("draft")) as conversation:
+        conversation.send_message("task")
+        outcome = run_goal_loop(
+            "task",
+            conversation=conversation,
+            run=conversation.run,
+            evaluate=inspect,
+            deliver=lambda _: pytest.fail("stale continuation"),
+            max_followups=1,
+        )
+        assert outcome.status == "interrupted"
+        assert outcome.value is None and outcome.followups == 0
+
+
+def test_custom_transport_claims_explicit_local_goal_id(tmp_path):
+    with _conversation(tmp_path, _text("done"), _text("again")) as conversation:
+
+        def execute():
+            return run_goal_loop(
+                "task",
+                conversation=conversation,
+                goal_id="attempt",
+                send_objective=True,
+                run=conversation.run,
+                evaluate=lambda _: Complete(),
+                deliver=lambda text: deliver_goal_message(conversation, text),
+                max_followups=0,
+            )
+
+        assert execute().status == "complete"
+        assert execute().reason == "reconciliation_required"
+        assert len(_goal_messages(conversation)) == 1

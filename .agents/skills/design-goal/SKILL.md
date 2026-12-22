@@ -15,7 +15,9 @@ A procedural guard can require an actual submission while leaving its correctnes
 
 ## Delegate continuation once
 
-Check the installed SDK supports the intended API. See [the runnable SDK example](../../../examples/01_standalone_sdk/63_goal_policies/main.py) for two offline policies. Prefer `run_goal(conversation, objective, evaluate=check, max_followups=...)` from `openhands.sdk.conversation.goal`. Set `send_objective=False` if the initial message was already sent. Use `run_goal_loop` only for a custom transport that owns approval checks, active revision, interruption, delivery receipts and budgets. Avoid a second retry loop around either driver.
+Check the installed SDK supports the intended API. See [the runnable SDK example](../../../examples/01_standalone_sdk/63_goal_policies/main.py) for two offline policies. Prefer `run_goal(conversation, objective, evaluate=check, max_followups=...)` from `openhands.sdk.conversation.goal`. Let Goal deliver the first message so a pending question or approval survives. Use `send_objective=False` only for work already admitted.
+
+For a custom runtime use `run_goal_loop`. Pass `conversation=conversation` when you have an SDK conversation and use `send_objective=True` to guard the first delivery. A standalone transport must enforce approval, revision and interruption checks itself. In both cases enforce aggregate budgets and return an accurate delivery receipt. Avoid a second retry loop around either driver.
 
 Inspect the exact persisted revision at a settled boundary. Return one decision.
 
@@ -29,6 +31,6 @@ When faster checks help, use `conversation.request_goal_checkpoint()` in a tool 
 
 ## Bound and test recovery
 
-Two follow-ups permit at most three attempts. Count follow-ups separately from model turns and provider retries. Keep aggregate time and spend limits across attempts and reserve enough for final checks. Use `ctx.evaluation_id` for external service deduplication. Reconcile ambiguous calls against durable receipts before retrying. Reuse the recorded result at finalization.
+Two follow-ups permit at most three attempts. Count follow-ups separately from model turns and provider retries. Keep aggregate time and spend limits across attempts and reserve enough for final checks. Use a stable `goal_id` for the same operation across process restarts. Use `ctx.evaluation_id` for external service deduplication. Reconcile ambiguous calls against durable receipts before retrying. Reuse the recorded result at finalization.
 
 Test early finish, success after a correction, final-attempt exhaustion, pending questions and approvals, blocked feedback, stale work and checker failure. Check both the decision and actual delivery. Compare old and new drivers with the same prompts, feedback, budgets and source inputs. Report independent quality, reliability, cost and any untested paths separately.

@@ -1,5 +1,6 @@
 """Tests for the /goal driver loop and command parsing."""
 
+import json
 from contextlib import closing
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -23,10 +24,8 @@ from openhands.sdk.conversation.goal import (
     goal_admission,
     run_goal,
 )
-from openhands.sdk.conversation.message_request import SendMessageRequest
 from openhands.sdk.event import (
     ActionEvent,
-    HookExecutionEvent,
     MessageEvent,
     SystemPromptEvent,
 )
@@ -251,29 +250,28 @@ def test_evaluator_cannot_change_persisted_messages():
         assert messages == [[TextContent(text="write")], [TextContent(text="done")]]
 
 
-@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize("delivery", ["blocked", "delivered", None])
 @patch("openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient")
-def test_delivery_before_remote_websocket_echo(ws, blocked):
+def test_delivery_before_remote_websocket_echo(ws, delivery):
     state = {"id": str(uuid4()), "execution_status": "idle"}
-    events = []
+    sent = []
 
     def serve(request):
         if request.url.path.endswith("/events/search"):
-            return httpx.Response(200, json={"items": events})
-        if request.url.path.endswith("/events") and request.method == "POST":
-            data = SendMessageRequest.model_validate_json(request.content)
-            receipt = MessageEvent(source="user", llm_message=data.create_message())
-            if blocked:
-                hook = HookExecutionEvent(
-                    hook_event_type="UserPromptSubmit",
-                    hook_command="deny",
-                    success=False,
-                    blocked=True,
-                    exit_code=2,
-                    message_id=receipt.id,
-                )
-                events.append(hook.model_dump(mode="json"))
-            events.append(receipt.model_dump(mode="json"))
+            return httpx.Response(200, json={"items": []})
+        if request.url.path.endswith("/goal/boundary"):
+            if delivery is None:
+                return httpx.Response(404)
+            data = json.loads(request.content)
+            reply = {"revision": "head", "generation": "initial", "start": 0}
+            if data["operation"] == "send":
+                assert data["revision"] == "head"
+                sent.append(data["feedback"])
+                reply["delivery"] = delivery
+                if delivery == "blocked":
+                    reply["reason"] = "blocked"
+            return httpx.Response(200, json=reply)
+        assert request.url.path.endswith("/conversations")
         return httpx.Response(200, json=state)
 
     workspace = RemoteWorkspace(host="http://test", working_dir="/tmp")
@@ -288,6 +286,12 @@ def test_delivery_before_remote_websocket_echo(ws, blocked):
                 visualizer=None,
             )
         ) as conversation:
-            outcome = deliver_goal_message(conversation, "fix tests")
-            assert outcome == ("blocked" if blocked else "delivered")
-            assert len(events) == 1 + int(blocked)
+            if delivery is None:
+                check = Mock(return_value=Complete())
+                result = run_goal(conversation, "write", evaluate=check)
+                assert result.reason == "unsupported_remote_goal"
+                check.assert_not_called()
+                assert not sent
+            else:
+                assert deliver_goal_message(conversation, "fix tests") == delivery
+                assert sent == ["fix tests"]

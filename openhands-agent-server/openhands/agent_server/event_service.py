@@ -29,7 +29,7 @@ from openhands.agent_server.exceptions import (
     GoalAlreadyRunning,
     ServiceInactive,
 )
-from openhands.agent_server.goal_session import GoalSession, last_goal_event
+from openhands.agent_server.goal_session import GoalRun, GoalSession, last_goal_event
 from openhands.agent_server.managed_llm_key import register_managed_llm_key_refresh
 from openhands.agent_server.models import (
     ConfirmationResponseRequest,
@@ -92,6 +92,7 @@ from openhands.sdk.event.ask_user import (
     AskUserAnswerEvent,
     PendingAsk,
     find_pending_ask_back,
+    is_from_user,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import (
@@ -351,6 +352,8 @@ class EventService:
     # Background task for a /goal loop that is running inside this conversation.
     _goal_loop_task: asyncio.Task | None = field(default=None, init=False)
     _goal_loop_outcome: GoalOutcome | None = field(default=None, init=False)
+    _starting_goal: GoalSession | None = field(default=None, init=False)
+    _goal_feedback_blocked: bool = field(default=False, init=False)
     # Monotonic clock of the last activity, used for idle eviction.
     _last_active_monotonic: float = field(default_factory=time.monotonic, init=False)
     # Monotonic clock of the last throttled streaming heartbeat.
@@ -915,6 +918,25 @@ class EventService:
     def _count_error_event(self, event: Event) -> None:
         if isinstance(event, ConversationErrorEvent):
             self._error_events_emitted += 1
+
+    def _track_goal_input(self, event: Event) -> None:
+        if isinstance(event, ConversationStateUpdateEvent) and event.key == "goal":
+            self._goal_feedback_blocked = (
+                isinstance(event.value, dict)
+                and event.value.get("delivery") == "blocked"
+            )
+        elif (
+            self._goal_feedback_blocked
+            and self._conversation
+            and is_from_user(event)
+            and event.id == self._conversation._submitted_message_id
+        ):
+            blocked = event.id in self._conversation.state.blocked_messages
+            self._conversation._on_event(
+                ConversationStateUpdateEvent(
+                    key="goal_input", value=None if blocked else event.id
+                )
+            )
 
     def _publish_error_event_sync(self, exc: BaseException) -> None:
         """Emit a ConversationErrorEvent so the UI sees the failure detail.
@@ -1555,7 +1577,11 @@ class EventService:
             plugins=self.stored.plugins,
             persistence_dir=str(self.conversations_dir),
             conversation_id=self.stored.id,
-            callbacks=[self._count_error_event, self._callback_wrapper],
+            callbacks=[
+                self._count_error_event,
+                self._callback_wrapper,
+                self._track_goal_input,
+            ],
             token_callbacks=([_token_streaming_callback] if streaming_enabled else []),
             stream_callbacks=[_publish_stream_progress],
             max_iteration_per_run=self.stored.max_iterations,
@@ -1748,7 +1774,7 @@ class EventService:
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
         approve_pending_actions: bool = False,
-        _goal: GoalSession | None = None,
+        _goal: GoalRun | None = None,
     ):
         """Run the conversation asynchronously in the background.
 
@@ -2113,6 +2139,7 @@ class EventService:
                 self._run_session_slot = await RunSlot.acquire(self._run_semaphore)
             self._pin_run_session()
             self._goal_loop_outcome = None
+            self._starting_goal = session
             self._goal_loop_task = asyncio.create_task(
                 self._run_goal_loop(session, generation)
             )
@@ -2122,27 +2149,32 @@ class EventService:
     def _release_goal_slot(self, task: asyncio.Task) -> None:
         if self._goal_loop_task is task:
             self._goal_loop_task = None
+            self._starting_goal = None
         self._unpin_run_session()
 
     async def _run_goal_loop(self, session: GoalSession, generation: int) -> None:
+        self._starting_goal = None
         task = asyncio.current_task()
         assert task is not None
 
         def current() -> bool:
             return (
                 self._goal_loop_task is task
+                and not session.stop_requested
                 and not task.cancelling()
                 and not self._closing
                 and self._explicit_interrupt_generation == generation
             )
 
+        failed_evaluation_id = None
         try:
             await self.run_state_op(session.begin, current)
             while not session.closed and current():
-                await self.run(_goal=session)
-                await self.wait_for_run_completion()
-                if not current():
-                    break
+                if session.runner is not None:
+                    await self.run(_goal=session.runner)
+                    await self.wait_for_run_completion()
+                    if not current():
+                        break
                 ctx = await self.run_state_op(session.snapshot)
                 if ctx is None or not current():
                     break
@@ -2150,7 +2182,11 @@ class EventService:
                     bind_capture(session.conversation),
                     llm_call_context_scope(session.conversation.get_llm_call_context()),
                 ):
-                    decision = await session.controller.aevaluate(ctx)
+                    try:
+                        decision = await session.controller.aevaluate(ctx)
+                    except Exception:
+                        failed_evaluation_id = ctx.evaluation_id
+                        raise
                 await self.run_state_op(session.commit, ctx, decision, current)
         except ConversationAlreadyRunning:
             logger.info("Goal superseded by another run")
@@ -2158,7 +2194,7 @@ class EventService:
             logger.exception("Goal loop failed")
         finally:
             if not self._closing and not session.closed:
-                await self.run_state_op(session.interrupt)
+                await self.run_state_op(session.interrupt, failed_evaluation_id)
             self._goal_loop_outcome = session.outcome
 
     async def stop_goal_loop(self) -> bool:
@@ -2171,7 +2207,11 @@ class EventService:
         task = self._goal_loop_task
         if task is None or task.done():
             return False
-        task.cancel()
+        # A task cancelled before its first instruction skips its finally block.
+        if self._starting_goal is not None:
+            self._starting_goal.stop_requested = True
+        elif not task.cancelling():
+            task.cancel()
         with suppress(asyncio.CancelledError):
             await task
         return True
@@ -2185,6 +2225,7 @@ class EventService:
                 if event is None:
                     return
                 stale = GoalStatus.model_validate(event.value)
+                self._goal_feedback_blocked = stale.delivery == "blocked"
             except Exception:
                 logger.warning("Could not check the last goal status", exc_info=True)
                 return
@@ -2482,10 +2523,7 @@ class EventService:
 
         # Cancel any in-progress /goal loop first so it cannot start a new run
         # while we drain the current one below.
-        if self._goal_loop_task is not None and not self._goal_loop_task.done():
-            self._goal_loop_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._goal_loop_task
+        await self.stop_goal_loop()
         self._goal_loop_task = None
 
         if self._lease_task is not None:

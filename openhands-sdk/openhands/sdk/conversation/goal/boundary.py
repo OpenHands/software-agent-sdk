@@ -1,7 +1,7 @@
 from hashlib import sha256
 from typing import Any
 
-from openhands.sdk.conversation import LocalConversation
+from openhands.sdk.conversation import LocalConversation, RemoteConversation
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.goal.policy import (
     Boundary,
@@ -9,6 +9,7 @@ from openhands.sdk.conversation.goal.policy import (
     GoalAsked,
     GoalContext,
 )
+from openhands.sdk.conversation.goal.remote import AdmitGoal, remote_boundary
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus as Execution,
     ConversationState,
@@ -57,6 +58,8 @@ def _events(conversation: BaseConversation) -> tuple[Event, ...]:
 def _revision(conversation: BaseConversation) -> object:
     if isinstance(conversation, LocalConversation):
         return conversation._goal_revision()
+    if isinstance(conversation, RemoteConversation):
+        return remote_boundary(conversation, AdmitGoal()).revision
     events = conversation.state.events
     return (
         conversation.state.execution_status,
@@ -66,6 +69,8 @@ def _revision(conversation: BaseConversation) -> object:
 
 
 def can_continue(conversation: BaseConversation) -> bool:
+    if isinstance(conversation, RemoteConversation):
+        return remote_boundary(conversation, AdmitGoal()).reason is None
     return (
         not isinstance(conversation, LocalConversation)
         or not conversation._goal_budget_exhausted()
@@ -94,19 +99,16 @@ def _pending(
 
 
 def goal_admission(conversation: BaseConversation) -> GoalAsked | str | None:
+    if isinstance(conversation, RemoteConversation):
+        return remote_boundary(conversation, AdmitGoal()).reason
     if reason := _pending(conversation, _events(conversation)):
         return reason
     return None if can_continue(conversation) else "budget_exhausted"
 
 
-def snapshot(
-    conversation: BaseConversation,
-    goal: Goal,
-    completed: int,
-    *,
-    inspect_iteration_limit: bool = False,
-    attempt: Any = None,
-) -> GoalContext | GoalAsked | str:
+def settled_branch(
+    conversation: BaseConversation, inspect_iteration_limit: bool
+) -> tuple[tuple[Event, ...], Boundary] | GoalAsked | str:
     events = _events(conversation)
     if reason := _pending(conversation, events):
         return reason
@@ -128,6 +130,21 @@ def snapshot(
         boundary = "iteration_limit"
     else:
         return status.value
+    return events, boundary
+
+
+def snapshot(
+    conversation: BaseConversation,
+    goal: Goal,
+    completed: int,
+    *,
+    inspect_iteration_limit: bool = False,
+    attempt: Any = None,
+) -> GoalContext | GoalAsked | str:
+    settled = settled_branch(conversation, inspect_iteration_limit)
+    if not isinstance(settled, tuple):
+        return settled
+    events, boundary = settled
     return goal.context(
         completed,
         events=events,
