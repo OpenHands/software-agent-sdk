@@ -849,6 +849,23 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
     def _mark_conversation_finished(state: ConversationState) -> None:
         state.transition(ConversationExecutionStatus.FINISHED, "agent finished")
 
+    @staticmethod
+    def _restore_resumed_batch(
+        state: ConversationState, actions: list[ActionEvent]
+    ) -> None:
+        """Put resumed tool calls back into the view once their results exist.
+
+        Navigation and cold load rebuild the view without tool calls that have
+        no result yet. The view then only appends the new results, so the next
+        request would carry results without their calls. Only the branch since
+        the first resumed call is read to check; a rebuild, like the one
+        navigation already did, happens only when a call is missing.
+        """
+        since = sum(1 for _ in state.walk_back(until=actions[0].id))
+        recent = {event.id for event in state.view.events[-since:]}
+        if any(action.id not in recent for action in actions):
+            state.rebuild_view()
+
     def _execute_actions(
         self,
         conversation: LocalConversation,
@@ -948,6 +965,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 len(pending_actions),
             )
             self._execute_actions(conversation, pending_actions, on_event)
+            self._restore_resumed_batch(state, pending_actions)
             return
 
         # Check if the last user message was blocked by a UserPromptSubmit hook
@@ -1176,6 +1194,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 len(pending_actions),
             )
             await self._aexecute_actions(conversation, pending_actions, on_event)
+            self._restore_resumed_batch(state, pending_actions)
             return
 
         if state.last_user_message_id is not None:
