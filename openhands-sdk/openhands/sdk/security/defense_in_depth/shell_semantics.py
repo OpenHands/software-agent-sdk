@@ -785,7 +785,9 @@ def _has_uncertain_recursive_force_flags(command: CommandSemantics) -> bool:
     ):
         if literal == _END_OF_OPTIONS:
             break
-        if literal is None or not argument_arity_is_uncertain(literal, word):
+        if literal is None:
+            return True
+        if not argument_arity_is_uncertain(literal, word):
             continue
         pathname_expands, brace_expands = _unquoted_expansion_syntax(word.text)
         brace_can_start_option, brace_flags = _leading_brace_option_flags(literal)
