@@ -84,7 +84,6 @@ class _LocalGoalRequest:
     judge_policy_id: str | None
     evaluate: Evaluate | None
     run: Callable[[], object]
-    deliver: Deliver | None
     can_run: Callable[[], bool] | None
 
     def matches(self, other: _LocalGoalRequest) -> bool:
@@ -95,7 +94,6 @@ class _LocalGoalRequest:
             and self.judge_policy_id == other.judge_policy_id
             and _same_callable(self.evaluate, other.evaluate)
             and _same_callable(self.run, other.run)
-            and _same_callable(self.deliver, other.deliver)
             and _same_callable(self.can_run, other.can_run)
         )
 
@@ -105,8 +103,6 @@ class _GoalRetry:
     records: tuple[GoalRecord, ...]
     start: int
     ctx: GoalContext | None = None
-    progress: bool = True
-    scheduled_pause: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,41 +144,7 @@ def _terminal_result(
     return result
 
 
-def deliver_goal_message(
-    conversation: BaseConversation,
-    feedback: str,
-    *,
-    allow_paused: bool = False,
-    allow_iteration_limit: bool = False,
-) -> Delivery:
-    """Deliver one attributed correction through the conversation's normal hooks."""
-    if isinstance(conversation, LocalConversation):
-        with conversation.state:
-            status = conversation.state.execution_status
-            resume = (
-                allow_paused and status == ConversationExecutionStatus.PAUSED
-            ) or (allow_iteration_limit and at_iteration_limit(conversation))
-            sent, admitted = conversation._send_goal_message(feedback, resume=resume)
-            return "superseded" if sent == "delivered" and not admitted else sent
-
-    if isinstance(conversation, RemoteConversation):
-        delivery = conversation._goal_delivery
-        if delivery is None:
-            remote = RemoteGoal(conversation, None)
-        else:
-            remote, expected = delivery
-            if expected != feedback or remote.view.delivery is not None:
-                return "superseded"
-        resume = (allow_paused and remote.view.resume_from == "paused") or (
-            allow_iteration_limit
-            and (
-                remote.view.resume_from == "iteration_limit"
-                or remote.view.boundary == "iteration_limit"
-            )
-        )
-        sent, admitted = remote.send(feedback, resume=resume)
-        return "superseded" if sent == "delivered" and not admitted else sent
-
+def _deliver(conversation: BaseConversation, feedback: str) -> Delivery:
     if goal_admission(conversation):
         return "superseded"
     start = len(conversation.state.events)
@@ -263,7 +225,6 @@ def _drive(
     judge_policy_id: str | None = None,
 ) -> GoalResult:
     records: list[GoalRecord] = []
-    scheduled_pause = False
     local = conversation if isinstance(conversation, LocalConversation) else None
     lock = local.state if local else nullcontext()
     legacy_judge = local is not None and judge_policy_id is not None
@@ -276,7 +237,6 @@ def _drive(
         judge_policy_id,
         evaluate if judge_policy_id is None else None,
         run,
-        deliver,
         can_run,
     )
     retry: _GoalRetry | None = None
@@ -296,59 +256,17 @@ def _drive(
     )
 
     def send(text: str, *, initial: bool = False) -> tuple[Delivery, bool]:
-        if deliver is None:
-            if remote:
-                return remote.send(
-                    text, resume=initial or remote.view.boundary == "iteration_limit"
-                )
-            if local:
-                resume = (
-                    initial
-                    or scheduled_pause
-                    or (inspect_iteration_limit and at_iteration_limit(local))
-                )
-                return local._send_goal_message(text, resume=resume)
-            assert conversation is not None
-            sent = deliver_goal_message(conversation, text)
-        elif remote:
-            with remote.conversation.state._lock:
-                if remote.conversation._goal_delivery is not None:
-                    return "superseded", False
-                remote.conversation._goal_delivery = (remote, text)
-            try:
-                sent = deliver(text)
-            finally:
-                with remote.conversation.state._lock:
-                    remote.conversation._goal_delivery = None
-            if remote.view.delivery == "delivered":
-                return "delivered", sent == "delivered" and remote.view.reason is None
-            if sent == "delivered":
-                return "superseded", False
-        elif local:
-            if local._goal_delivery is not None:
-                return "superseded", False
-            before = local._goal_generation()
-            first = len(local.state.events)
-            local._goal_delivery = (local._goal_revision(), text)
-            try:
-                sent = deliver(text)
-            finally:
-                local._goal_delivery = None
-            messages = [
-                event
-                for event in local.state.events[first:]
-                if isinstance(event, MessageEvent) and event.source == "user"
-            ]
-            if messages and messages[0].sender == GOAL_LOOP_SENDER:
-                expected = (messages[0].id, before[1], before[2])
-                return "delivered", (
-                    sent == "delivered"
-                    and local._goal_generation() == expected
-                    and not local._goal_waiting()
-                )
-            if sent == "delivered":
-                return "superseded", False
+        if remote:
+            return remote.send(
+                text, resume=initial or remote.view.boundary == "iteration_limit"
+            )
+        if local:
+            resume = initial or (inspect_iteration_limit and at_iteration_limit(local))
+            return local._send_goal_message(text, resume=resume)
+        if conversation is not None:
+            sent = _deliver(conversation, text)
         else:
+            assert deliver is not None
             sent = deliver(text)
         if sent not in ("delivered", "blocked", "superseded"):
             raise TypeError(
@@ -405,13 +323,9 @@ def _drive(
             with lock:
                 if not is_current(local, ctx):
                     return _interrupted("superseded", records)
-            scheduled_pause = retry.scheduled_pause
-            progress = retry.progress
             retry = None
         else:
             retry = None
-            scheduled_pause = False
-            progress = True
             if remote:
                 try:
                     with remote.conversation._goal_run(remote.view.revision):
@@ -455,7 +369,6 @@ def _drive(
                             )
                     raise
                 generation = active.expected
-                scheduled_pause = active.paused
             else:
                 attempt = run()
             with lock:
@@ -476,12 +389,10 @@ def _drive(
                         len(records),
                         attempt=attempt,
                         inspect_iteration_limit=inspect_iteration_limit,
-                        scheduled_pause=scheduled_pause,
                     )
                     if not isinstance(ctx, GoalContext):
                         return _interrupted(ctx, records)
-                    progress = made_progress(conversation, start)
-                    if not progress and not scheduled_pause:
+                    if not made_progress(conversation, start):
                         # A filtered reply can exhaust the turn without an agent event.
                         if not (
                             local
@@ -495,7 +406,9 @@ def _drive(
                         ):
                             return _interrupted("no_new_work", records)
                         ctx = replace(ctx, empty_turn=True)
-                        progress = True
+
+        if legacy_judge and local and local._goal_budget_exhausted():
+            return _interrupted("budget_exhausted", records)
 
         records.append(
             GoalRecord(ctx.evaluation_id, ctx.round, None, boundary=ctx.boundary)
@@ -523,13 +436,7 @@ def _drive(
                         local._goal_call = _LocalGoalCall(
                             request,
                             ctx._revision,
-                            _GoalRetry(
-                                tuple(records[:-1]),
-                                start,
-                                ctx,
-                                progress,
-                                scheduled_pause,
-                            ),
+                            _GoalRetry(tuple(records[:-1]), start, ctx),
                         )
             return GoalResult("error", "evaluation_error", tuple(records), error=exc)
         records[-1] = replace(records[-1], decision=decision)
@@ -552,8 +459,6 @@ def _drive(
             elif conversation is not None:
                 if not is_current(conversation, ctx):
                     return _interrupted("superseded", records)
-                if not progress and isinstance(decision, Complete):
-                    return _interrupted("no_new_work", records)
                 allowed = allowed and can_continue(conversation)
             if result := _commit(ctx, decision, records, send, allowed):
                 if claim_id and local:
@@ -573,23 +478,10 @@ def run_goal_loop(
     max_followups: int,
     goal_id: str | None = None,
     can_run: Callable[[], bool] | None = None,
-    conversation: BaseConversation | None = None,
-    send_objective: bool = False,
-    inspect_iteration_limit: bool = False,
 ) -> GoalResult:
-    """Drive a custom transport with optional SDK conversation guards."""
+    """Drive a standalone transport that owns its messages and permissions."""
     goal = Goal(objective, max_followups, uuid4().hex if goal_id is None else goal_id)
-    return _drive(
-        goal,
-        run,
-        evaluate,
-        deliver,
-        can_run,
-        conversation=conversation,
-        claim_id=goal_id is not None,
-        send_objective=send_objective,
-        inspect_iteration_limit=inspect_iteration_limit,
-    )
+    return _drive(goal, run, evaluate, deliver, can_run)
 
 
 @overload

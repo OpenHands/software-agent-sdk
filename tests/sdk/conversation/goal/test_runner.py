@@ -22,10 +22,8 @@ from openhands.sdk.conversation.goal import (
     Continue,
     GoalOutcome,
     Stop,
-    deliver_goal_message,
     goal_admission,
     run_goal,
-    run_goal_loop,
 )
 from openhands.sdk.event import (
     ActionEvent,
@@ -279,28 +277,23 @@ def test_explicit_goal_id_holds_ambiguous_run_failure(wrapper):
         assert llm.call_count == 1
 
 
-@pytest.mark.parametrize("change", ["evaluate", "run", "deliver", "can_run"])
+@pytest.mark.parametrize("change", ["evaluate", "run", "can_run"])
 def test_explicit_goal_id_rejects_replaced_callbacks(change):
     with closing(_conversation("done", "unused")) as conversation:
         check = Mock(return_value=Complete("old result"))
         new_callback = Mock(return_value=Stop("changed"))
 
-        def deliver(text):
-            return deliver_goal_message(conversation, text)
-
         def can_run():
             return True
 
         def invoke(replaced):
-            return run_goal_loop(
+            return run_goal(
+                conversation,
                 "write",
-                conversation=conversation,
                 goal_id="submission",
-                send_objective=True,
                 max_followups=0,
                 run=new_callback if replaced and change == "run" else conversation.run,
                 evaluate=new_callback if replaced and change == "evaluate" else check,
-                deliver=new_callback if replaced and change == "deliver" else deliver,
                 can_run=new_callback if replaced and change == "can_run" else can_run,
             )
 
@@ -504,20 +497,32 @@ def test_delivery_before_remote_websocket_echo(ws, delivery):
                 visualizer=None,
             )
         ) as conversation:
-            if delivery is None:
-                check = Mock(return_value=Complete())
-                result = run_goal(conversation, "write", evaluate=check)
-                assert result.reason == "unsupported_remote_goal"
-                check.assert_not_called()
-                assert not sent
-            else:
-                assert deliver_goal_message(conversation, "fix tests") == delivery
-                assert sent == ["fix tests"]
+            check = Mock(return_value=Complete())
+            run = Mock()
+            result = run_goal(
+                conversation,
+                "write",
+                evaluate=check,
+                run=run,
+                can_run=lambda: not sent,
+            )
+            reason = {
+                None: "unsupported_remote_goal",
+                "blocked": "blocked",
+                "delivered": "budget_exhausted",
+            }[delivery]
+            assert result.reason == reason
+            assert result.status == (
+                "capped" if delivery == "delivered" else "interrupted"
+            )
+            check.assert_not_called()
+            run.assert_not_called()
+            assert sent == ([] if delivery is None else ["write"])
 
 
-@pytest.mark.parametrize("replace_task", [False, True])
+@pytest.mark.parametrize("replace_task", [None, "before_delivery", "after_delivery"])
 @patch("openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient")
-def test_custom_remote_delivery_uses_checked_revision_across_threads(ws, replace_task):
+def test_remote_goal_uses_checked_revision_and_delivery_receipt(ws, replace_task):
     head = "initial"
     events = []
     sent = []
@@ -534,12 +539,18 @@ def test_custom_remote_delivery_uses_checked_revision_across_threads(ws, replace
         data = json.loads(request.content)
         reply = {}
         if data["operation"] == "send":
+            correction = data["feedback"] == "fix"
+            if correction and replace_task == "before_delivery":
+                head = "other task"
             if data["revision"] != head:
                 reply["reason"] = "superseded"
             else:
                 sent.append(data["feedback"])
                 head = data["feedback"]
                 reply["delivery"] = "delivered"
+                if correction and replace_task == "after_delivery":
+                    reply["reason"] = "superseded"
+                    head = "other task"
         elif data["operation"] == "run":
             assert data["revision"] == head
             message = Message(role="assistant", content=[TextContent(text="draft")])
@@ -552,12 +563,6 @@ def test_custom_remote_delivery_uses_checked_revision_across_threads(ws, replace
             reply.update(boundary="finished", event_ids=[head])
         reply.update(revision=head, generation=head, start=len(events))
         return httpx.Response(200, json=reply)
-
-    def deliver(text):
-        nonlocal head
-        if text == "fix" and replace_task:
-            head = "other task"
-        return pool.submit(deliver_goal_message, conversation, text).result(timeout=3)
 
     workspace = RemoteWorkspace(host="http://test", working_dir="/tmp")
     with (
@@ -575,17 +580,23 @@ def test_custom_remote_delivery_uses_checked_revision_across_threads(ws, replace
             )
         ) as conversation:
             check = Mock(side_effect=[Continue("fix"), Complete()])
-            result = run_goal_loop(
+            result = run_goal(
+                conversation,
                 "task",
-                conversation=conversation,
-                send_objective=True,
-                run=lambda: conversation.run(blocking=False),
+                run=lambda: pool.submit(conversation.run, blocking=False).result(
+                    timeout=3
+                ),
                 evaluate=check,
-                deliver=deliver,
                 max_followups=1,
             )
             assert result.status == ("interrupted" if replace_task else "complete")
-            assert sent == (["task"] if replace_task else ["task", "fix"])
+            delivered = replace_task != "before_delivery"
+            assert result.followups == int(delivered)
+            assert result.records[0].delivery == (
+                "delivered" if delivered else "superseded"
+            )
+            assert sent == (["task", "fix"] if delivered else ["task"])
+            assert len(events) == check.call_count == (1 if replace_task else 2)
             assert check.call_args.args[0].events[-1].id == events[-1]["id"]
 
 

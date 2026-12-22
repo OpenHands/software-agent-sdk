@@ -1,7 +1,7 @@
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 
 import pytest
 
@@ -12,9 +12,7 @@ from openhands.sdk.conversation.goal import (
     Continue,
     GoalContext,
     GoalResult,
-    deliver_goal_message,
     run_goal,
-    run_goal_loop,
 )
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
 from openhands.sdk.event import (
@@ -264,7 +262,7 @@ def test_concurrent_change_supersedes_decision(tmp_path, change, decision):
         assert len(_goal_messages(conversation)) == 1
 
 
-@pytest.mark.parametrize("when", ["before_delivery", "before_run", "worker", "custom"])
+@pytest.mark.parametrize("when", ["before_delivery", "before_run", "worker"])
 def test_goal_never_implicitly_confirms_pending_action(tmp_path, when):
     action = think_call("requires-approval")
 
@@ -272,7 +270,7 @@ def test_goal_never_implicitly_confirms_pending_action(tmp_path, when):
         if when != "before_delivery":
             with conversation.state:
                 conversation._on_event(action)
-        if when in ("worker", "custom"):
+        if when == "worker":
             with ThreadPoolExecutor(max_workers=1) as pool:
                 pool.submit(conversation.run).result(timeout=5)
         else:
@@ -281,24 +279,13 @@ def test_goal_never_implicitly_confirms_pending_action(tmp_path, when):
     with _conversation(tmp_path, _text("unused")) as conversation:
         if when == "before_delivery":
             park_batch(conversation, action)
-        if when == "custom":
-            result = run_goal_loop(
-                "task",
-                conversation=conversation,
-                send_objective=True,
-                deliver=lambda text: deliver_goal_message(conversation, text),
-                evaluate=lambda _: Complete(),
-                max_followups=1,
-                run=run,
-            )
-        else:
-            result = run_goal(
-                conversation,
-                "task",
-                evaluate=lambda _: Complete(),
-                max_followups=1,
-                run=run,
-            )
+        result = run_goal(
+            conversation,
+            "task",
+            evaluate=lambda _: Complete(),
+            max_followups=1,
+            run=run,
+        )
         assert isinstance(result, GoalResult)
         assert result.status == "interrupted" and not result.records
         assert [e.id for e in conversation.state.waiting_actions()] == [action.id]
@@ -426,11 +413,8 @@ def test_internal_critic_nudge_does_not_skip_requested_checkpoint(
         assert conversation.agent.llm.call_count == 1
 
 
-@pytest.mark.parametrize("custom", [False, True])
 @pytest.mark.parametrize("allow_more", [False, True])
-def test_final_inspection_needs_separate_allowance_to_extend(
-    tmp_path, allow_more, custom
-):
+def test_final_inspection_needs_separate_allowance_to_extend(tmp_path, allow_more):
     def evaluate(ctx):
         return Continue("correct") if ctx.round == 1 else Complete()
 
@@ -441,55 +425,40 @@ def test_final_inspection_needs_separate_allowance_to_extend(
         def can_run() -> bool:
             return True
 
-        if custom:
-            result = run_goal_loop(
-                "task",
-                conversation=conversation,
-                send_objective=True,
-                run=conversation.run,
-                evaluate=evaluate,
-                deliver=lambda text: deliver_goal_message(
-                    conversation, text, allow_iteration_limit=True
-                ),
-                max_followups=1,
-                inspect_iteration_limit=True,
-                can_run=can_run if allow_more else None,
-            )
-        else:
-            result = run_goal(
-                conversation,
-                "task",
-                evaluate=evaluate,
-                max_followups=1,
-                inspect_iteration_limit=True,
-                can_run=can_run if allow_more else None,
-            )
+        result = run_goal(
+            conversation,
+            "task",
+            evaluate=evaluate,
+            max_followups=1,
+            inspect_iteration_limit=True,
+            can_run=can_run if allow_more else None,
+        )
         assert result.status == ("complete" if allow_more else "capped")
         assert result.followups == int(allow_more)
         assert len(_goal_messages(conversation)) == 1 + int(allow_more)
 
 
 @pytest.mark.parametrize("decision", [Complete("old"), Continue("retry")])
-def test_custom_transport_drops_stale_result(tmp_path, decision):
+def test_goal_with_existing_objective_drops_stale_result(tmp_path, decision):
     def inspect(ctx):
         conversation.send_message("supersede")
         return decision
 
     with _conversation(tmp_path, _text("draft")) as conversation:
         conversation.send_message("task")
-        outcome = run_goal_loop(
+        outcome = run_goal(
+            conversation,
             "task",
-            conversation=conversation,
-            run=conversation.run,
+            send_objective=False,
             evaluate=inspect,
-            deliver=lambda _: pytest.fail("stale continuation"),
             max_followups=1,
         )
         assert outcome.status == "interrupted"
         assert outcome.value is None and outcome.followups == 0
+        assert not _goal_messages(conversation)
 
 
-def test_custom_transport_claims_explicit_local_goal_id(tmp_path):
+def test_goal_id_matches_bound_evaluator_method(tmp_path):
     with _conversation(tmp_path, _text("done"), _text("again")) as conversation:
         value = object()
 
@@ -497,20 +466,15 @@ def test_custom_transport_claims_explicit_local_goal_id(tmp_path):
             def evaluate(self, _):
                 return Complete(value)
 
-            def deliver(self, text):
-                return deliver_goal_message(conversation, text)
-
         policy = Policy()
 
         def execute():
-            return run_goal_loop(
+            return run_goal(
+                conversation,
                 "task",
-                conversation=conversation,
                 goal_id="attempt",
-                send_objective=True,
                 run=conversation.run,
                 evaluate=policy.evaluate,
-                deliver=policy.deliver,
                 max_followups=0,
             )
 
@@ -521,7 +485,7 @@ def test_custom_transport_claims_explicit_local_goal_id(tmp_path):
 
 
 @pytest.mark.parametrize("change", ["navigate", "user", "pause", "no_work"])
-def test_custom_transport_requires_new_work_on_original_branch(tmp_path, change):
+def test_goal_run_requires_new_work_on_original_branch(tmp_path, change):
     def run() -> None:
         if change == "no_work":
             return
@@ -535,13 +499,11 @@ def test_custom_transport_requires_new_work_on_original_branch(tmp_path, change)
         conversation.run()
 
     with _conversation(tmp_path, _text("unused")) as conversation:
-        result = run_goal_loop(
+        result = run_goal(
+            conversation,
             "task",
-            conversation=conversation,
-            send_objective=True,
             run=run,
             evaluate=lambda _: pytest.fail("unrelated task"),
-            deliver=lambda text: deliver_goal_message(conversation, text),
             max_followups=1,
         )
         assert result.status == "interrupted" and not result.records
@@ -549,97 +511,38 @@ def test_custom_transport_requires_new_work_on_original_branch(tmp_path, change)
         assert conversation.agent.llm.call_count == 0
 
 
-@pytest.mark.parametrize("custom", [False, True])
-@pytest.mark.parametrize("correct", [False, True])
-def test_scheduled_pause_before_first_model_turn_cannot_complete(
-    tmp_path, correct, custom
-):
-    def run():
-        if len(_goal_messages(conversation)) == 1:
-            assert conversation.pause_for_goal()
-        conversation.run()
+def test_prompt_hook_callback_can_supersede_correction(tmp_path):
+    correcting = False
 
-    def check(ctx):
-        assert ctx.events
-        if ctx.round == 1:
-            assert ctx.boundary == "checkpoint"
-            if correct:
-                return Continue("submit the final report")
-        return Complete("accepted")
-
-    with _conversation(tmp_path, _text("report")) as conversation:
-        assert not conversation.pause_for_goal()
-        if custom:
-            result = run_goal_loop(
-                "task",
-                conversation=conversation,
-                send_objective=True,
-                run=run,
-                evaluate=check,
-                deliver=lambda text: deliver_goal_message(
-                    conversation, text, allow_paused=True
-                ),
-                max_followups=1,
-            )
-        else:
-            result = run_goal(
-                conversation, "task", run=run, evaluate=check, max_followups=1
-            )
-        assert result.status == ("complete" if correct else "interrupted")
-        assert result.value == ("accepted" if correct else None)
-        assert isinstance(conversation.agent.llm, TestLLM)
-        assert conversation.agent.llm.call_count == int(correct)
-        assert conversation.send_goal_reminder("late") == "superseded"
-
-
-@pytest.mark.parametrize("change", ["user", "pause", "navigate", None])
-def test_scheduled_reminder_cannot_override_new_input(tmp_path, change):
-    def run():
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            assert pool.submit(conversation.pause_for_goal).result(timeout=3)
-        if change == "user":
+    def intervene(event):
+        nonlocal correcting
+        if correcting and isinstance(event, HookExecutionEvent):
+            correcting = False
             conversation.send_message("other")
-        elif change == "pause":
-            conversation.pause()
-        elif change == "navigate":
-            conversation.navigate_to(None)
-        sent = conversation.send_goal_reminder("wrap up")
-        assert sent == ("superseded" if change else "delivered")
-        conversation.run()
 
-    with _conversation(tmp_path, _text("done")) as conversation:
+    def evaluate(_):
+        nonlocal correcting
+        correcting = True
+        return Continue("fix")
+
+    hook = _hook("UserPromptSubmit", "print('{}')")
+    with _conversation(
+        tmp_path,
+        _text("draft"),
+        _text("unused"),
+        hook_config=hook,
+        callbacks=[intervene],
+    ) as conversation:
         result = run_goal(
-            conversation, "task", run=run, evaluate=lambda ctx: Complete(ctx.boundary)
-        )
-        assert result.status == ("interrupted" if change else "complete")
-        assert result.value == (None if change else "finished")
-        assert isinstance(conversation.agent.llm, TestLLM)
-        assert conversation.agent.llm.call_count == int(change is None)
-
-
-@pytest.mark.parametrize("before", [False, True])
-def test_custom_delivery_cannot_accept_replacement_input(tmp_path, before):
-    def deliver(text):
-        if before and text == "fix":
-            conversation.send_message("other")
-        sent = deliver_goal_message(conversation, text)
-        if not before and text == "fix":
-            conversation.send_message("other")
-        return sent
-
-    with _conversation(tmp_path, _text("draft"), _text("unused")) as conversation:
-        result = run_goal_loop(
+            conversation,
             "task",
-            conversation=conversation,
-            send_objective=True,
-            run=conversation.run,
-            evaluate=lambda _: Continue("fix"),
-            deliver=deliver,
+            evaluate=evaluate,
             max_followups=1,
         )
-        assert result.status == "interrupted" and result.followups == int(not before)
-        assert result.records[0].delivery == ("superseded" if before else "delivered")
-        assert len(_goal_messages(conversation)) == (1 if before else 2)
+        assert result.status == "interrupted" and result.followups == 0
+        assert result.records[0].delivery == "superseded"
+        assert len(_goal_messages(conversation)) == 1
+        assert not correcting
         assert isinstance(conversation.agent.llm, TestLLM)
         assert conversation.agent.llm.call_count == 1
 
@@ -647,14 +550,13 @@ def test_custom_delivery_cannot_accept_replacement_input(tmp_path, before):
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("external", [None, "pause", "user"])
-def test_scheduled_pause_settles_parallel_workers(
+def test_checkpoint_settles_parallel_workers(
     tmp_path, monkeypatch, asynchronous, external
 ):
-    requests = []
     original = ThinkExecutor.__call__
 
     def request(self, action, conversation: LocalConversation):
-        requests.append((conversation.state.owned(), conversation.pause_for_goal()))
+        conversation.request_goal_checkpoint()
         if external == "pause":
             conversation.pause()
         elif external == "user":
@@ -667,7 +569,7 @@ def test_scheduled_pause_settles_parallel_workers(
 
     monkeypatch.setattr(ThinkExecutor, "__call__", request)
     with _conversation(
-        tmp_path, _batch(think_call("a"), think_call("b")), concurrency=2
+        tmp_path, _batch(think_call("a"), think_call("b")), _text("done"), concurrency=2
     ) as conversation:
         result = run_goal(
             conversation,
@@ -675,24 +577,27 @@ def test_scheduled_pause_settles_parallel_workers(
             evaluate=check,
             run=(lambda: asyncio.run(conversation.arun())) if asynchronous else None,
         )
-        assert requests == [(False, True)] * 2
         if external:
             assert result.status == "interrupted" and not result.records
         else:
             assert result.status == "complete" and result.value == ("checkpoint", 2)
+        assert isinstance(conversation.agent.llm, TestLLM)
+        assert conversation.agent.llm.call_count == (2 if external == "user" else 1)
 
 
 @pytest.mark.parametrize("interrupt", [True, False])
-def test_late_worker_cannot_claim_cancelled_goal(tmp_path, monkeypatch, interrupt):
+def test_late_worker_checkpoint_cannot_complete_cancelled_goal(
+    tmp_path, monkeypatch, interrupt
+):
     entered, release, returned = (threading.Event() for _ in range(3))
-    accepted = []
     original = ThinkExecutor.__call__
 
     def request(self, action, conversation: LocalConversation):
-        accepted.append(conversation.pause_for_goal())
+        conversation.request_goal_checkpoint()
         entered.set()
         release.wait(timeout=5)
-        accepted.append(conversation.pause_for_goal())
+        with suppress(RuntimeError):
+            conversation.request_goal_checkpoint()
         returned.set()
         return original(self, action, conversation)
 
@@ -717,7 +622,6 @@ def test_late_worker_cannot_claim_cancelled_goal(tmp_path, monkeypatch, interrup
             run=lambda: asyncio.run(drive()),
             evaluate=lambda _: pytest.fail("cancelled goal"),
         )
-        assert accepted == [True, False]
         assert result.status == "interrupted" and not result.records
 
 

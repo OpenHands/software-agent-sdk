@@ -162,8 +162,10 @@ def test_judge_identity_ignores_nested_credentials_and_key_order():
 
 
 @pytest.mark.parametrize("routed", [False, True])
-@pytest.mark.parametrize("cap", [False, True])
-def test_separate_judge_usage_counts_towards_budget(tmp_path, monkeypatch, routed, cap):
+@pytest.mark.parametrize("budget", [None, 0.015, 0.01])
+def test_separate_judge_usage_counts_towards_budget(
+    tmp_path, monkeypatch, routed, budget
+):
     incomplete = '{"score":0.2,"complete":false,"missing":"retry"}'
     done = '{"score":1,"complete":true,"missing":""}'
     responses = iter(("draft", incomplete, "fixed", done))
@@ -200,17 +202,22 @@ def test_separate_judge_usage_counts_towards_budget(tmp_path, monkeypatch, route
                 agent=Agent(llm=llm, tools=[]),
                 workspace=tmp_path,
                 visualizer=None,
-                max_budget_per_run=0.015 if cap else None,
+                max_budget_per_run=budget,
                 persistence_dir=tmp_path / "state",
                 conversation_id=conversation_id,
             )
         )
 
     with session() as conversation:
+        if budget == 0.01:
+            with pytest.raises(RuntimeError, match="budget_exhausted"):
+                run_goal(conversation, "task", policy, max_iterations=2)
+            assert judge.metrics.accumulated_cost == 0
+            return
         outcome = run_goal(conversation, "task", policy, max_iterations=2)
         assert isinstance(outcome, GoalOutcome)
-        assert outcome.status == ("capped" if cap else "complete")
-        count = 1 if cap else 2
+        assert outcome.status == ("capped" if budget else "complete")
+        count = 1 if budget else 2
         assert outcome.iterations == count
         combined = conversation.state.stats.get_combined_metrics()
         assert combined.accumulated_cost == pytest.approx(count * 0.02)

@@ -144,8 +144,6 @@ def goal_admission(conversation: BaseConversation) -> GoalAsked | str | None:
 def settled_branch(
     conversation: BaseConversation,
     inspect_iteration_limit: bool,
-    *,
-    scheduled_pause: bool = False,
 ) -> tuple[tuple[Event, ...], Boundary] | GoalAsked | str:
     events = _events(conversation)
     if reason := _pending(conversation, events):
@@ -160,8 +158,6 @@ def settled_branch(
         boundary = "checkpoint" if checkpoint else "finished"
     elif status == Execution.STUCK:
         boundary = "stuck"
-    elif scheduled_pause and status == Execution.PAUSED:
-        boundary = "checkpoint"
     elif inspect_iteration_limit and at_iteration_limit(conversation):
         boundary = "iteration_limit"
     else:
@@ -175,12 +171,9 @@ def snapshot(
     completed: int,
     *,
     inspect_iteration_limit: bool = False,
-    scheduled_pause: bool = False,
     attempt: Any = None,
 ) -> GoalContext | GoalAsked | str:
-    settled = settled_branch(
-        conversation, inspect_iteration_limit, scheduled_pause=scheduled_pause
-    )
+    settled = settled_branch(conversation, inspect_iteration_limit)
     if not isinstance(settled, tuple):
         return settled
     events, boundary = settled

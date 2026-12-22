@@ -22,7 +22,6 @@ from openhands.sdk.conversation.goal.policy import (
     Stop,
 )
 from openhands.sdk.conversation.goal.runner import (
-    deliver_goal_message,
     run_goal,
     run_goal_loop,
 )
@@ -46,7 +45,6 @@ __all__ = [
     "GoalStep",
     "GoalVerdict",
     "Stop",
-    "deliver_goal_message",
     "goal_admission",
     "judge_goal",
     "run_goal",

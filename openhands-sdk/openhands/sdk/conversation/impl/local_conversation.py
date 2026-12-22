@@ -190,12 +190,7 @@ type _GoalSubmissionCallback = Callable[
 class _GoalRun:
     expected: _GoalGeneration
     on_start: Callable[[], bool] | None
-    paused: bool = False
-    pause_pending: bool = False
     checkpoint_requested: threading.Event = field(default_factory=threading.Event)
-
-    def request_pause(self) -> None:
-        self.pause_pending = True
 
 
 ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
@@ -472,7 +467,6 @@ class LocalConversation(BaseConversation):
         self._goal_epoch = 0
         self._active_goal: _GoalRun | None = None
         self._goal_call: _LocalGoalCall | None = None
-        self._goal_delivery: tuple[tuple[object, ...], str] | None = None
         self._goal_checkpoint = False
         self._step_holds_state_lock = False
         # Messages sent while a step holds the state lock, saved when it ends.
@@ -1076,8 +1070,7 @@ class LocalConversation(BaseConversation):
             return False
         goal = self._active_goal
         if goal and (
-            goal.paused
-            or goal.expected != self._goal_generation()
+            goal.expected != self._goal_generation()
             or self._goal_waiting()
             or (goal.on_start is not None and not goal.on_start())
         ):
@@ -2790,22 +2783,10 @@ class LocalConversation(BaseConversation):
         """Pause now if a pause was requested while the step held the lock."""
         with self._inbox_lock:
             pending, self._pause_pending = self._pause_pending, False
-            goal = self._active_goal
-            if goal is not None and goal.pause_pending:
-                goal.pause_pending = False
-            else:
-                goal = None
-        if pending or goal is not None:
+        if pending:
             with self._state:
-                if (
-                    not pending
-                    and goal is not None
-                    and goal.expected == self._goal_generation()
-                ):
-                    self._pause_for_goal(goal)
-                else:
-                    self._pause_requests += 1
-                    self._pause_now()
+                self._pause_requests += 1
+                self._pause_now()
 
     def _pause_now(self) -> None:
         if self._state.execution_status in (
@@ -2849,77 +2830,14 @@ class LocalConversation(BaseConversation):
             with self._state:
                 self._active_goal = None
 
-    def pause_for_goal(self) -> bool:
-        """Request a scheduled checkpoint during the current Goal attempt."""
-        goal = self._active_goal
-        if goal is None:
-            return False
-        if self._park_or_lock_state(goal.request_pause):
-            return True
-        try:
-            return self._pause_for_goal(goal)
-        finally:
-            self._state.release()
-
-    def _pause_for_goal(self, goal: _GoalRun) -> bool:
-        with self._state:
-            if (
-                self._active_goal is not goal
-                or goal.expected != self._goal_generation()
-            ):
-                return False
-            if self._state.execution_status == ConversationExecutionStatus.PAUSED:
-                return goal.paused
-            if self._state.execution_status not in (
-                ConversationExecutionStatus.IDLE,
-                ConversationExecutionStatus.RUNNING,
-            ):
-                return False
-            message, pauses, branch = goal.expected
-            self.pause()
-            if self._goal_generation() != (message, pauses + 1, branch):
-                return False
-            goal.expected = (message, pauses + 1, branch)
-            goal.paused = True
-            return True
-
-    def send_goal_reminder(
-        self, text: str
-    ) -> Literal["delivered", "blocked", "superseded"]:
-        """Send a harness reminder during a run or after its scheduled pause."""
-        with self._state:
-            goal = self._active_goal
-            if (
-                goal is None
-                or goal.expected != self._goal_generation()
-                or (
-                    not goal.paused
-                    and self._state.execution_status
-                    != ConversationExecutionStatus.RUNNING
-                )
-            ):
-                return "superseded"
-            sent, admitted = self._send_goal_message(
-                text, resume=goal.paused, running=True
-            )
-            if not admitted:
-                return "superseded" if sent == "delivered" else sent
-            goal.expected = self._goal_generation()
-            goal.paused = False
-            return sent
-
-    def _goal_waiting(self, *, running: bool = False) -> bool:
+    def _goal_waiting(self) -> bool:
         with self._state:
             return (
                 self._goal_interrupted()
                 or self._goal_budget_exhausted()
-                or (
-                    not running
-                    and self._state.execution_status
-                    == ConversationExecutionStatus.RUNNING
-                )
                 or self._state.execution_status
                 in (
+                    ConversationExecutionStatus.RUNNING,
                     ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
                     ConversationExecutionStatus.DELETING,
                 )
@@ -2971,19 +2889,13 @@ class LocalConversation(BaseConversation):
         *,
         is_current: Callable[[], bool] | None = None,
         resume: bool = False,
-        running: bool = False,
     ) -> tuple[Literal["delivered", "blocked", "superseded"], bool]:
         with self._state:
-            if self._goal_delivery is not None and self._goal_delivery != (
-                self._goal_revision(),
-                text,
-            ):
-                return "superseded", False
             generation = self._goal_generation()
             self._ensure_agent_ready()
             if (
                 generation != self._goal_generation()
-                or self._goal_waiting(running=running)
+                or self._goal_waiting()
                 or (
                     not resume
                     and self._state.execution_status
@@ -3015,7 +2927,7 @@ class LocalConversation(BaseConversation):
             expected = (sent.id, generation[1], generation[2])
             return "delivered", (
                 self._goal_generation() == expected
-                and not self._goal_waiting(running=running)
+                and not self._goal_waiting()
                 and (is_current is None or is_current())
             )
 
