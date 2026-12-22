@@ -3000,6 +3000,9 @@ class ConversationService:
             agent=launched.agent if launched is not None else None,
             initial_max_budget_per_run=max_budget_per_run,
             cipher=self._cipher_for(stored.id),
+            profile_store_dir=(
+                self.stores.llm_profiles.base_dir if self.stores is not None else None
+            ),
             mcp_tool_provider=self.mcp_tool_provider,
             credential_bindings=credential_bindings,
             owner_instance_id=self.owner_instance_id,

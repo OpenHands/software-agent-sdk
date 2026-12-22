@@ -153,7 +153,9 @@ from openhands.sdk.llm.chat_replay import (
 )
 from openhands.sdk.llm.exceptions import (
     LLMContextWindowTooSmallError,
+    LLMError,
     LLMNoResponseError,
+    LLMServiceUnavailableError,
     is_prompt_cache_too_small,
     looks_like_auth_error,
     map_provider_exception,
@@ -712,11 +714,14 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     fallback_strategy: FallbackStrategy | None = Field(
         default=None,
         description=(
-            "Optional fallback strategy for trying alternate LLMs on transient "
-            "failure. Construct with FallbackStrategy(fallback_llms=[...])."
-            "Excluded from serialization; must be reconfigured after load."
+            "Optional ordered fallback chain of LLM profile names for retryable "
+            "transient provider failures after per-call retries. Construct with "
+            "FallbackStrategy(fallback_llms=[...])."
         ),
-        exclude=True,
+        json_schema_extra=field_meta(
+            SettingProminence.MAJOR,
+            label="Fallback LLM profiles",
+        ),
     )
 
     # =========================================================================
@@ -1144,6 +1149,57 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         self._session = LLMSession(self)
         self._registry_session = None
 
+    def _fallback_exhausted_error(
+        self, original_error: Exception, mapped_error: Exception
+    ) -> Exception:
+        """Build a safe, clearly retryable error for a failed fallback chain."""
+        total = (
+            len(self.fallback_strategy.fallback_llms)
+            if self.fallback_strategy is not None
+            else 0
+        )
+        message = (
+            "Transient provider failure: retries and "
+            f"{total} configured fallback(s) were exhausted for primary model "
+            f"'{self.model}'; no fallback model succeeded "
+            f"(primary error type: {type(original_error).__name__})."
+        )
+        error_cls: type[Exception] = (
+            type(mapped_error)
+            if isinstance(mapped_error, LLMError)
+            else LLMServiceUnavailableError
+        )
+        try:
+            return error_cls(message)
+        except TypeError:
+            return LLMServiceUnavailableError(message)
+
+    @staticmethod
+    def _emit_pending_fallback_events(
+        callback: Callable[[Any], None] | None, events: list[Any]
+    ) -> None:
+        if callback is None:
+            return
+        for event in events:
+            try:
+                callback(event)
+            except Exception:
+                logger.warning("Failed to emit LLM fallback event", exc_info=True)
+
+    def _log_fallback_exhausted(self, original_error: Exception) -> None:
+        total = (
+            len(self.fallback_strategy.fallback_llms)
+            if self.fallback_strategy is not None
+            else 0
+        )
+        logger.error(
+            "[Fallback Strategy] Exhausted per-call retries and %d configured "
+            "fallback(s) for primary model %s (%s); raising terminal error",
+            total,
+            self.model,
+            type(original_error).__name__,
+        )
+
     def _handle_error(
         self,
         error: Exception,
@@ -1160,18 +1216,32 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         if session is None:
             session = self.session
         session.telemetry.on_error(error)
-        if self.fallback_strategy and self.fallback_strategy.should_fallback(error):
+        context = resolve_llm_call_context(call_context)
+        mapped = map_provider_exception(error)
+        if mapped is not error:
+            # Preserve the provider cause chain before eligibility checks so
+            # quota/auth classifiers can inspect the original error.
+            mapped.__cause__ = error
+        effective_error = mapped if mapped is not error else error
+        if (
+            self.fallback_strategy
+            and self.fallback_strategy.fallback_llms
+            and self.fallback_strategy.should_fallback(effective_error)
+        ):
             result = self.fallback_strategy.try_fallback(
                 primary_model=self.model,
-                primary_error=error,
+                primary_error=effective_error,
                 primary_metrics=session.metrics,
                 call_fn=fallback_call_fn,
                 primary=self,
-                cipher=resolve_llm_call_context(call_context).cipher,
+                cipher=context.cipher,
+                profile_store=context.profile_store,
+                on_event=context.event_callback,
             )
             if result is not None:
                 return result
-        mapped = map_provider_exception(error)
+            self._log_fallback_exhausted(error)
+            raise self._fallback_exhausted_error(error, mapped) from error
         if mapped is not error:
             raise mapped from error
         raise
@@ -1193,19 +1263,41 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         if session is None:
             session = self.session
         session.telemetry.on_error(error)
-        if self.fallback_strategy and self.fallback_strategy.should_fallback(error):
-            result = await asyncio.to_thread(
-                self.fallback_strategy.try_fallback,
-                self.model,
-                error,
-                session.metrics,
-                fallback_call_fn,
-                primary=self,
-                cipher=resolve_llm_call_context(call_context).cipher,
-            )
+        context = resolve_llm_call_context(call_context)
+        mapped = map_provider_exception(error)
+        if mapped is not error:
+            # Preserve the provider cause chain before eligibility checks so
+            # quota/auth classifiers can inspect the original error.
+            mapped.__cause__ = error
+        effective_error = mapped if mapped is not error else error
+        if (
+            self.fallback_strategy
+            and self.fallback_strategy.fallback_llms
+            and self.fallback_strategy.should_fallback(effective_error)
+        ):
+            pending_events: list[Any] = []
+            try:
+                result = await asyncio.to_thread(
+                    self.fallback_strategy.try_fallback,
+                    self.model,
+                    effective_error,
+                    session.metrics,
+                    fallback_call_fn,
+                    primary=self,
+                    cipher=context.cipher,
+                    profile_store=context.profile_store,
+                    on_event=pending_events.append,
+                )
+            except Exception:
+                self._emit_pending_fallback_events(
+                    context.event_callback, pending_events
+                )
+                raise
+            self._emit_pending_fallback_events(context.event_callback, pending_events)
             if result is not None:
                 return result
-        mapped = map_provider_exception(error)
+            self._log_fallback_exhausted(error)
+            raise self._fallback_exhausted_error(error, mapped) from error
         if mapped is not error:
             raise mapped from error
         raise

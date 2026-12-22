@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -17,6 +17,7 @@ from openhands.sdk.logger import get_logger
 
 
 if TYPE_CHECKING:
+    from openhands.sdk.llm.llm_profile_store import LLMProfileStore
     from openhands.sdk.llm.llm_session import LLMSession
     from openhands.sdk.llm.utils.litellm_provider import LLMProvider
     from openhands.sdk.utils.cipher import Cipher
@@ -50,6 +51,16 @@ class LLMCallContext:
     # loads with it, so the cipher follows the call instead of living on an
     # ``LLM`` that several conversations may share.
     cipher: Cipher | None = field(default=None, compare=False, repr=False)
+    # The conversation's profile store, so a fallback chain configured by
+    # profile name resolves in the same store as the primary profile.
+    profile_store: LLMProfileStore | None = field(
+        default=None, compare=False, repr=False
+    )
+    # Callback that records SDK-originated observability events (such as LLM
+    # fallback attempts) in the owning conversation's event stream.
+    event_callback: Callable[[Any], None] | None = field(
+        default=None, compare=False, repr=False
+    )
 
     root_session_id: str | None = None
     tags: tuple[tuple[str, str], ...] = field(default=(), repr=False)
@@ -78,6 +89,8 @@ class LLMCallContext:
             root_session_id=self.root_session_id or conversation_id,
             sessions=sessions,
             cipher=cipher if cipher is not None else self.cipher,
+            profile_store=self.profile_store,
+            event_callback=None,
         )
 
 

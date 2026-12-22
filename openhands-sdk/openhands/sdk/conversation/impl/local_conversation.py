@@ -8,6 +8,7 @@ import threading
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import replace
 from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
@@ -712,8 +713,27 @@ class LocalConversation(BaseConversation):
 
         # Agent initialization is deferred to _ensure_agent_ready() for lazy loading
         # This ensures plugins are loaded before agent initialization
-        self._profile_store = LLMProfileStore(profile_store_dir, cipher=cipher)
+        effective_profile_store_dir = profile_store_dir
+        if (
+            effective_profile_store_dir is None
+            and _parent_llm_call_context is not None
+            and _parent_llm_call_context.profile_store is not None
+        ):
+            effective_profile_store_dir = (
+                _parent_llm_call_context.profile_store.base_dir
+            )
+        self._profile_store = LLMProfileStore(
+            effective_profile_store_dir, cipher=cipher
+        )
         self._cipher = cipher
+        # LLM calls in this conversation resolve configured fallback profiles
+        # from this conversation's store and record fallback observability in
+        # its event stream.
+        self._llm_call_context = replace(
+            self._llm_call_context,
+            profile_store=self._profile_store,
+            event_callback=self._on_event_with_state_lock,
+        )
 
         # Seed agent_context.secrets into the registry for every agent (regular
         # and ACP), covering callers that skip create_request() — canvas /
@@ -1181,6 +1201,7 @@ class LocalConversation(BaseConversation):
                 # Same cipher as the source, so the fork's base_state.json keeps
                 # secrets encrypted rather than redacted (#5465).
                 cipher=self._cipher,
+                profile_store_dir=self._profile_store.base_dir,
             )
 
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
