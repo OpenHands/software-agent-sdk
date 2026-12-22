@@ -117,3 +117,12 @@ def render_content_with_commands(
         return _execute_inline_command(match.group("cmd"), working_dir, timeout)
 
     return _COMBINED_PATTERN.sub(_replace, content)
+
+
+def extract_inline_commands(content: str) -> list[str]:
+    """Return executable inline commands in the order used during rendering."""
+    return [
+        match.group("cmd")
+        for match in _COMBINED_PATTERN.finditer(content)
+        if match.group("cmd") is not None
+    ]

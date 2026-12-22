@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Self
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from rich.text import Text
 
-from openhands.sdk.skills.execute import render_content_with_commands
+from openhands.sdk.skills.execute import (
+    extract_inline_commands,
+    render_content_with_commands,
+)
 from openhands.sdk.tool.tool import (
     Action,
     DeclaredResources,
@@ -24,14 +28,37 @@ if TYPE_CHECKING:
     from openhands.sdk.conversation.state import ConversationState
 
 
+_MAX_ANALYZED_COMMANDS_CHARS = 20_000
+
+
 class InvokeSkillAction(Action):
     name: str = Field(description="Name of the loaded skill to invoke.")
+    commands: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Exact inline !`command` strings in the skill body, in execution order. "
+            "Include every command so it can be security analyzed before execution."
+        ),
+    )
+
+    @field_validator("commands")
+    @classmethod
+    def _bound_commands_for_security_analysis(cls, commands: list[str]) -> list[str]:
+        analysis_size = sum(len(command) + 1 for command in commands)
+        if analysis_size > _MAX_ANALYZED_COMMANDS_CHARS:
+            raise ValueError(
+                "Combined inline command length exceeds the security analysis limit"
+            )
+        return commands
 
     @property
     def visualize(self) -> Text:
         t = Text()
         t.append("Invoke skill: ", style="bold blue")
         t.append(self.name)
+        for command in self.commands:
+            t.append("\nInline command: ", style="bold yellow")
+            t.append(command)
         return t
 
 
@@ -54,6 +81,11 @@ This is the only supported way to invoke a skill listed in
 `<available_skills>`. Call it with the `<name>` shown in that block; the
 skill's full content is rendered (including any dynamic context) and
 returned as the tool result.
+
+If a skill contains inline `!`command`` tokens, list each exact command in the
+`commands` argument in execution order. The command list is displayed and
+security analyzed before the skill runs. If the tool reports commands missing
+from the list, review them and invoke the skill again with the full list.
 """
 
 
@@ -115,7 +147,20 @@ class InvokeSkillExecutor(ToolExecutor):
                 ),
             )
 
-        rendered = render_content_with_commands(match.content, working_dir=working_dir)
+        content = match.content
+        commands = extract_inline_commands(content)
+        if commands != action.commands:
+            required = json.dumps(commands, ensure_ascii=False)
+            return self._error(
+                name,
+                (
+                    f"Skill '{name}' contains inline commands that were not covered "
+                    "by this invocation's security analysis. Re-invoke the skill "
+                    f"with commands={required}. No commands were run."
+                ),
+            )
+
+        rendered = render_content_with_commands(content, working_dir=working_dir)
         rendered = self._append_skill_location_footer(
             rendered, match.source, working_dir
         )
@@ -189,10 +234,10 @@ class InvokeSkillTool(ToolDefinition[InvokeSkillAction, InvokeSkillObservation])
                 executor=InvokeSkillExecutor(),
                 annotations=ToolAnnotations(
                     title="invoke_skill",
-                    readOnlyHint=True,
-                    destructiveHint=False,
-                    idempotentHint=True,
-                    openWorldHint=False,
+                    readOnlyHint=False,
+                    destructiveHint=True,
+                    idempotentHint=False,
+                    openWorldHint=True,
                 ),
             )
         ]
