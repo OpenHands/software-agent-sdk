@@ -21,10 +21,9 @@ from openhands.sdk.event import ActionEvent, HookExecutionEvent, MessageEvent
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.llm import Message, MessageToolCall, TextContent, content_to_str
 from openhands.sdk.testing import TestLLM
-from openhands.sdk.tool import Tool
 from openhands.sdk.tool.builtins.finish import FinishAction
-from openhands.tools.file_editor import FileEditorTool
 from tests.command_utils import python_command
+from tests.sdk.conversation.confirmation_batch import think_call
 
 
 def _text_llm(*texts: str) -> TestLLM:
@@ -337,17 +336,12 @@ def _call(name, *, call_id="call", **arguments):
 
 @pytest.mark.parametrize("limit", [1, 10])
 def test_checks_iteration_limit_and_stuck(tmp_path, limit):
-    target = tmp_path / "report.txt"
-    target.write_text("draft")
     messages: list[Message | Exception] = [
-        _call(
-            FileEditorTool.name, command="view", path=str(target), call_id=f"call-{i}"
-        )
-        for i in range(5)
+        _call("think", thought="checking", call_id=f"call-{i}") for i in range(5)
     ]
     llm = TestLLM.from_messages(messages)
     conversation = Conversation(
-        agent=Agent(llm=llm, tools=[Tool(name=FileEditorTool.name)]),
+        agent=Agent(llm=llm, tools=[], include_default_tools=["ThinkTool"]),
         workspace=str(tmp_path),
         max_iteration_per_run=limit,
     )
@@ -429,24 +423,10 @@ def test_remote_goal_refuses_unmatched_action_even_with_confirmation_off():
         RemoteConversation,
         RemoteState,
     )
-    from openhands.sdk.event import ActionEvent
     from openhands.sdk.event.types import ROOT_PARENT_ID
     from openhands.sdk.security.confirmation_policy import NeverConfirm
-    from openhands.tools.file_editor import FileEditorAction
 
-    action = ActionEvent(
-        thought=[],
-        action=FileEditorAction(
-            command="create", path="/tmp/report.txt", file_text="draft"
-        ),
-        tool_name=FileEditorTool.name,
-        tool_call_id="call",
-        tool_call=MessageToolCall(
-            id="call", name=FileEditorTool.name, arguments="{}", origin="completion"
-        ),
-        llm_response_id="response",
-        parent_id=ROOT_PARENT_ID,
-    )
+    action = think_call("call").model_copy(update={"parent_id": ROOT_PARENT_ID})
     leaf = MessageEvent(
         source="agent",
         llm_message=Message(role="assistant", content=[TextContent(text="done")]),
