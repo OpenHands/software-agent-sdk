@@ -5,7 +5,10 @@ from typing import overload
 
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.conversation_stats import ConversationStats
-from openhands.sdk.conversation.goal._confirmation import _require_confirmation_off
+from openhands.sdk.conversation.goal._confirmation import (
+    _require_confirmation_off,
+    _require_no_pending_actions,
+)
 from openhands.sdk.conversation.goal.controller import (
     GoalAsked,
     GoalController,
@@ -74,11 +77,6 @@ def _ask(events: Iterable[Event]) -> GoalAsked | None:
     return GoalAsked(ask_id=pending.ask_id, question=pending.question)
 
 
-def _require_no_pending_actions(state: ConversationState) -> None:
-    if state.waiting_actions():
-        raise ValueError("Resolve pending tool actions before running a goal.")
-
-
 def _settled_reason(state: ConversationState, start: int) -> _StopReason | None:
     status = state.execution_status
     if status == Execution.FINISHED:
@@ -112,7 +110,7 @@ def _run_local_goal(
     for round in range(1, max_followups + 2):
         with state:
             _require_confirmation_off(state)
-            _require_no_pending_actions(state)
+            _require_no_pending_actions(state.active_branch())
             if revision is not None and revision[1] != conversation._pause_requests:
                 return GoalResult("interrupted", iterations, "paused")
             if revision is not None and revision != (
@@ -144,7 +142,7 @@ def _run_local_goal(
             if ask := _ask(state.walk_back()):
                 return GoalResult("interrupted", iterations, "needs_answer", ask=ask)
             if reason := _settled_reason(state, start):
-                _require_no_pending_actions(state)
+                _require_no_pending_actions(state.active_branch())
                 revision = (
                     _revision(state.walk_back()),
                     pauses,
@@ -209,8 +207,7 @@ def _settled_remote_branch(
     conversation: BaseConversation, info: dict | None
 ) -> list[Event]:
     events = _remote_branch(conversation, info)
-    if ConversationState.get_unmatched_actions(events):
-        raise ValueError("Resolve pending tool actions before running a goal.")
+    _require_no_pending_actions(events)
     return events
 
 

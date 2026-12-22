@@ -65,7 +65,10 @@ from openhands.sdk.conversation.goal import (
     GoalStep,
     GoalVerdict,
 )
-from openhands.sdk.conversation.goal._confirmation import _require_confirmation_off
+from openhands.sdk.conversation.goal._confirmation import (
+    _require_confirmation_off,
+    _require_no_pending_actions,
+)
 from openhands.sdk.conversation.goal.controller import GoalPromptBlocked
 from openhands.sdk.conversation.goal.prompts import RESUME_PROMPT
 from openhands.sdk.conversation.impl.local_conversation import (
@@ -2166,6 +2169,7 @@ class EventService:
         def _require_startable() -> None:
             with conversation._state:
                 _require_confirmation_off(conversation._state)
+                _require_no_pending_actions(conversation._state.active_branch())
                 if find_pending_ask_back(conversation._state.walk_back()) is not None:
                     raise ValueError("pending_ask")
 

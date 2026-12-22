@@ -462,7 +462,7 @@ def test_remote_goal_refuses_unmatched_action_even_with_confirmation_off():
     }
     state.events._fetch_events.return_value = [action, leaf]
     judge = _text_llm(_DONE)
-    with pytest.raises(ValueError, match="Resolve pending tool actions"):
+    with pytest.raises(ValueError, match="Resolve pending tool calls"):
         run_goal(conversation, "build x", judge)
     conversation.send_message.assert_not_called()
     conversation.run.assert_not_called()
