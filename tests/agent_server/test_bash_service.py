@@ -259,6 +259,148 @@ async def test_bash_execution_error_log_omits_command(
     assert secret not in caplog.text
 
 
+@posix_only
+@pytest.mark.timeout(30)
+async def test_close_cancelling_pending_stop_reaps_process_group(tmp_path: Path):
+    """Closing while a pending stop is escalating must still SIGKILL and reap."""
+    import os
+
+    from openhands.agent_server.models import ExecuteBashRequest
+
+    service = BashEventService(bash_events_dir=tmp_path / "bash_events")
+    allow_spawn = asyncio.Event()
+    spawned_processes: list[asyncio.subprocess.Process] = []
+    ready_file = tmp_path / "trap_ready"
+    stop_in_wait = asyncio.Event()
+
+    real_create = asyncio.create_subprocess_shell
+    real_stop = service.stop_bash_command
+
+    async def gated_create(*args, **kwargs):
+        await allow_spawn.wait()
+        proc = await real_create(*args, **kwargs)
+        spawned_processes.append(proc)
+        # Wait until the shell has installed its SIGTERM trap before
+        # stop_bash_command sends SIGTERM.
+        deadline = time.monotonic() + 5.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        return proc
+
+    async def tracked_stop(command_id: UUID) -> bool:
+        stop_in_wait.set()
+        return await real_stop(command_id)
+
+    try:
+        with (
+            patch(
+                "openhands.agent_server.bash_service.asyncio.create_subprocess_shell",
+                side_effect=gated_create,
+            ),
+            patch.object(service, "stop_bash_command", side_effect=tracked_stop),
+        ):
+            # Ignore SIGTERM so stop_bash_command blocks in the 1s grace wait.
+            cmd, _task = await service.start_bash_command(
+                ExecuteBashRequest(
+                    command=f"trap '' TERM; touch {ready_file}; sleep 30",
+                    timeout=60,
+                )
+            )
+            assert await service.stop_bash_command(cmd.id) is True
+            stop_in_wait.clear()
+            allow_spawn.set()
+            await stop_in_wait.wait()
+            # Give stop_bash_command a moment to enter its 1s SIGTERM wait.
+            await asyncio.sleep(0.1)
+
+            await service.close()
+
+        assert len(spawned_processes) == 1
+        proc = spawned_processes[0]
+        assert proc.returncode is not None
+        with pytest.raises(ProcessLookupError):
+            os.kill(proc.pid, 0)
+    finally:
+        for proc in spawned_processes:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, 9)
+                await proc.wait()
+
+
+@posix_only
+@pytest.mark.timeout(30)
+async def test_close_cancelling_running_command_reaps_process_group(tmp_path: Path):
+    """Closing while a command is running must SIGKILL and reap its process group."""
+    import os
+
+    from openhands.agent_server.models import ExecuteBashRequest
+
+    service = BashEventService(bash_events_dir=tmp_path / "bash_events")
+    spawned_processes: list[asyncio.subprocess.Process] = []
+    spawned = asyncio.Event()
+    real_create = asyncio.create_subprocess_shell
+
+    async def tracked_create(*args, **kwargs):
+        proc = await real_create(*args, **kwargs)
+        spawned_processes.append(proc)
+        spawned.set()
+        return proc
+
+    try:
+        with patch(
+            "openhands.agent_server.bash_service.asyncio.create_subprocess_shell",
+            side_effect=tracked_create,
+        ):
+            await service.start_bash_command(
+                ExecuteBashRequest(command="sleep 30 & wait", timeout=60)
+            )
+            await spawned.wait()
+            await service.close()
+
+        assert len(spawned_processes) == 1
+        proc = spawned_processes[0]
+        assert proc.returncode is not None
+        assert not service._tasks
+        assert not service._processes
+        with pytest.raises(ProcessLookupError):
+            os.kill(proc.pid, 0)
+    finally:
+        for proc in spawned_processes:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, 9)
+                await proc.wait()
+
+
+@pytest.mark.timeout(30)
+async def test_start_bash_command_closed_during_pubsub_does_not_spawn(tmp_path: Path):
+    """If close() runs while start_bash_command awaits pub_sub, no task is spawned."""
+    from openhands.agent_server.models import ExecuteBashRequest
+
+    service = BashEventService(bash_events_dir=tmp_path / "bash_events")
+    orig_call = type(service._pub_sub).__call__
+
+    async def closing_pub_sub(event):
+        await orig_call(service._pub_sub, event)
+        await service.close()
+
+    with (
+        patch.object(type(service._pub_sub), "__call__", side_effect=closing_pub_sub),
+        patch(
+            "openhands.agent_server.bash_service.asyncio.create_subprocess_shell"
+        ) as mock_spawn,
+    ):
+        with pytest.raises(RuntimeError, match="closed"):
+            await service.start_bash_command(
+                ExecuteBashRequest(command="echo should-not-run", timeout=10)
+            )
+
+    mock_spawn.assert_not_called()
+    assert not service._tasks
+    assert not service._processes
+
+
 # ---------------------------------------------------------------------------
 # search_bash_events
 # ---------------------------------------------------------------------------
