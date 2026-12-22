@@ -505,6 +505,7 @@ def test_goal_blocked_correction_returns_control_over_http(
                 snapshot = json.loads(websocket.recv(timeout=15))
                 assert snapshot["key"] == "full_state"
                 assert snapshot["value"]["goal"] == status
+                assert "goal_log_cursor" not in snapshot["value"]
 
             response = client.post(f"{path}/resume")
             assert response.status_code == 400

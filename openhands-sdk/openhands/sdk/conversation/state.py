@@ -973,7 +973,7 @@ class ConversationState(OpenHandsModel):
             if (
                 callback is not None
                 and old is not _sentinel
-                and name not in ("leaf_event_id", "head_is_empty")
+                and name not in ("leaf_event_id", "head_is_empty", "goal_log_cursor")
             ):
                 try:
                     # Create a ConversationStateUpdateEvent with the changed field
