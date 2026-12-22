@@ -65,7 +65,7 @@ from openhands.sdk.conversation.state import (
     ConversationState,
 )
 from openhands.sdk.credential import CredentialSyncError
-from openhands.sdk.errors import DomainError
+from openhands.sdk.errors import Conflict, DomainError
 from openhands.sdk.event import AgentErrorEvent, Event, UserRejectObservation
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
@@ -1787,11 +1787,15 @@ class TestEventServiceRespondToConfirmation:
         event_service.run = AsyncMock()
         event_service.reject_pending_actions = AsyncMock()
 
-        request = ConfirmationResponseRequest(accept=True, reason="ignored")
+        request = ConfirmationResponseRequest(
+            accept=True, reason="ignored", action_ids=["action-a"]
+        )
 
         await event_service.respond_to_confirmation(request)
 
-        event_service.run.assert_awaited_once_with(approve_pending_actions=True)
+        event_service.run.assert_awaited_once_with(
+            approve_pending_actions=True, approval_action_ids=["action-a"]
+        )
         event_service.reject_pending_actions.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1808,6 +1812,53 @@ class TestEventServiceRespondToConfirmation:
 
         event_service.reject_pending_actions.assert_awaited_once_with(reason)
         event_service.run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_respond_to_confirmation_requires_action_ids_for_approval(
+        self, event_service
+    ):
+        event_service._conversation = MagicMock()
+        event_service.run = AsyncMock()
+        event_service._get_execution_status = AsyncMock(
+            return_value=ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        )
+        with pytest.raises(Conflict, match="action ids shown"):
+            await event_service.respond_to_confirmation(
+                ConfirmationResponseRequest(accept=True)
+            )
+        event_service.run.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_approve_without_pending_batch_keeps_noop_resume_behavior(
+        self, event_service
+    ):
+        event_service._conversation = MagicMock()
+        event_service._get_execution_status = AsyncMock(
+            return_value=ConversationExecutionStatus.IDLE
+        )
+        event_service.run = AsyncMock()
+
+        await event_service.respond_to_confirmation(
+            ConfirmationResponseRequest(accept=True)
+        )
+
+        event_service.run.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    async def test_accept_without_pending_actions_remains_a_noop_run(
+        self, event_service
+    ):
+        event_service._conversation = MagicMock()
+        event_service._get_execution_status = AsyncMock(
+            return_value=ConversationExecutionStatus.IDLE
+        )
+        event_service.run = AsyncMock()
+
+        await event_service.respond_to_confirmation(
+            ConfirmationResponseRequest(accept=True)
+        )
+
+        event_service.run.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_reject_pending_actions_inactive_service(self, event_service):
@@ -4557,7 +4608,7 @@ async def test_confirmation_accept_records_an_approval_only_for_an_admitted_run(
     )
     [call] = park_batch(conversation, finish_call("call_a"))
     event_service._conversation = conversation
-    accept = ConfirmationResponseRequest(accept=True)
+    accept = ConfirmationResponseRequest(accept=True, action_ids=[call.id])
 
     # A click while a run is active is a no-op success, not another approval.
     event_service._run_task = asyncio.create_task(asyncio.Event().wait())
@@ -4586,6 +4637,66 @@ async def test_confirmation_accept_records_an_approval_only_for_an_admitted_run(
         for e in conversation.state.events
         if isinstance(e, ObservationEvent)
     ] == [call.id]
+
+
+@pytest.mark.asyncio
+async def test_stale_confirmation_action_ids_do_not_approve_current_batch(
+    event_service, tmp_path
+):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [shown] = park_batch(conversation, think_call("shown"))
+    conversation.reject_pending_actions("Superseded")
+    [current] = park_batch(conversation, think_call("current"))
+    event_service._conversation = conversation
+
+    with pytest.raises(Conflict, match="Pending actions changed"):
+        await event_service.respond_to_confirmation(
+            ConfirmationResponseRequest(accept=True, action_ids=[shown.id])
+        )
+
+    assert decisions(conversation) == []
+    assert [
+        action.id
+        for action in ConversationState.get_unmatched_actions(
+            conversation.state.active_branch()
+        )
+    ] == [current.id]
+    assert (
+        conversation.state.execution_status
+        == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+    )
+
+
+@pytest.mark.asyncio
+async def test_stale_confirmation_action_ids_do_not_reject_current_batch(
+    event_service, tmp_path
+):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [shown] = park_batch(conversation, think_call("shown"))
+    conversation.reject_pending_actions("Superseded")
+    [current] = park_batch(conversation, think_call("current"))
+    event_service._conversation = conversation
+
+    with pytest.raises(Conflict, match="Pending actions changed"):
+        await event_service.respond_to_confirmation(
+            ConfirmationResponseRequest(accept=False, action_ids=[shown.id])
+        )
+
+    assert [
+        action.id
+        for action in ConversationState.get_unmatched_actions(
+            conversation.state.active_branch()
+        )
+    ] == [current.id]
+    assert [
+        event.action_id
+        for event in conversation.state.events
+        if isinstance(event, UserRejectObservation)
+    ] == [shown.id]
 
 
 @pytest.mark.asyncio
@@ -4653,7 +4764,7 @@ async def test_confirmation_accept_stopped_before_its_run_runs_nothing(
         monkeypatch.setattr(conversation, "decide_pending_actions", record_then_stop)
 
     await event_service.respond_to_confirmation(
-        ConfirmationResponseRequest(accept=True)
+        ConfirmationResponseRequest(accept=True, action_ids=[call.id])
     )
 
     assert event_service._run_task is None
@@ -4689,7 +4800,7 @@ async def test_confirmation_accept_runs_when_the_session_permit_ends_while_recor
 
     async def record_then_end_session(fn, *args):
         result = await run_state_op(fn, *args)
-        if fn == conversation.decide_pending_actions:
+        if result == "approved":
             # The session's owner lets go while the approval is recorded.
             event_service._unpin_run_session()
             assert event_service._run_session_slot is None
@@ -4698,7 +4809,7 @@ async def test_confirmation_accept_runs_when_the_session_permit_ends_while_recor
     monkeypatch.setattr(event_service, "run_state_op", record_then_end_session)
 
     await event_service.respond_to_confirmation(
-        ConfirmationResponseRequest(accept=True)
+        ConfirmationResponseRequest(accept=True, action_ids=[call.id])
     )
 
     # The run was scheduled under a fresh session handle to the same permit.

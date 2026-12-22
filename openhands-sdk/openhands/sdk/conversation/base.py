@@ -318,7 +318,10 @@ class BaseConversation(ABC):
     ) -> None: ...
 
     def respond_to_confirmation(
-        self, accept: bool, reason: str = "User rejected the action"
+        self,
+        accept: bool,
+        reason: str = "User rejected the action",
+        action_ids: list[EventID] | None = None,
     ) -> None:
         """Answer the tool calls waiting for confirmation with your decision.
 
@@ -326,12 +329,33 @@ class BaseConversation(ABC):
         that run returns. Rejecting gives each waiting call a
         ``UserRejectObservation`` with ``reason`` and does not run it.
 
+        Pass ``action_ids`` from the action batch shown to the user when
+        accepting. Implementations that support confirmation binding reject an
+        approval without these ids or when the current pending batch has
+        changed. A plain ``run()`` call does not approve pending actions.
+
         ``LocalConversation`` and ``RemoteConversation`` also record the
         decision as a ``ConfirmationDecisionEvent``. It says what you allowed;
         the calls' observations and errors show what ran. This default, for
         other subclasses, records nothing.
         """
         if accept:
+            if action_ids is None:
+                from openhands.sdk.conversation.state import ConversationState
+
+                if not ConversationState.get_unmatched_actions(self.state.events):
+                    self.run()
+                    return
+                raise ValueError(
+                    "Approval must include the action ids shown to the user."
+                )
+            from openhands.sdk.conversation.state import ConversationState
+
+            pending = ConversationState.get_unmatched_actions(self.state.events)
+            if [action.id for action in pending] != list(action_ids):
+                raise ValueError(
+                    "Pending actions changed. Review this batch and decide again.",
+                )
             self.run()
         else:
             self.reject_pending_actions(reason)

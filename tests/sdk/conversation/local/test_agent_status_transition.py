@@ -10,7 +10,7 @@ to RUNNING when run() was called from IDLE state.
 State transition matrix tested:
 - IDLE -> RUNNING (when run() is called)
 - PAUSED -> RUNNING (when run() is called after pause)
-- WAITING_FOR_CONFIRMATION -> RUNNING (when run() is called to confirm)
+- WAITING_FOR_CONFIRMATION -> RUNNING (when exact pending ids are approved)
 - FINISHED -> IDLE -> RUNNING (when new message sent after completion)
 - STUCK -> IDLE (when new message sent) -> RUNNING (when run() is called)
 - STUCK -> RUNNING (when run() is called directly)
@@ -23,7 +23,10 @@ from typing import ClassVar
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
-from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.conversation.state import (
+    ConversationExecutionStatus,
+    ConversationState,
+)
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.llm import ImageContent, Message, MessageToolCall, TextContent
@@ -257,7 +260,7 @@ def test_execution_status_transitions_to_running_from_paused():
 
 
 def test_execution_status_transitions_from_waiting_for_confirmation():
-    """Test WAITING_FOR_CONFIRMATION -> RUNNING transition when run() is called."""
+    """An explicit approval moves the exact pending batch to RUNNING."""
     from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 
     test_tool = StatusTransitionTestTool.create(executor=StatusCheckingExecutor([]))[0]
@@ -298,8 +301,10 @@ def test_execution_status_transitions_from_waiting_for_confirmation():
         == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
     )
 
-    # Call run again - this confirms and should transition to RUNNING, then FINISHED
-    conversation.run()
+    [pending] = ConversationState.get_unmatched_actions(
+        conversation.state.active_branch()
+    )
+    conversation.respond_to_confirmation(True, action_ids=[pending.id])
 
     # After confirmation and execution, should be FINISHED
     assert conversation.state.execution_status == ConversationExecutionStatus.FINISHED

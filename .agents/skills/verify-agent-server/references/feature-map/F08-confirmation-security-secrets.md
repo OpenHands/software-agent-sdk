@@ -11,7 +11,8 @@ name gets it as an environment variable, its value is masked as
 `<secret-hidden>` in observations and in what the model sees, and it is
 encrypted at rest. Start-time `confirmation_policy`, `security_analyzer` and
 `secrets` fields of `POST /api/conversations` belong to the lifecycle family;
-`POST .../run` (which the Python SDK's `run()` uses to accept without recording a decision) belongs to the run family.
+`POST .../run` never accepts a confirmation batch. Approvals use
+`respond_to_confirmation` with the exact displayed action ids.
 
 Source: `openhands-agent-server/openhands/agent_server/conversation_router.py`, `openhands-agent-server/openhands/agent_server/event_router.py`, `openhands-agent-server/openhands/agent_server/event_service.py`, `openhands-agent-server/openhands/agent_server/models.py`, `openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py`, `openhands-sdk/openhands/sdk/conversation/secret_registry.py`, `openhands-sdk/openhands/sdk/conversation/state.py`, `openhands-sdk/openhands/sdk/security/`, `openhands-sdk/openhands/sdk/secret/secrets.py`, `openhands-agent-server/openhands/agent_server/local_secret_resolver.py`, `openhands-sdk/openhands/sdk/agent/agent.py`, `openhands-tools/openhands/tools/terminal/impl.py`
 
@@ -27,10 +28,10 @@ Routes: `POST /api/conversations/{conversation_id}/events/respond_to_confirmatio
 - `F08.policy-set`: `POST .../confirmation_policy` switches between `AlwaysConfirm`, `ConfirmRisky` (with `threshold` and `confirm_unknown`) and `NeverConfirm`; GET, `base_state.json` and a `confirmation_policy` state update on the events socket reflect each change at once.
 - `F08.policy-errors`: an unknown policy kind, a `threshold` of `UNKNOWN` or an unknown level, and a missing or empty `policy` are 422; an unknown conversation is 404; no key is 401; the stored policy is unchanged.
 - `F08.always-confirm-wait`: after a runtime switch to `AlwaysConfirm`, the agent's next terminal action parks the conversation in `waiting_for_confirmation` (pushed on the socket) with the `ActionEvent` recorded, no observation, and the command not run.
-- `F08.confirm-accept`: `accept: true` records one `ConfirmationDecisionEvent` (source `user`, `decision` `approved`, `action_ids` the ids of the pending `ActionEvent`s) ahead of the command's observation, runs the pending command (observation and file on disk), and the run continues to `finished`; the model's next request has no message for the decision, and an accept with nothing pending records none. Same promise: `S13.confirm-decision-approve`.
-- `F08.confirm-reject`: `accept: false` records one `ConfirmationDecisionEvent` with `decision` `rejected` naming the pending action, followed by one `UserRejectObservation` with the given reason (both on REST and the socket), and returns to `idle` without running the command; the reason reaches the model only in the tool result; a second reject is a no-op, and a later accept only resumes the agent; neither records a decision. Same promise: `S13.confirm-decision-reject`.
-- `F08.confirm-errors`: a missing or non-boolean `accept` and a malformed id are 422; an unknown conversation is 404; no key is 401.
-- `F08.confirm-capacity`: with the server's run capacity full, accept is 429 and leaves the action pending and unrun with no decision recorded; reject still works and records its `rejected` decision; accept on a running conversation is a 200 no-op that records nothing.
+- `F08.confirm-accept`: `accept: true` with `action_ids` exactly matching the displayed pending `ActionEvent`s records one `ConfirmationDecisionEvent` ahead of the command's observation and runs those calls. Missing or stale ids while a batch is pending return 409 and run nothing. An accept with nothing pending is a no-op. Same promise: `S13.confirm-decision-approve`.
+- `F08.confirm-reject`: `accept: false` with `action_ids` exactly matching the displayed batch records one rejected `ConfirmationDecisionEvent` and one `UserRejectObservation` per call, and returns to `idle`; stale ids return 409 and reject nothing. A legacy rejection without ids still rejects the current batch. Same promise: `S13.confirm-decision-reject`.
+- `F08.confirm-errors`: a missing or non-boolean `accept` and malformed `action_ids` are 422; an approval without ids while waiting or with stale ids returns 409; an unknown conversation is 404; no key is 401.
+- `F08.confirm-capacity`: with the server's run capacity full, an accept bound to the displayed action ids is 429 and leaves the action pending and unrun with no decision recorded; reject still works and records its `rejected` decision; accept on a running conversation is a 200 no-op that records nothing.
 - `F08.confirm-real`: DeepSeek flash under `AlwaysConfirm` stops before its terminal command and finishes the task once its actions are accepted; in this uninterrupted scenario every `ConfirmationDecisionEvent` recorded is an approval, the first one naming the first terminal action, and each approved action then ran (the event itself records what the caller allowed, not what ran).
 - `F08.confirm-decision-none`: a conversation whose terminal action runs without a confirmation policy records no `ConfirmationDecisionEvent`. Same promise: `S13.confirm-decision-none`.
 - `F08.confirm-decision-restart`: after a server restart the approval and the rejection are still in `events/search` with the same ids, the events socket replays the rejection with `resend_mode=all`, and `RemoteConversation.attach` loads each conversation with its decision in `state.events`. Same promise: `S13.confirm-decision-reload`.
@@ -65,8 +66,8 @@ Routes: `POST /api/conversations/{conversation_id}/events/respond_to_confirmatio
   `POST .../secrets` (`{"secrets": {"NAME": "value" | {"value": "..."} | {"kind": "StaticSecret", "value": "..."} | {"kind": "LookupSecret", "url": "...", "headers": {}}}}`),
   where a `LookupSecret` `url` may be hostless (`/api/settings/secrets/NAME`,
   joined onto `OH_INTERNAL_SERVER_URL`, the server's own address),
-  and `POST .../events/respond_to_confirmation` (`{"accept": true}` or
-  `{"accept": false, "reason": "..."}`). All four answer `{"success": true}`.
+  and `POST .../events/respond_to_confirmation` (`{"accept": true, "action_ids": ["..."]}` or
+  `{"accept": false, "reason": "...", "action_ids": ["..."]}`). All four answer `{"success": true}`.
 - Second views: `GET /api/conversations/{id}` (`execution_status`,
   `confirmation_policy`, `security_analyzer`, `secret_registry.secret_sources`
   with masked values), the event history (`ActionEvent`, `ObservationEvent`,
@@ -262,16 +263,17 @@ KID=$(control-agent-server api POST /api/conversations \
   The conversation waits with the terminal `ActionEvent` recorded, no
   observation and no file; the socket pushed `execution_status`
   `waiting_for_confirmation`.
-- **Accept (`F08.confirm-accept`).** Approve the pending command; a
+- **Accept (`F08.confirm-accept`).** Approve the exact pending command ids; a
   socket capture runs from before the accept.
 
   Requires: `F08.always-confirm-wait`
   ```sh
   PENDING=$(control-agent-server api GET "/api/conversations/$AID/events/search" --query kind="$ACTION_KIND" \
     --check items len-eq 1 --field items.0.id)
+  APPROVAL=$(jq -nc --arg id "$PENDING" '{accept: true, action_ids: [$id]}')
   control-agent-server api GET "/api/conversations/$AID/events/count" --query kind="$DECISION_KIND" --check . eq 0
   control-agent-server ws start "/sockets/events/$AID" --name qa-f08-accept --duration 120
-  control-agent-server api POST "/api/conversations/$AID/events/respond_to_confirmation" --json '{"accept": true}' \
+  control-agent-server api POST "/api/conversations/$AID/events/respond_to_confirmation" --json "$APPROVAL" \
     --expect 200 --check success eq true --save F08.confirm-accept/accept
   control-agent-server conversation wait "$AID" --until finished --timeout 120
   test "$(cat "$W/accept/qa-f08-accepted.txt")" = qa-accepted
@@ -309,9 +311,10 @@ KID=$(control-agent-server api POST /api/conversations \
   control-agent-server conversation wait "$RJ" --until waiting_for_confirmation --timeout 120
   RPENDING=$(control-agent-server api GET "/api/conversations/$RJ/events/search" --query kind="$ACTION_KIND" \
     --check items len-eq 1 --field items.0.id)
+  REJECTION=$(jq -nc --arg id "$RPENDING" --arg reason "QA_F08 rejected" '{accept: false, reason: $reason, action_ids: [$id]}')
   control-agent-server ws start "/sockets/events/$RJ" --name qa-f08-reject --duration 120
   control-agent-server api POST "/api/conversations/$RJ/events/respond_to_confirmation" \
-    --json '{"accept": false, "reason": "QA_F08 rejected"}' --expect 200 --save F08.confirm-reject/reject
+    --json "$REJECTION" --expect 200 --save F08.confirm-reject/reject
   control-agent-server conversation wait "$RJ" --until idle --timeout 60
   test -d "$W/reject/qa-f08-victim"
   control-agent-server api GET "/api/conversations/$RJ/events/search" --query kind="$REJECT_KIND" \
@@ -349,8 +352,15 @@ KID=$(control-agent-server api POST /api/conversations \
 
   Requires: `F08.confirm-reject`
   ```sh
+  mkdir -p "$W/no-ids"
+  NOIDS=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/no-ids\"}, \"agent\": $REJECT_AGENT, \"autotitle\": false, \"confirmation_policy\": {\"kind\": \"AlwaysConfirm\"}, \"initial_message\": $MSG}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$NOIDS" --until waiting_for_confirmation --timeout 120
   control-agent-server api POST "/api/conversations/$RJ/events/respond_to_confirmation" --json '{}' \
     --expect 422 --check detail.0.loc contains accept --save F08.confirm-errors/missing-accept
+  control-agent-server api POST "/api/conversations/$NOIDS/events/respond_to_confirmation" --json '{"accept": true}' \
+    --expect 409 --check detail contains 'action ids shown' --save F08.confirm-errors/missing-action-ids
   control-agent-server api POST "/api/conversations/$RJ/events/respond_to_confirmation" --json '{"accept": "maybe"}' --expect 422
   control-agent-server api POST /api/conversations/not-a-uuid/events/respond_to_confirmation --json '{"accept": false}' --expect 422
   control-agent-server api POST "/api/conversations/$NOPE/events/respond_to_confirmation" --json '{"accept": false}' \
@@ -373,17 +383,20 @@ KID=$(control-agent-server api POST /api/conversations \
     --json "{\"workspace\": {\"working_dir\": \"$W/cap\"}, \"agent\": {\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$CAP_STUB/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}, \"autotitle\": false, \"confirmation_policy\": {\"kind\": \"AlwaysConfirm\"}, \"initial_message\": $MSG}" \
     --expect 201 --field id)
   control-agent-server conversation wait "$X" --run "$B" --until waiting_for_confirmation --timeout 120
+  XPENDING=$(control-agent-server api GET "/api/conversations/$X/events/search" --run "$B" --query kind="$ACTION_KIND" --check items len-eq 1 --field items.0.id)
+  XAPPROVAL=$(jq -nc --arg id "$XPENDING" '{accept: true, action_ids: [$id]}')
   Y=$(control-agent-server api POST /api/conversations --run "$B" \
     --json "{\"workspace\": {\"working_dir\": \"$W/hang\"}, \"agent\": {\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$HANG_STUB/v1\", \"num_retries\": 0}, \"tools\": []}, \"autotitle\": false, \"initial_message\": $MSG}" \
     --expect 201 --field id)
   control-agent-server conversation wait "$Y" --run "$B" --until running --timeout 60
-  control-agent-server api POST "/api/conversations/$X/events/respond_to_confirmation" --run "$B" --json '{"accept": true}' \
+  control-agent-server api POST "/api/conversations/$X/events/respond_to_confirmation" --run "$B" --json "$XAPPROVAL" \
     --expect 429 --check detail contains 'run limit' --save F08.confirm-capacity/accept-429
   control-agent-server api GET "/api/conversations/$X" --run "$B" --check execution_status eq waiting_for_confirmation
   test ! -e "$W/cap/qa-f08-cap.txt"
   control-agent-server api GET "/api/conversations/$X/events/count" --run "$B" --query kind="$DECISION_KIND" --check . eq 0 \
     --save F08.confirm-capacity/no-decision
-  control-agent-server api POST "/api/conversations/$X/events/respond_to_confirmation" --run "$B" --json '{"accept": false}' --expect 200
+  XREJECTION=$(jq -nc --arg id "$XPENDING" '{accept: false, reason: "User rejected the action.", action_ids: [$id]}')
+  control-agent-server api POST "/api/conversations/$X/events/respond_to_confirmation" --run "$B" --json "$XREJECTION" --expect 200
   control-agent-server conversation wait "$X" --run "$B" --until idle --timeout 60
   control-agent-server api GET "/api/conversations/$X/events/search" --run "$B" --query kind="$REJECT_KIND" \
     --check items len-eq 1 --check items.0.rejection_reason eq 'User rejected the action.'
@@ -415,7 +428,9 @@ KID=$(control-agent-server api POST /api/conversations \
     STATUS=$(control-agent-server api GET "/api/conversations/$REAL" --field execution_status)
     if [ "$STATUS" = finished ]; then break; fi
     if [ "$STATUS" = waiting_for_confirmation ]; then
-      control-agent-server api POST "/api/conversations/$REAL/events/respond_to_confirmation" --json '{"accept": true}' --expect 200 --field success
+      REAL_PENDING=$(control-agent-server api GET "/api/conversations/$REAL/events/search" --query kind="$ACTION_KIND" --field items | jq -r '.[-1].id')
+      REAL_APPROVAL=$(jq -nc --arg id "$REAL_PENDING" '{accept: true, action_ids: [$id]}')
+      control-agent-server api POST "/api/conversations/$REAL/events/respond_to_confirmation" --json "$REAL_APPROVAL" --expect 200 --field success
     fi
     control-agent-server conversation wait "$REAL" --until waiting_for_confirmation,finished,error --timeout 300
   done
@@ -508,13 +523,17 @@ KID=$(control-agent-server api POST /api/conversations \
   test "$(cat "$W/risky/qa-f08-low.txt")" = qa-low
   test -d "$W/risky/qa-f08-victim"
   control-agent-server conversation events "$RK" --kinds ActionEvent --show 1 --contains 'rm -rf' --save F08.confirm-risky/held
+  RISKY_PENDING=$(control-agent-server api GET "/api/conversations/$RK/events/search" --query kind="$ACTION_KIND" --field items | jq -r '.[-1].id')
+  RISKY_REJECTION=$(jq -nc --arg id "$RISKY_PENDING" '{accept: false, reason: "QA_F08 high risk", action_ids: [$id]}')
   control-agent-server api GET "/api/conversations/$RK/events/count" --query kind="$OBSERVATION_KIND" --check . eq 1
-  control-agent-server api POST "/api/conversations/$RK/events/respond_to_confirmation" --json '{"accept": false, "reason": "QA_F08 high risk"}' --expect 200
+  control-agent-server api POST "/api/conversations/$RK/events/respond_to_confirmation" --json "$RISKY_REJECTION" --expect 200
   control-agent-server api POST "/api/conversations/$RK/security_analyzer" --json '{"security_analyzer": null}' --expect 200
   control-agent-server api POST "/api/conversations/$RK/events/respond_to_confirmation" --json '{"accept": true}' --expect 200
   control-agent-server conversation wait "$RK" --until waiting_for_confirmation --timeout 120
   test ! -e "$W/risky/qa-f08-unrated.txt"
-  control-agent-server api POST "/api/conversations/$RK/events/respond_to_confirmation" --json '{"accept": true}' --expect 200
+  RISKY_PENDING=$(control-agent-server api GET "/api/conversations/$RK/events/search" --query kind="$ACTION_KIND" --field items | jq -r '.[-1].id')
+  RISKY_APPROVAL=$(jq -nc --arg id "$RISKY_PENDING" '{accept: true, action_ids: [$id]}')
+  control-agent-server api POST "/api/conversations/$RK/events/respond_to_confirmation" --json "$RISKY_APPROVAL" --expect 200
   control-agent-server conversation wait "$RK" --until finished --timeout 120
   test "$(cat "$W/risky/qa-f08-unrated.txt")" = qa-unrated
   test -d "$W/risky/qa-f08-victim"

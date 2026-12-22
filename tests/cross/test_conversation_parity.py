@@ -27,6 +27,7 @@ from pydantic import SecretStr
 
 from openhands.sdk import LLM, Agent, Conversation, Message, TextContent
 from openhands.sdk.conversation.base import BaseConversation
+from openhands.sdk.conversation.state import ConversationState
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -227,7 +228,11 @@ def _confirm_then_reject(conversation: BaseConversation) -> dict[str, Any]:
     conversation.send_message("Plan, then answer.")
     conversation.run()
     waiting = conversation.state.execution_status.value
-    conversation.respond_to_confirmation(False, "Not now")
+    action_ids = [
+        action.id
+        for action in ConversationState.get_unmatched_actions(conversation.state.events)
+    ]
+    conversation.respond_to_confirmation(False, "Not now", action_ids)
     return {"confirmation_active": active, "status_while_waiting": waiting}
 
 
@@ -236,8 +241,18 @@ def _confirm_then_approve(conversation: BaseConversation) -> dict[str, Any]:
     conversation.send_message("Plan, then answer.")
     conversation.run()
     waiting = conversation.state.execution_status.value
-    returned = conversation.respond_to_confirmation(True)
-    return {"status_while_waiting": waiting, "returned": returned}
+    conversation.run()
+    after_plain_run = conversation.state.execution_status.value
+    action_ids = [
+        action.id
+        for action in ConversationState.get_unmatched_actions(conversation.state.events)
+    ]
+    returned = conversation.respond_to_confirmation(True, action_ids=action_ids)
+    return {
+        "status_while_waiting": waiting,
+        "status_after_plain_run": after_plain_run,
+        "returned": returned,
+    }
 
 
 def _confirm_then_reject_pending_actions(
@@ -352,8 +367,11 @@ def _confirm_then_accept(conversation: BaseConversation) -> dict[str, Any]:
     conversation.send_message("Plan, then answer.")
     conversation.run()
     waiting = conversation.state.execution_status.value
-    # Running again approves the pending action.
-    conversation.run()
+    action_ids = [
+        action.id
+        for action in ConversationState.get_unmatched_actions(conversation.state.events)
+    ]
+    conversation.respond_to_confirmation(True, action_ids=action_ids)
     return {"status_while_waiting": waiting}
 
 

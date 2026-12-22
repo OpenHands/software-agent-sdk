@@ -77,7 +77,9 @@ def run_until_finished(conversation: BaseConversation, confirmer: Callable) -> N
                     "were found. This should not happen."
                 )
             conversation.respond_to_confirmation(
-                accept=confirmer(pending), reason="User rejected the actions"
+                accept=confirmer(pending),
+                reason="User rejected the actions",
+                action_ids=[action.id for action in pending],
             )
             # Re-check the status: an approval has run; after a rejection the
             # next run() lets the agent produce a new step or finish.
@@ -138,13 +140,13 @@ conversation.run()
 print("\n=== Example Complete ===")
 print("Key points:")
 print(
-    "- conversation.run() creates actions; confirmation mode "
-    "sets execution_status=WAITING_FOR_CONFIRMATION"
+    "- conversation.run() creates actions; confirmation mode waits for an "
+    "explicit decision bound to the displayed action ids"
 )
 print("- User confirmation is handled via a single reusable function")
 print(
-    "- conversation.respond_to_confirmation() records the decision; "
-    "approval runs, rejection lets the loop continue"
+    "- conversation.respond_to_confirmation() records the exact batch decision; "
+    "a plain run() call does not approve pending actions"
 )
 print("- Simple responses work normally without actions")
 print("- Confirmation policy is toggled with conversation.set_confirmation_policy()")

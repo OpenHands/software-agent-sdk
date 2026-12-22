@@ -430,6 +430,9 @@ async def _run_gateway_message(
     "/respond_to_confirmation",
     responses=error_responses(
         {
+            Conflict: (
+                "Pending actions changed; review the current batch before approving"
+            ),
             NotFound: "Item not found",
             RateLimited: "Server conversation run capacity is full",
         }
@@ -439,7 +442,7 @@ async def respond_to_confirmation(
     request: ConfirmationResponseRequest,
     event_service: EventService = Depends(get_event_service),
 ) -> Success:
-    """Accept or reject a pending action in confirmation mode."""
+    """Accept or reject pending actions, binding approval to visible action ids."""
     await event_service.respond_to_confirmation(request)
     return Success()
 

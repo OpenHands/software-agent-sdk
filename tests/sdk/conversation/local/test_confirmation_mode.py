@@ -455,20 +455,23 @@ class TestConfirmationMode:
     def test_action_then_confirm_or_reject(self, should_reject: bool):
         """
         Start in confirmation mode, get a pending action, then:
-        - if should_reject is False: confirm by calling conversation.run()
+        - if should_reject is False: approve the displayed action id
         - if should_reject is True: reject via conversation.reject_pending_action
         """
         # Create a single pending action
         self._make_pending_action()
 
         if not should_reject:
-            # Confirm path per your instruction: call run() to execute pending action
+            pending = ConversationState.get_unmatched_actions(
+                self.conversation.state.active_branch()
+            )
+            action_ids = [action.id for action in pending]
             mock_completion = self._mock_message_only("Task completed successfully!")
             with patch(
                 "openhands.sdk.llm.llm.litellm_completion",
                 return_value=mock_completion.return_value,
             ):
-                self.conversation.run()
+                self.conversation.respond_to_confirmation(True, action_ids=action_ids)
 
             # Expect an observation (tool executed) and no rejection
             obs_events = [

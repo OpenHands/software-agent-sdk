@@ -3,18 +3,20 @@
 Every scenario parks a scripted agent under AlwaysConfirm and answers it the
 way a program does, then reports what `conversation.state.events` holds.
 
-approve   two parallel terminal calls wait; respond_to_confirmation(True)
-          records one approval naming both, then runs them; answering again
+approve   two parallel terminal calls wait; respond_to_confirmation(True,
+          action_ids=...) records one approval naming both, then runs them;
+          answering again
           with nothing pending (accept, then reject) records nothing.
 reject    two parallel calls wait (one is `rm -rf victim`);
-          respond_to_confirmation(False, reason) records one rejection naming
+          respond_to_confirmation(False, reason, action_ids=...) records one
+          rejection naming
           both plus a UserRejectObservation per call with the reason; a
           second reject records nothing; a later run() lets the agent finish.
-none      an ordinary run under NeverConfirm, an approval by plain run(), and
-          reject_pending_actions(reason).
+none      an ordinary run under NeverConfirm, a plain run while actions wait,
+          and reject_pending_actions(reason).
 reload    the approve and reject conversations reopened by id.
-live      (mode `live`) the run's real model under AlwaysConfirm, every
-          waiting batch approved with respond_to_confirmation(True).
+live      (mode `live`) the run's real model under AlwaysConfirm, each batch
+          approved with its displayed action ids.
 
 Modes:
   local                         LocalConversation with a scripted TestLLM.
@@ -252,7 +254,7 @@ def approve(s: Surface) -> dict:
     pending = pending_ids(c)
     out["pending"] = len(pending)
     out["decisions_before"] = len(decisions(c))
-    c.respond_to_confirmation(True)
+    c.respond_to_confirmation(True, action_ids=pending)
     out["status"] = status(c)
     out["decisions"] = decision_rows(c, pending)
     out["ran"] = bool(pending) and set(pending) <= observed_ids(c)
@@ -272,7 +274,7 @@ def approve(s: Surface) -> dict:
     )
     out["files"] = sorted(p.name for p in s.workdir("approve").glob("*.txt"))
     before = len(decisions(c))
-    c.respond_to_confirmation(True)  # nothing pending: runs, records nothing
+    c.respond_to_confirmation(True)  # nothing pending: resumes, records nothing
     c.respond_to_confirmation(False, "late")
     out["nothing_pending_new_decisions"] = len(decisions(c)) - before
     out["nothing_pending_rejections"] = len(rejections(c))
@@ -293,7 +295,7 @@ def reject(s: Surface) -> dict:
     out: dict = {"cid": str(c.id), "status_waiting": status(c)}
     pending = pending_ids(c)
     out["pending"] = len(pending)
-    c.respond_to_confirmation(False, "QA_S13 not safe")
+    c.respond_to_confirmation(False, "QA_S13 not safe", action_ids=pending)
     out["status_immediate"], out["status"] = settled_status(s, c)
     out["decisions"] = decision_rows(c, pending)
     out["rejections"] = [
@@ -335,9 +337,13 @@ def none(s: Surface) -> dict:
     c.send_message("Write ran.txt.")
     c.run()
     waiting = status(c)
-    c.run()  # approve by running again
+    c.run()  # a plain run does not approve
+    still_waiting = status(c)
+    pending = pending_ids(c)
+    c.respond_to_confirmation(True, action_ids=pending)
     out["run_approve"] = {
         "status_waiting": waiting,
+        "status_after_plain_run": still_waiting,
         "status": status(c),
         "decisions": len(decisions(c)),
         "ran": (s.workdir("run_approve") / "ran.txt").exists(),
@@ -405,7 +411,7 @@ def live() -> dict:
     answers = 0
     while status(c) == "waiting_for_confirmation" and answers < 6:
         answers += 1
-        c.respond_to_confirmation(True)
+        c.respond_to_confirmation(True, action_ids=pending_ids(c))
     rows = decisions(c)
     observed = observed_ids(c)
     out = {
