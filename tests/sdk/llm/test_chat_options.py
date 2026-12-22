@@ -6,7 +6,9 @@ from litellm import get_optional_params
 
 from openhands.sdk.llm import LLM, LLMCallContext
 from openhands.sdk.llm.call_context import llm_call_context_scope
+from openhands.sdk.llm.exceptions import LLMBadRequestError
 from openhands.sdk.llm.options.chat_options import select_chat_options
+from openhands.sdk.llm.options.responses_options import select_responses_options
 from openhands.sdk.llm.utils.model_features import ModelFeatures, get_features
 
 
@@ -16,7 +18,9 @@ class DummyLLM:
     base_url: str | None = None
     model_canonical_name: str | None = None
     model_info: dict[str, Any] | None = None
-    capability_overrides: dict[str, bool | str] = field(default_factory=dict)
+    capability_overrides: dict[str, bool | str | list[str]] = field(
+        default_factory=dict
+    )
     top_k: int | None = None
     top_p: float | None = 1.0
     temperature: float | None = 0.0
@@ -29,6 +33,9 @@ class DummyLLM:
     prompt_cache_retention: str | None = "24h"
     openrouter_site_url: str = ""
     openrouter_app_name: str = ""
+    is_subscription: bool = False
+    enable_encrypted_reasoning: bool = True
+    reasoning_summary: str | None = None
 
     def _openrouter_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -311,6 +318,132 @@ def test_bedrock_opus_4_8_strips_temp_top_p_without_thinking_block():
     # Must NOT take the legacy extended-thinking path.
     assert "thinking" not in out
     assert "anthropic-beta" not in out.get("extra_headers", {})
+
+
+def test_declared_reasoning_effort_levels_validate_chat_request():
+    llm = DummyLLM(
+        model="litellm_proxy/custom-alias",
+        reasoning_effort="high",
+        capability_overrides={
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["low", "medium", "high"],
+        },
+    )
+
+    out = select_chat_options(llm, user_kwargs={}, has_tools=False)
+    assert out["reasoning_effort"] == "high"
+
+    unsupported = DummyLLM(
+        model="litellm_proxy/custom-alias",
+        reasoning_effort="max",
+        capability_overrides={
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["low", "medium", "high"],
+        },
+    )
+    with pytest.raises(
+        LLMBadRequestError, match="Declared reasoning-effort levels: low, medium, high"
+    ):
+        select_chat_options(unsupported, user_kwargs={}, has_tools=False)
+
+
+def test_declared_reasoning_effort_levels_validate_responses_request():
+    llm = DummyLLM(
+        model="litellm_proxy/custom-alias",
+        reasoning_effort="high",
+        capability_overrides={
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["low", "medium", "high"],
+        },
+    )
+
+    out = select_responses_options(llm, user_kwargs={}, include=None, store=False)
+    assert out["reasoning"] == {"effort": "high"}
+
+    unsupported = DummyLLM(
+        model="litellm_proxy/custom-alias",
+        reasoning_effort="max",
+        capability_overrides={
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["low", "medium", "high"],
+        },
+    )
+    with pytest.raises(LLMBadRequestError, match="Reasoning effort 'max'"):
+        select_responses_options(unsupported, user_kwargs={}, include=None, store=False)
+
+
+def test_proxy_declared_reasoning_effort_levels_are_enforced():
+    llm = DummyLLM(
+        model="litellm_proxy/custom-alias",
+        reasoning_effort="max",
+        model_info={
+            "_capability_source": "proxy",
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["low", "medium", "high"],
+        },
+    )
+
+    with pytest.raises(LLMBadRequestError, match="Reasoning effort 'max'"):
+        select_chat_options(llm, user_kwargs={}, has_tools=False)
+
+
+def test_available_reasoning_efforts_uses_declared_levels():
+    llm = LLM(
+        model="litellm_proxy/custom-alias",
+        capability_overrides={
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["low", "high"],
+        },
+    )
+
+    assert llm.available_reasoning_efforts() == ("low", "high")
+
+
+def test_default_high_omitted_when_declared_levels_exclude_it_chat():
+    llm = DummyLLM(
+        model="litellm_proxy/custom-alias",
+        reasoning_effort="high",
+        capability_overrides={
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["low", "medium"],
+        },
+    )
+
+    out = select_chat_options(llm, user_kwargs={}, has_tools=False)
+    assert "reasoning_effort" not in out
+
+
+def test_default_high_omitted_when_declared_levels_exclude_it_responses():
+    llm = DummyLLM(
+        model="litellm_proxy/custom-alias",
+        reasoning_effort="high",
+        capability_overrides={
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["low", "medium"],
+        },
+    )
+
+    out = select_responses_options(llm, user_kwargs={}, include=None, store=False)
+    assert "reasoning" not in out
+
+
+def test_default_high_omission_survives_model_dump_roundtrip():
+    llm = LLM(
+        model="litellm_proxy/custom-alias",
+        capability_overrides={
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["low", "medium"],
+        },
+    )
+    restored = LLM.model_validate(llm.model_dump())
+    assert restored.reasoning_effort == "high"
+
+    chat = select_chat_options(restored, user_kwargs={}, has_tools=False)
+    assert "reasoning_effort" not in chat
+    responses = select_responses_options(
+        restored, user_kwargs={}, include=None, store=False
+    )
+    assert "reasoning" not in responses
 
 
 def test_extended_thinking_budget_clamped_below_max_tokens():

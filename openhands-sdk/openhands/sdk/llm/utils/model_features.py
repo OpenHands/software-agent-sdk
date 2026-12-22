@@ -35,6 +35,9 @@ def model_matches(model: str | None, patterns: Iterable[str]) -> bool:
 @dataclass(frozen=True)
 class ModelFeatures:
     supports_reasoning_effort: bool
+    # Declared allowed reasoning_effort values, in preference order. None means
+    # the model/profile did not declare a value set (legacy behavior).
+    reasoning_effort_levels: tuple[str, ...] | None
     thinking_mode: Literal["adaptive", "manual", "none", "unknown"]
     supports_sampling_params: bool | None
     supports_extended_thinking: bool
@@ -329,6 +332,20 @@ def _optional_bool(source: Mapping[str, Any] | None, key: str) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _optional_string_tuple(
+    source: Mapping[str, Any] | None, key: str
+) -> tuple[str, ...] | None:
+    if source is None:
+        return None
+    value = source.get(key)
+    if not isinstance(value, (list, tuple)):
+        return None
+    levels = tuple(
+        item.strip().lower() for item in value if isinstance(item, str) and item.strip()
+    )
+    return levels or None
+
+
 ALLOWED_OPENAI_PARAMS_KEY = "allowed_openai_params"
 
 _REQUEST_PARAM_CAPABILITIES: dict[str, str] = {
@@ -397,6 +414,21 @@ def get_features(
         reasoning = False
     # Generic supports_reasoning=True does not authorize reasoning_effort.
     reasoning = resolve("supports_reasoning_effort", reasoning)
+    reasoning_levels: tuple[str, ...] | None = None
+    level_sources = [
+        ("caller", _optional_string_tuple(overrides, "reasoning_effort_levels")),
+        (
+            "endpoint" if endpoint else "litellm",
+            _optional_string_tuple(metadata, "reasoning_effort_levels")
+            if endpoint
+            else None,
+        ),
+    ]
+    for source, levels in level_sources:
+        if levels is not None:
+            reasoning_levels = levels
+            sources["reasoning_effort_levels"] = source
+            break
     if metadata.get("supports_adaptive_thinking") is True:
         metadata["thinking_mode"] = "adaptive"
     thinking = "unknown" if metadata.get("supports_reasoning") is True else "none"
@@ -441,6 +473,7 @@ def get_features(
         sampling = _optional_bool(metadata, "supports_sampling_params")
     return ModelFeatures(
         supports_reasoning_effort=reasoning,
+        reasoning_effort_levels=reasoning_levels,
         thinking_mode=cast(Literal["adaptive", "manual", "none", "unknown"], thinking),
         supports_sampling_params=sampling,
         supports_extended_thinking=thinking == "manual",
