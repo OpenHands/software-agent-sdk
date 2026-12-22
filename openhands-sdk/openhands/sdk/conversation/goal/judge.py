@@ -6,22 +6,20 @@ critic machinery. The ``/goal`` runner uses it to drive continuation, but it
 can equally back a status command, a stop hook, or a server endpoint.
 """
 
-import asyncio
 import contextlib
 import json
-import math
 import re
 from collections.abc import Sequence
 from typing import Any
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
 from openhands.sdk.conversation.goal.prompts import (
     JUDGE_SYSTEM_PROMPT,
     JUDGE_USER_PROMPT,
 )
 from openhands.sdk.event import Event, LLMConvertibleEvent
-from openhands.sdk.llm import LLM, LLMResponse, Message, TextContent, content_to_str
+from openhands.sdk.llm import LLM, Message, TextContent, content_to_str
 from openhands.sdk.logger import get_logger
 
 
@@ -45,64 +43,19 @@ class GoalVerdict(BaseModel):
     )
 
 
-def judge_goal(
-    judge_llm: LLM,
-    objective: str,
-    events: Sequence[Event],
-    *,
-    require_valid: bool = False,
-) -> GoalVerdict:
-    """Audit the transcript with an incomplete fallback for malformed replies.
+def judge_goal(judge_llm: LLM, objective: str, events: Sequence[Event]) -> GoalVerdict:
+    """Audit the transcript and decide whether ``objective`` is complete.
 
-    Set ``require_valid=True`` to retry once and raise if parsing still fails.
+    Args:
+        judge_llm: The second LLM that grades completion.
+        objective: The goal to audit against.
+        events: Conversation events (non-LLM events are ignored).
+
+    Returns:
+        A GoalVerdict. On a judge response that cannot be parsed, returns a
+        conservative low score so the caller keeps working rather than
+        falsely finishing.
     """
-    llm, messages = _prepare_judge(judge_llm, objective, events)
-    for _ in range(2 if require_valid else 1):
-        verdict = _parse_verdict(llm.completion(messages=messages).message)
-        if verdict is not None:
-            return verdict
-    return _invalid_verdict(require_valid)
-
-
-async def ajudge_goal(
-    judge_llm: LLM,
-    objective: str,
-    events: Sequence[Event],
-    *,
-    require_valid: bool = False,
-) -> GoalVerdict:
-    llm, messages = _prepare_judge(judge_llm, objective, events)
-    for _ in range(2 if require_valid else 1):
-        response = await _acomplete(llm, messages)
-        verdict = _parse_verdict(response.message)
-        if verdict is not None:
-            return verdict
-    return _invalid_verdict(require_valid)
-
-
-async def _acomplete(llm: LLM, messages: list[Message]) -> LLMResponse:
-    if (
-        type(llm).acompletion is not LLM.acompletion
-        or type(llm).completion is LLM.completion
-    ):
-        return await llm.acompletion(messages=messages)
-
-    worker = asyncio.create_task(asyncio.to_thread(llm.completion, messages=messages))
-    try:
-        return await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        # Drain the synchronous request before releasing ownership.
-        while not worker.done():
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.shield(worker)
-        if not worker.cancelled():
-            worker.exception()
-        raise
-
-
-def _prepare_judge(
-    judge_llm: LLM, objective: str, events: Sequence[Event]
-) -> tuple[LLM, list[Message]]:
     convertible = [e for e in events if isinstance(e, LLMConvertibleEvent)]
     transcript = _render_transcript(convertible)
     system_prompt = JUDGE_SYSTEM_PROMPT
@@ -113,10 +66,17 @@ def _prepare_judge(
     # of an on_token callback when stream=True.
     if judge_llm.stream:
         judge_llm = judge_llm.model_copy(update={"stream": False})
-    return judge_llm, [
-        Message(role="system", content=[TextContent(text=system_prompt)]),
-        Message(role="user", content=[TextContent(text=user_prompt)]),
-    ]
+    # Build a canonical system + user pair: steering/format instructions live in
+    # the system message, the objective + transcript payload in the user message.
+    response = judge_llm.completion(
+        messages=[
+            Message(role="system", content=[TextContent(text=system_prompt)]),
+            Message(role="user", content=[TextContent(text=user_prompt)]),
+        ]
+    )
+    verdict = _parse_verdict(response.message)
+    logger.debug("judge_goal verdict: %s", verdict)
+    return verdict
 
 
 def _render_transcript(events: Sequence[LLMConvertibleEvent]) -> str:
@@ -135,39 +95,36 @@ def _render_transcript(events: Sequence[LLMConvertibleEvent]) -> str:
     return "\n\n".join(f"{role}: {text}" for role, text in turns)
 
 
-def _parse_verdict(message: Message) -> GoalVerdict | None:
+def _parse_verdict(message: Message) -> GoalVerdict:
+    """Normalize the judge response into a GoalVerdict, conservatively."""
     raw = "\n".join(content_to_str(message.content)).strip()
 
-    data: Any = None
+    data: dict[str, Any] | None = None
     candidates = [raw]
     block = re.search(r"\{.*\}", raw, re.DOTALL)
     if block:
         candidates.append(block.group(0))
     for candidate in candidates:
-        with contextlib.suppress(ValueError, RecursionError):
-            data = json.loads(candidate)
-            break
+        with contextlib.suppress(json.JSONDecodeError):
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                data = parsed
+                break
 
-    if isinstance(data, dict):
-        score = data.get("score")
-        if score is None:
-            score = 0.0
-        elif isinstance(score, str):
-            with contextlib.suppress(ValueError):
-                score = float(score)
-        if data.get("missing") is None:
-            data["missing"] = ""
-        if type(score) is int or (type(score) is float and math.isfinite(score)):
-            data["score"] = max(0.0, min(1.0, score))
-            with contextlib.suppress(ValidationError):
-                return GoalVerdict.model_validate(data, strict=True)
+    if data is None:
+        logger.warning("judge_goal: could not parse verdict: %r", raw)
+        return GoalVerdict(
+            score=0.0, complete=False, missing="Judge verdict could not be parsed."
+        )
 
-    logger.warning("judge_goal: could not parse verdict")
-    return None
+    try:
+        score = float(data.get("score", 0.0))
+    except (TypeError, ValueError):
+        score = 0.0
+    score = max(0.0, min(1.0, score))
 
-
-def _invalid_verdict(require_valid: bool) -> GoalVerdict:
-    reason = "Judge verdict could not be parsed."
-    if require_valid:
-        raise ValueError(reason)
-    return GoalVerdict(score=0.0, complete=False, missing=reason)
+    return GoalVerdict(
+        score=score,
+        complete=bool(data.get("complete", score >= 1.0)),
+        missing=str(data.get("missing") or ""),
+    )

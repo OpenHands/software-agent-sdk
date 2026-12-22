@@ -44,7 +44,6 @@ from openhands.sdk.conversation import RemoteConversation
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.exceptions import WebSocketConnectionError
-from openhands.sdk.conversation.goal.prompts import FOLLOWUP_PROMPT
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -430,106 +429,6 @@ def test_pending_question_blocks_goal_resume_over_http(
             assert completed.wait(15)
             assert find_pending_ask(conversation.state.events) is None
             assert marker.exists()
-    finally:
-        conversation.close()
-
-
-def test_goal_blocked_correction_returns_control_over_http(
-    server_env, monkeypatch, patched_llm
-):
-    judge_failure = '{"score":0.2,"complete":false,"missing":"tests"}'
-    llm = TestLLM.from_messages(
-        [
-            Message(role="assistant", content=[TextContent(text=text)])
-            for text in (
-                "Initial reply",
-                judge_failure,
-                "Corrected draft",
-                '{"score":1,"complete":true,"missing":""}',
-            )
-        ]
-    )
-
-    async def complete(self, messages, **kwargs):
-        return await llm.acompletion(messages, **kwargs)
-
-    monkeypatch.setattr(LLM, "acompletion", complete)
-    terminal = Queue()
-
-    def on_event(event):
-        if isinstance(event, ConversationStateUpdateEvent) and event.key == "goal":
-            if not event.value["active"]:
-                terminal.put(event.value)
-
-    marker = Path(server_env["workspace_path"]) / "allow-goal-feedback"
-    command = python_command(
-        "import pathlib, sys; "
-        f"allowed = pathlib.Path({str(marker)!r}).exists(); "
-        "sys.exit(0 if 'Ship the fix' in sys.stdin.read() or allowed else 2)"
-    )
-    workspace = RemoteWorkspace(
-        host=server_env["host"], working_dir=str(server_env["workspace_path"])
-    )
-    conversation = Conversation(
-        agent=Agent(
-            llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")),
-            tools=[],
-        ),
-        workspace=workspace,
-        callbacks=[on_event],
-        visualizer=None,
-        hook_config=HookConfig(
-            user_prompt_submit=[HookMatcher(hooks=[HookDefinition(command=command)])]
-        ),
-    )
-    try:
-        path = f"/api/conversations/{conversation.id}/goal"
-        with httpx.Client(base_url=server_env["host"], timeout=15) as client:
-            client.post(path, json={"objective": "Ship the fix"}).raise_for_status()
-            status = terminal.get(timeout=15)
-            assert status["status"] == "interrupted"
-            assert status["delivery"] == "blocked"
-            assert status["verdict"]["missing"] == "tests"
-            assert status["iteration"] == 1
-            assert status["evaluation_id"]
-            assert llm.call_count == 2
-            assert (
-                sum(
-                    isinstance(e, MessageEvent) and e.source == "user"
-                    for e in conversation.state.events
-                )
-                == 1
-            )
-            ws_host = server_env["host"].replace("http://", "ws://")
-            with connect(f"{ws_host}/sockets/events/{conversation.id}") as websocket:
-                snapshot = json.loads(websocket.recv(timeout=15))
-                assert snapshot["key"] == "full_state"
-                assert snapshot["value"]["goal"] == status
-                assert "goal_log_cursor" not in snapshot["value"]
-
-            response = client.post(f"{path}/resume")
-            assert response.status_code == 400
-            assert "goal_feedback_blocked" in response.text
-
-            marker.touch()
-            conversation.send_message("I resolved the blocker.")
-            client.post(f"{path}/resume").raise_for_status()
-            final = terminal.get(timeout=15)
-            assert final["status"] == "complete" and final["iteration"] == 2
-            assert final["goal_id"] == status["goal_id"]
-            assert llm.call_count == 4
-            assert [
-                e.llm_message.content
-                for e in conversation.state.events
-                if isinstance(e, MessageEvent) and e.sender == "goal"
-            ] == [
-                [TextContent(text="Ship the fix")],
-                [
-                    TextContent(
-                        text=FOLLOWUP_PROMPT.format(iteration=1, missing="tests")
-                    )
-                ],
-            ]
     finally:
         conversation.close()
 

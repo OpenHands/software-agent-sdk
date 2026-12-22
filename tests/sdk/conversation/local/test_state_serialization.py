@@ -168,11 +168,6 @@ def test_conversation_state_persistence_save_load():
         assert loaded_state.agent.__class__ == agent.__class__
         # Test model_dump equality
         assert loaded_state.model_dump(mode="json") == state.model_dump(mode="json")
-        persisted = json.loads(
-            Path(persist_path_for_state, "base_state.json").read_text()
-        )
-        assert persisted["goal_log_cursor"] == loaded_state.goal_log_cursor == 1
-        assert "goal_log_cursor" not in loaded_state.model_dump(mode="json")
 
         # Also verify key fields are preserved
         assert loaded_state.id == state.id

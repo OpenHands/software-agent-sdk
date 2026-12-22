@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from unittest.mock import patch
+from collections.abc import Iterator
 
 import pytest
 
@@ -13,12 +13,53 @@ from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.workspace.local import LocalWorkspace
 
 
-def _step_without_history_scan(agent: Agent, conv: LocalConversation) -> None:
-    with patch.object(
-        EventLog, "__iter__", side_effect=AssertionError("history scan")
-    ) as scan:
-        agent.step(conv, on_event=conv._on_event)
-        scan.assert_not_called()
+class _LimitedIterEvents(EventLog):
+    def __init__(self, events, max_iter: int):
+        self._events = list(events)
+        # Mirror EventLog's id/index maps so id-based lookups (get_index,
+        # path_to_root, active_branch) work without touching __iter__.
+        self._id_to_idx = {e.id: i for i, e in enumerate(self._events)}
+        self._idx_to_id = {i: e.id for i, e in enumerate(self._events)}
+        self._max_iter = max_iter
+        self._iter_count = 0
+
+    def __len__(self) -> int:  # type: ignore[override]
+        return len(self._events)
+
+    def __getitem__(self, idx):  # type: ignore[override]
+        return self._events[idx]
+
+    def __iter__(self) -> Iterator:  # type: ignore[override]
+        self._iter_count += 1
+        if self._iter_count > self._max_iter:
+            raise AssertionError("events iterated too many times")
+        return iter(self._events)
+
+    def append(self, event) -> int:  # type: ignore[override]
+        self._events.append(event)
+        return len(self._events) - 1
+
+
+class _FailingIterEvents(EventLog):
+    def __init__(self, events):
+        self._events = list(events)
+        # Mirror EventLog's id/index maps so id-based lookups (get_index,
+        # path_to_root, active_branch) work without touching __iter__.
+        self._id_to_idx = {e.id: i for i, e in enumerate(self._events)}
+        self._idx_to_id = {i: e.id for i, e in enumerate(self._events)}
+
+    def __len__(self) -> int:  # type: ignore[override]
+        return len(self._events)
+
+    def __getitem__(self, idx):  # type: ignore[override]
+        return self._events[idx]
+
+    def __iter__(self) -> Iterator:  # type: ignore[override]
+        raise AssertionError("events iterated unexpectedly")
+
+    def append(self, event) -> int:  # type: ignore[override]
+        self._events.append(event)
+        return len(self._events) - 1
 
 
 def test_agent_step_latest_user_message_scan_is_bounded(tmp_path):
@@ -42,7 +83,11 @@ def test_agent_step_latest_user_message_scan_is_bounded(tmp_path):
 
     conv.state.block_message(blocked_user_msg.id, "blocked")
 
-    _step_without_history_scan(agent, conv)
+    # Replace the events list with a wrapper that would blow up if code iterates
+    # over the full history via list(state.events).
+    conv.state._events = _LimitedIterEvents(conv.state.events, max_iter=0)
+
+    agent.step(conv, on_event=conv._on_event)
 
     assert conv.state.execution_status == ConversationExecutionStatus.FINISHED
 
@@ -57,7 +102,9 @@ def test_agent_step_uses_last_user_message_id(tmp_path):
 
     conv.state.block_message(message.id, "blocked")
 
-    _step_without_history_scan(agent, conv)
+    conv.state._events = _FailingIterEvents(conv.state.events)
+
+    agent.step(conv, on_event=conv._on_event)
 
     assert conv.state.execution_status == ConversationExecutionStatus.FINISHED
 

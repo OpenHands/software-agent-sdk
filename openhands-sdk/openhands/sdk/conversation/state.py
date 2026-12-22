@@ -7,30 +7,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Self, cast
 
-from pydantic import (
-    BaseModel,
-    Field,
-    PrivateAttr,
-    SerializationInfo,
-    SerializerFunctionWrapHandler,
-    model_serializer,
-    model_validator,
-)
-from pydantic.json_schema import SkipJsonSchema
+from pydantic import Field, PrivateAttr, model_validator
 
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.context.view import View
 from openhands.sdk.conversation.conversation_stats import ConversationStats
-from openhands.sdk.conversation.event_store import (
-    ROOT_PARENT_ID,
-    UNREADABLE_EVENT_FILE_CODE,
-    EventLog,
-)
+from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
 from openhands.sdk.conversation.fifo_lock import FIFOLock
 from openhands.sdk.conversation.persistence_const import BASE_STATE, EVENTS_DIR
 from openhands.sdk.conversation.secret_registry import SecretRegistry
 from openhands.sdk.conversation.types import (
-    GOAL_LOOP_SENDER,
     ConversationCallbackType,
     ConversationID,
     ConversationTags,
@@ -42,8 +28,6 @@ from openhands.sdk.event import (
     UserRejectObservation,
 )
 from openhands.sdk.event.base import Event
-from openhands.sdk.event.conversation_error import ConversationErrorEvent
-from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.tool_outcomes import iter_tool_outcome_candidates
 from openhands.sdk.event.types import EventID
 from openhands.sdk.hooks import HookConfig
@@ -62,7 +46,6 @@ from openhands.sdk.workspace.base import BaseWorkspace
 
 
 logger = get_logger(__name__)
-LEGACY_GOAL_STATUS_SCAN_LIMIT = 500
 
 
 class ConversationExecutionStatus(str, Enum):
@@ -148,12 +131,6 @@ class InvalidExecutionStatusTransitionError(ValueError):
         self.current = current
         self.target = target
         self.reason = reason
-
-
-class GoalReceipt(BaseModel):
-    id: EventID
-    parent_id: EventID | None = None
-    timestamp: str
 
 
 class ConversationState(OpenHandsModel):
@@ -324,12 +301,18 @@ class ConversationState(OpenHandsModel):
         "See https://docs.openhands.dev/sdk/guides/convo-persistence#how-state-persistence-works",
     )
 
+    # Latest /goal loop status, kept on the state so it is never searched for
+    # in the event log (which can hold tens of thousands of events).
     goal: dict[str, Any] | None = Field(
         default=None,
-        description="Latest /goal loop status as a GoalStatus payload, or None.",
+        description=(
+            "Latest status of this conversation's /goal loop, as a GoalStatus "
+            "payload (active, status, iteration, max_iterations, objective, "
+            "verdict). ``None`` if no goal loop has run, or for conversations "
+            "saved before this field existed. Each change is also published as "
+            "a ConversationStateUpdateEvent with key 'goal'."
+        ),
     )
-    goal_receipt: GoalReceipt | None = Field(default=None)
-    goal_log_cursor: SkipJsonSchema[int | None] = Field(default=None, exclude=True)
 
     # Hook configuration for the conversation
     hook_config: HookConfig | None = Field(
@@ -370,19 +353,6 @@ class ConversationState(OpenHandsModel):
     _dirty: bool = PrivateAttr(default=False)  # pending unsaved field changes
     # The pending changes already failed to save and that error was raised once.
     _save_failure_raised: bool = PrivateAttr(default=False)
-
-    @model_serializer(mode="wrap")
-    def _serialize_goal_cursor(
-        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
-    ):
-        payload = handler(self)
-        if (
-            self.goal_log_cursor is not None
-            and isinstance(info.context, dict)
-            and info.context.get("persist_goal_cursor")
-        ):
-            payload["goal_log_cursor"] = self.goal_log_cursor
-        return payload
 
     @model_validator(mode="before")
     @classmethod
@@ -425,6 +395,11 @@ class ConversationState(OpenHandsModel):
             return None
         if len(self._events) == 0:
             return None
+        from openhands.sdk.event.conversation_error import ConversationErrorEvent
+        from openhands.sdk.event.conversation_state import (
+            ConversationStateUpdateEvent,
+        )
+
         artifacts = (ConversationStateUpdateEvent, ConversationErrorEvent)
         for i in range(len(self._events) - 1, -1, -1):
             if not isinstance(self._events[i], artifacts):
@@ -527,135 +502,15 @@ class ConversationState(OpenHandsModel):
         seq = self._events.append(event)
         # ConversationStateUpdateEvent is a state-sync artifact, not a tree node;
         # advancing HEAD for it would recurse (moving HEAD re-emits one).
-        if isinstance(event, ConversationStateUpdateEvent):
-            if event.key == "goal":
-                self._remember_goal_event(event)
-                self.save_soon()
-        else:
+        from openhands.sdk.event.conversation_state import (
+            ConversationStateUpdateEvent,
+        )
+
+        if not isinstance(event, ConversationStateUpdateEvent):
             self.leaf_event_id = event.id
             if self.head_is_empty:  # HEAD now points at a real event again
                 self.head_is_empty = False
         return seq
-
-    def _remember_goal_event(self, event: ConversationStateUpdateEvent) -> None:
-        # The event being appended already carries this state update.
-        value = event.value if isinstance(event.value, dict) else None
-        receipt = GoalReceipt(
-            id=event.id, parent_id=event.parent_id, timestamp=event.timestamp
-        )
-        super().__setattr__("goal", value)
-        super().__setattr__("goal_receipt", receipt if value is not None else None)
-
-    def _recover_running_head(self, cursor: int | None) -> bool:
-        if (
-            cursor is None
-            or self.head_is_empty
-            or self.execution_status != ConversationExecutionStatus.RUNNING
-            or self.goal is None
-            or not self.goal.get("active")
-            or self.goal.get("phase") != "running"
-        ):
-            return False
-        head = self._uncommitted_head(cursor)
-        return head is not None and self._advance_recovered_head(head)
-
-    def _uncommitted_head(self, cursor: int) -> EventID | None:
-        events = self._events
-        start = events.index_after_seq(cursor)
-        if len(events) - start > LEGACY_GOAL_STATUS_SCAN_LIMIT:
-            return None
-        head = None
-        for i in range(start, len(events)):
-            cursor += 1
-            event = events[i]
-            if events.get_seq(i) != cursor or (
-                isinstance(event, ConversationErrorEvent)
-                and event.code == UNREADABLE_EVENT_FILE_CODE
-            ):
-                return None
-            if not isinstance(
-                event, (ConversationStateUpdateEvent, ConversationErrorEvent)
-            ):
-                head = event.id
-        return head
-
-    def _advance_recovered_head(self, event_id: EventID) -> bool:
-        leaf = self._resolve_active_leaf()
-        if leaf is not None and not any(
-            event.id == leaf for event in self._events.walk_back(event_id, until=leaf)
-        ):
-            return False
-        self.leaf_event_id = event_id
-        self.head_is_empty = False
-        return True
-
-    def _recover_ready_goal_head(
-        self, cursor: int, event: ConversationStateUpdateEvent
-    ) -> None:
-        value = event.value
-        if (
-            not isinstance(value, dict)
-            or value.get("phase") != "ready"
-            or value.get("delivery") != "delivered"
-            or not value.get("active")
-            or event.parent_id is None
-            or event.parent_id not in self._events
-        ):
-            return
-        index = self._events.get_index(event.parent_id)
-        prompt = self._events[index]
-        if (
-            self._uncommitted_head(cursor) == prompt.id
-            and isinstance(prompt, MessageEvent)
-            and prompt.sender == GOAL_LOOP_SENDER
-            and self._advance_recovered_head(prompt.id)
-        ):
-            if self.execution_status in (_Status.FINISHED, _Status.STUCK):
-                self.transition(_Status.IDLE, "recovered delivered goal prompt")
-
-    def _recover_goal_state(self) -> bool:
-        events = self._events
-        cursor = self.goal_log_cursor
-        end = len(events)
-        latest = events.get_seq(end - 1) if end else -1
-        if cursor == latest:
-            return False
-        uncommitted = 0 if cursor is None else events.index_after_seq(cursor)
-        start = max(uncommitted, end - LEGACY_GOAL_STATUS_SCAN_LIMIT)
-        try:
-            expected_seq = latest
-            for i in range(end - 1, start - 1, -1):
-                if cursor is not None and events.get_seq(i) != expected_seq:
-                    raise ValueError("A missing event may contain a goal receipt")
-                expected_seq -= 1
-                event = events[i]
-                if (
-                    isinstance(event, ConversationErrorEvent)
-                    and event.code == UNREADABLE_EVENT_FILE_CODE
-                ):
-                    raise ValueError("An unreadable event may contain a goal receipt")
-                if (
-                    not isinstance(event, ConversationStateUpdateEvent)
-                    or event.key != "goal"
-                ):
-                    continue
-                if cursor is not None or self.goal is None or self.goal == event.value:
-                    self._remember_goal_event(event)
-                    if cursor is not None:
-                        self._recover_ready_goal_head(cursor, event)
-                break
-            else:
-                if cursor is not None and (
-                    start > uncommitted or expected_seq > cursor
-                ):
-                    self.goal = None
-                    self.goal_receipt = None
-        except Exception:
-            logger.warning("Could not recover goal status", exc_info=True)
-            self.goal = None
-            self.goal_receipt = None
-        self.goal_log_cursor = latest
-        return True
 
     @property
     def view(self) -> View:
@@ -755,7 +610,7 @@ class ConversationState(OpenHandsModel):
         If a cipher is configured, secrets will be encrypted. Otherwise, they
         will be redacted (serialized as '**********').
         """
-        context = {**cipher_context(self._cipher), "persist_goal_cursor": True}
+        context = cipher_context(self._cipher)
         # Warn if secrets exist but no cipher is configured
         if not self._cipher and self.secret_registry.secret_sources:
             logger.warning(
@@ -763,11 +618,6 @@ class ConversationState(OpenHandsModel):
                 f"{len(self.secret_registry.secret_sources)} secret(s) will be "
                 "redacted and lost on restore. Consider providing a cipher to "
                 "preserve secrets."
-            )
-        if self.goal_log_cursor is not None:
-            super().__setattr__(
-                "goal_log_cursor",
-                self._events.get_seq(-1) if len(self._events) else -1,
             )
         payload = self.model_dump_json(exclude_none=True, context=context)
         if self._write_guard is None:
@@ -869,9 +719,6 @@ class ConversationState(OpenHandsModel):
             state._fs = file_store
             state._events = EventLog(file_store, dir_path=EVENTS_DIR)
             state._cipher = cipher
-            goal_cursor = state.goal_log_cursor
-            goal_recovered = state._recover_goal_state()
-            head_recovered = state._recover_running_head(goal_cursor)
             head_repaired = state._repair_missing_leaf()
 
             # Cold-load: rebuild the cached view with full property
@@ -881,7 +728,7 @@ class ConversationState(OpenHandsModel):
 
             # Commit runtime-provided values (may autosave)
             state._autosave_enabled = True
-            if head_repaired or head_recovered or goal_recovered:
+            if head_repaired:  # persist it so the next load does not repeat it
                 state._save_base_state(file_store)
             # Agent: base_state.json is the single source of truth. When the
             # caller does not supply an agent (``agent is None``), keep the
@@ -921,7 +768,6 @@ class ConversationState(OpenHandsModel):
             tags=tags or {},
             ambient_plugin_skills=[],
             ambient_plugin_mcp_servers=[],
-            goal_log_cursor=-1,
         )
         state._fs = file_store
         state._events = EventLog(file_store, dir_path=EVENTS_DIR)
@@ -942,8 +788,6 @@ class ConversationState(OpenHandsModel):
         _sentinel = object()
         old = getattr(self, name, _sentinel)
         super().__setattr__(name, value)
-        if name == "goal" and old != value:
-            super().__setattr__("goal_receipt", None)
 
         is_field = name in self.__class__.model_fields
         autosave_enabled = self._autosave_enabled
@@ -973,9 +817,14 @@ class ConversationState(OpenHandsModel):
             if (
                 callback is not None
                 and old is not _sentinel
-                and name not in ("leaf_event_id", "head_is_empty", "goal_log_cursor")
+                and name not in ("leaf_event_id", "head_is_empty")
             ):
                 try:
+                    # Import here to avoid circular imports
+                    from openhands.sdk.event.conversation_state import (
+                        ConversationStateUpdateEvent,
+                    )
+
                     # Create a ConversationStateUpdateEvent with the changed field
                     state_update_event = ConversationStateUpdateEvent(
                         key=name, value=value
