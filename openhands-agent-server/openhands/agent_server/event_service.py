@@ -65,6 +65,7 @@ from openhands.sdk.conversation.goal import (
     GoalStep,
     GoalVerdict,
 )
+from openhands.sdk.conversation.goal._confirmation import _require_confirmation_off
 from openhands.sdk.conversation.goal.prompts import RESUME_PROMPT
 from openhands.sdk.conversation.impl.local_conversation import (
     ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID,
@@ -1048,7 +1049,17 @@ class EventService:
             if sender is not None
             else self._conversation.send_message
         )
-        await self.run_state_op(send_message, message)
+        if _from_goal_loop:
+            state = self._conversation._state
+
+            def _send_goal_message() -> None:
+                with state:
+                    _require_confirmation_off(state)
+                    send_message(message)
+
+            await self.run_state_op(_send_goal_message)
+        else:
+            await self.run_state_op(send_message, message)
         if run:
             if self._explicit_interrupt_generation != explicit_interrupt_generation:
                 return
@@ -1819,6 +1830,8 @@ class EventService:
 
             # Capture conversation reference for the closure
             conversation = self._conversation
+            if asyncio.current_task() is self._goal_loop_task:
+                await self.run_state_op(_require_confirmation_off, conversation._state)
 
             # Start run in background
             loop = asyncio.get_running_loop()
@@ -2145,12 +2158,13 @@ class EventService:
     ) -> None:
         conversation = self.get_conversation()
 
-        def _require_answered() -> None:
+        def _require_startable() -> None:
             with conversation._state:
+                _require_confirmation_off(conversation._state)
                 if find_pending_ask_back(conversation._state.walk_back()) is not None:
                     raise ValueError("pending_ask")
 
-        await self.run_state_op(_require_answered)
+        await self.run_state_op(_require_startable)
         if self._closing:
             raise ServiceInactive()
         # Reserve capacity before spawning the loop so a full server refuses
@@ -2190,7 +2204,8 @@ class EventService:
             # Snapshot events under the conversation lock, then judge (an LLM
             # call) with the lock released -- both on this worker thread.
             with conversation._state:
-                events = list(conversation._state.events)
+                _require_confirmation_off(conversation._state)
+                events = conversation._state.active_branch()
             with bind_capture(conversation):
                 return controller.on_run_finished(events)
 
@@ -2218,6 +2233,8 @@ class EventService:
 
             def _persist() -> None:
                 with conversation._state:
+                    if status != "interrupted":
+                        _require_confirmation_off(conversation._state)
                     conversation._state.goal = status_payload
 
             await self.run_state_op(_persist)
@@ -2261,12 +2278,12 @@ class EventService:
                     await _emit_status(active=False, status="interrupted")
                     return
                 if isinstance(step, GoalDone):
-                    self._goal_loop_outcome = step.outcome
                     await _emit_status(
                         active=False,
                         status=step.outcome.status,
                         verdict=step.outcome.verdict,
                     )
+                    self._goal_loop_outcome = step.outcome
                     logger.info(
                         "Goal %s after %d round(s)",
                         step.outcome.status,

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from openhands.sdk.conversation.goal._confirmation import _require_confirmation_off
 from openhands.sdk.conversation.goal.controller import (
     GoalAsked,
     GoalController,
@@ -53,14 +54,18 @@ def run_goal(
         max_iterations: Hard cap on audit rounds before giving up.
     """
     controller = GoalController(objective, judge_llm, max_iterations=max_iterations)
+    _require_confirmation_off(conversation.state)
     pending = find_pending_ask(conversation.state.events)
     if pending is not None:
         return GoalAsked(ask_id=pending.ask_id, question=pending.question)
     conversation.send_message(controller.start(), sender=GOAL_LOOP_SENDER)
     while True:
+        _require_confirmation_off(conversation.state)
         conversation.run()
+        _require_confirmation_off(conversation.state)
         with bind_capture(conversation):
             step = controller.on_run_finished(conversation.state.events)
+        _require_confirmation_off(conversation.state)
         if isinstance(step, GoalDone):
             return step.outcome
         if isinstance(step, GoalAsked):
