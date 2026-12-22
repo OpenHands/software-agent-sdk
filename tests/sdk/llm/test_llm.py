@@ -1352,7 +1352,10 @@ def test_llm_caching_support(default_llm):
     assert isinstance(caching_active, bool)
 
 
-@pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-opus-5-5"])
+@pytest.mark.parametrize(
+    "model",
+    ["claude-haiku-5-5", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"],
+)
 @pytest.mark.parametrize("prefix", ["", "anthropic/", "litellm_proxy/anthropic/"])
 @pytest.mark.parametrize("caching_prompt", [True, False])
 def test_claude_55_cache_markers_without_metadata(model, prefix, caching_prompt):

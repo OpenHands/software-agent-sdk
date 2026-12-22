@@ -27,11 +27,13 @@ VERIFIED_OPENAI_MODELS = [
     "gpt-5.2-codex",
 ]
 
-# Opus: 5.5 and 5. Sonnet: 5.5 and 5. Haiku: 5.5 and 4.5.
-# Fable: 5.2 and 5.1; 5 remains available for existing users.
+# Opus: 5.6 and 5.5. Sonnet: 5.6 and 5.5. Haiku: 5.5 and 4.5. Fable: 5.2 and 5.1.
+# Opus 5, Sonnet 5 and Fable 5 remain available for existing users.
 VERIFIED_ANTHROPIC_MODELS = [
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-haiku-5-5",
@@ -130,7 +132,9 @@ VERIFIED_QWEN_MODELS = [
 # corresponds to ``openrouter/anthropic/claude-opus-5``). Keep only the frontier
 # routes the OpenHands proxy serves, using OpenRouter's actual model ids.
 VERIFIED_OPENROUTER_MODELS = [
+    "anthropic/claude-opus-5.6",
     "anthropic/claude-opus-5",
+    "anthropic/claude-sonnet-5.6",
     "anthropic/claude-sonnet-5.5",
     "anthropic/claude-sonnet-5",
     "anthropic/claude-haiku-5.5",
@@ -188,8 +192,10 @@ VERIFIED_DIGITALOCEAN_MODELS = [
 # What the ``openhands/`` provider serves. Same rule; every entry must also be in
 # a provider list above, except OpenHands-only models.
 VERIFIED_OPENHANDS_MODELS = [
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-fable-5-2",
