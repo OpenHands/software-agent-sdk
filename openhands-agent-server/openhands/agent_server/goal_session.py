@@ -46,19 +46,25 @@ class GoalRun:
 def last_goal_event(
     conversation: LocalConversation,
 ) -> ConversationStateUpdateEvent | None:
-    # State updates are side records, so walk_back() never visits them.
-    events = conversation.state.events
-    for i in range(len(events) - 1, -1, -1):
-        event = events[i]
-        if isinstance(event, ConversationStateUpdateEvent) and event.key == "goal":
-            return event
-    return None
+    state = conversation.state
+    receipt = state.goal_receipt
+    if state.goal is None or receipt is None:
+        return None
+    return ConversationStateUpdateEvent(
+        id=receipt.id,
+        parent_id=receipt.parent_id,
+        timestamp=receipt.timestamp,
+        key="goal",
+        value=state.goal,
+    )
 
 
 def _new_work_since_block(
     conversation: LocalConversation, receipt: ConversationStateUpdateEvent
 ) -> bool:
     state = conversation.state
+    if receipt.id not in state.events:
+        return False
     start = state.events.get_index(receipt.id) + 1
     # Internal recovery messages also use source="user" and no sender.
     submitted = next(
@@ -78,13 +84,22 @@ def _new_work_since_block(
 
 def _resumable(
     conversation: LocalConversation,
-) -> tuple[ConversationStateUpdateEvent, GoalStatus]:
-    event = last_goal_event(conversation)
-    if event is None:
+) -> tuple[ConversationStateUpdateEvent | None, GoalStatus]:
+    value = conversation.state.goal
+    if value is None:
         raise ValueError("no_resumable_goal")
-    last = GoalStatus.model_validate(event.value)
+    last = GoalStatus.model_validate(value)
     if last.status != "interrupted":
         raise ValueError("no_resumable_goal")
+    event = last_goal_event(conversation)
+    if event is None:
+        if (
+            last.goal_id is not None
+            or last.policy_id is not None
+            or last.phase is not None
+        ):
+            raise ValueError("goal_reconciliation_required")
+        return None, last
     anchor = event.parent_id
     if anchor not in (None, ROOT_PARENT_ID) and not any(
         e.id == anchor for e in conversation.state.walk_back(until=anchor)
@@ -213,7 +228,7 @@ class GoalSession:
             if self.status and status == "interrupted"
             else self.conversation.state._resolve_active_leaf()
         )
-        self.status = ConversationStateUpdateEvent(
+        event = ConversationStateUpdateEvent(
             key="goal",
             parent_id=anchor,
             value=GoalStatus(
@@ -231,6 +246,9 @@ class GoalSession:
                 delivery=delivery,
             ).model_dump(),
         )
+        stamped = self.conversation.state._stamp_parent_id(event)
+        assert isinstance(stamped, ConversationStateUpdateEvent)
+        self.status = stamped
         self.closed = status != "running"
         if self.closed:
             # Final judge usage changes stats in place, outside the agent run.
@@ -331,8 +349,8 @@ class GoalSession:
     def _owns_status(self) -> bool:
         if self.status is None:
             return True
-        latest = last_goal_event(self.conversation)
-        return latest is not None and latest.id == self.status.id
+        receipt = self.conversation.state.goal_receipt
+        return receipt is not None and receipt.id == self.status.id
 
     def begin(self, current: Callable[[], bool]) -> None:
         with self.conversation.state:

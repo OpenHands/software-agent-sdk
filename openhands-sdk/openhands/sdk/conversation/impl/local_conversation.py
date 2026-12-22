@@ -1231,17 +1231,30 @@ class LocalConversation(BaseConversation):
                 source_events = list(self._state.events)
                 fork_leaf = self._state.leaf_event_id
 
+            last_goal = None
             for event in source_events:
                 copied = fork_conv._project_native_tool_outcome(
                     _copy_event_for_fork(event, self._state.events)
                 )
                 fork_conv._state.events.append(copied)
-            fork_conv._state.leaf_event_id = fork_leaf
-            # A full fork inherits the source's empty-HEAD state; a branch slice
-            # roots HEAD at a real event (from_event_id), so it is never empty.
-            fork_conv._state.head_is_empty = (
-                self._state.head_is_empty if from_event_id is None else False
-            )
+                if (
+                    isinstance(copied, ConversationStateUpdateEvent)
+                    and copied.key == "goal"
+                ):
+                    last_goal = copied
+            with fork_conv._state:
+                if from_event_id is None:
+                    fork_conv._state.goal = copy.deepcopy(self._state.goal)
+                    fork_conv._state.goal_receipt = copy.deepcopy(
+                        self._state.goal_receipt
+                    )
+                elif last_goal is not None:
+                    fork_conv._state._remember_goal_event(last_goal)
+                fork_conv._state.leaf_event_id = fork_leaf
+                fork_conv._state.head_is_empty = (
+                    self._state.head_is_empty if from_event_id is None else False
+                )
+                fork_conv._state.save_soon()
             if agent is None:
                 fork_conv._state.ambient_plugin_skills = copy.copy(
                     self._state.ambient_plugin_skills

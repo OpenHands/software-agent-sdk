@@ -101,6 +101,7 @@ from openhands.sdk.event.conversation_state import (
 )
 from openhands.sdk.event.error_classification import ErrorClassification, FailureKind
 from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
+from openhands.sdk.event.types import ROOT_PARENT_ID
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
 from openhands.sdk.io import LocalFileStore
@@ -2233,19 +2234,23 @@ class EventService:
         conversation = self.get_conversation()
         with conversation.state:
             try:
-                event = last_goal_event(conversation)
-                if event is None:
+                value = conversation.state.goal
+                if value is None:
                     return
-                stale = GoalStatus.model_validate(event.value)
+                stale = GoalStatus.model_validate(value)
                 self._goal_feedback_blocked = stale.delivery == "blocked"
             except Exception:
                 logger.warning("Could not check the last goal status", exc_info=True)
                 return
             if stale.active:
+                event = last_goal_event(conversation)
+                if event is None and stale.goal_id is not None:
+                    return
                 conversation._on_event(
                     ConversationStateUpdateEvent(
                         key="goal",
-                        parent_id=event.parent_id,
+                        parent_id=(event.parent_id if event else None)
+                        or ROOT_PARENT_ID,
                         value=stale.model_copy(
                             update={
                                 "active": False,

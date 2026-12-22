@@ -17,8 +17,13 @@ from openhands.agent_server.event_service import EventService
 from openhands.agent_server.goal_session import GoalSession, last_goal_event
 from openhands.agent_server.models import StoredConversation
 from openhands.sdk.agent import Agent
+from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.goal.prompts import RESUME_PROMPT
-from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.conversation.persistence_const import BASE_STATE
+from openhands.sdk.conversation.state import (
+    ConversationExecutionStatus,
+    ConversationState,
+)
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
@@ -721,18 +726,13 @@ def _reopen(service: EventService, tmp_path) -> EventService:
 def _persist_goal_status(service: EventService, **value) -> None:
     conversation = service.get_conversation()
     with conversation._state:
-        conversation._on_event(
-            ConversationStateUpdateEvent(
-                key="goal",
-                value={
-                    "iteration": 1,
-                    "max_iterations": 5,
-                    "objective": "build x",
-                    "verdict": None,
-                    **value,
-                },
-            )
-        )
+        conversation._state.goal = {
+            "iteration": 1,
+            "max_iterations": 5,
+            "objective": "build x",
+            "verdict": None,
+            **value,
+        }
 
 
 @pytest.mark.asyncio
@@ -1399,3 +1399,203 @@ async def test_blocked_correction_recovers_after_new_persisted_work(
         assert judge.call_count == 2
     finally:
         await service.close()
+
+
+def _append_agent_messages(service: EventService, count: int) -> None:
+    conversation = service.get_conversation()
+    with conversation._state:
+        for i in range(count):
+            conversation._on_event(
+                MessageEvent(
+                    source="agent",
+                    llm_message=Message(
+                        role="assistant", content=[TextContent(text=f"note {i}")]
+                    ),
+                )
+            )
+
+
+def _count_event_reads():
+    """Count events touched through the log's index and iterator paths."""
+    calls = {"n": 0}
+    get_item = EventLog._get_single_item
+    read_event = EventLog._read_event
+
+    def counting_get_item(self, idx):
+        calls["n"] += 1
+        return get_item(self, idx)
+
+    def counting_read_event(self, i, path):
+        calls["n"] += 1
+        return read_event(self, i, path)
+
+    patches = (
+        patch.object(EventLog, "_get_single_item", counting_get_item),
+        patch.object(EventLog, "_read_event", counting_read_event),
+    )
+    return calls, patches
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_goal", [False, True], ids=["no-goal", "goal"])
+async def test_goal_status_lookups_never_read_the_event_log(
+    event_service, tmp_path, with_goal
+):
+    await _start(event_service, tmp_path, "noop")
+    if with_goal:
+        _persist_goal_status(event_service, active=True, status="running")
+    _append_agent_messages(event_service, 300)
+    await event_service.close()
+
+    restarted = _reopen(event_service, tmp_path)
+    await restarted.start()
+    try:
+        calls, (p1, p2) = _count_event_reads()
+        with p1, p2:
+            restarted._reconcile_stale_goal_status()
+            conversation = restarted.get_conversation()
+            last = conversation.state.goal
+            receipt = last_goal_event(conversation)
+            with conversation.state:
+                assert not conversation.state._recover_goal_state()
+        assert calls["n"] == 0
+        if with_goal:
+            assert last is not None
+            assert last["status"] == "interrupted"
+            assert receipt is not None and receipt.value == last
+        else:
+            assert last is None and receipt is None
+    finally:
+        await restarted.close()
+
+
+def _goal_state_file(service: EventService, tmp_path):
+    return tmp_path / "conversations" / service.stored.id.hex / BASE_STATE
+
+
+def _strip_goal_snapshot(service: EventService, tmp_path, *, keep_status=False):
+    path = _goal_state_file(service, tmp_path)
+    data = json.loads(path.read_text())
+    if not keep_status:
+        data.pop("goal", None)
+    data.pop("goal_receipt", None)
+    data.pop("goal_log_cursor", None)
+    path.write_text(json.dumps(data))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keep_status", [False, True], ids=["legacy-events", "state-only"]
+)
+async def test_restart_adopts_a_legacy_goal_status_from_the_log_tail(
+    event_service, tmp_path, keep_status
+):
+    await _start(event_service, tmp_path, "noop")
+    _persist_goal_status(event_service, active=True, status="running")
+    _append_agent_messages(event_service, 5)
+    await event_service.close()
+    _strip_goal_snapshot(event_service, tmp_path, keep_status=keep_status)
+
+    restarted = _reopen(event_service, tmp_path)
+    await restarted.start()
+    try:
+        goal = restarted.get_conversation()._state.goal
+        assert goal is not None
+        assert goal["status"] == "interrupted"
+        assert goal["iteration"] == 1
+        updates = _goal_status_updates(restarted)
+        assert [u["status"] for u in updates] == ["running", "interrupted"]
+
+        restarted.get_conversation().switch_llm(
+            _scripted("resumed and finished", usage_id="agent")
+        )
+        await restarted.resume_goal_loop(judge_llm=_scripted(_DONE, usage_id="judge"))
+        task = restarted._goal_loop_task
+        assert task is not None
+        await asyncio.wait_for(task, timeout=15)
+        outcome = restarted._goal_loop_outcome
+        assert outcome is not None
+        assert outcome.status == "complete"
+        assert outcome.iterations == 2
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_goal_status_search_stays_within_the_log_tail(
+    event_service, tmp_path
+):
+    await _start(event_service, tmp_path, "noop")
+    _persist_goal_status(event_service, active=False, status="interrupted")
+    _append_agent_messages(event_service, 50)
+    await event_service.close()
+
+    _strip_goal_snapshot(event_service, tmp_path)
+    restarted = _reopen(event_service, tmp_path)
+    counts = []
+    recover = ConversationState._recover_goal_state
+
+    def count_recovery(state):
+        calls, (p1, p2) = _count_event_reads()
+        with p1, p2:
+            recovered = recover(state)
+        counts.append(calls["n"])
+        return recovered
+
+    with (
+        patch("openhands.sdk.conversation.state.LEGACY_GOAL_STATUS_SCAN_LIMIT", 20),
+        patch.object(ConversationState, "_recover_goal_state", count_recovery),
+    ):
+        await restarted.start()
+        try:
+            assert 0 < counts[0] <= 40
+            conversation = restarted.get_conversation()
+            assert conversation.state.goal is None
+            with conversation.state:
+                assert not conversation.state._recover_goal_state()
+            assert counts[1:] == [0]
+            with pytest.raises(ValueError, match="no_resumable_goal"):
+                await restarted.resume_goal_loop(
+                    judge_llm=_scripted(_DONE, usage_id="judge")
+                )
+        finally:
+            await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_restart_recovers_a_goal_event_after_the_saved_state(
+    event_service, tmp_path
+):
+    await _start(event_service, tmp_path, "done")
+    conversation = event_service.get_conversation()
+    judge = _scripted(_DONE, usage_id="judge")
+    session = GoalSession.prepare(conversation, "build x", judge, 1)
+    session.begin(lambda: True)
+    path = _goal_state_file(event_service, tmp_path)
+    before = path.read_bytes()
+    session.interrupt()
+    receipt = last_goal_event(conversation)
+    assert receipt is not None and receipt.value["phase"] == "ready"
+    await event_service.close()
+    path.write_bytes(before)
+
+    restarted = _reopen(event_service, tmp_path)
+    await restarted.start()
+    try:
+        conversation = restarted.get_conversation()
+        assert last_goal_event(conversation) == receipt
+        conversation.switch_llm(_scripted("done", usage_id="agent"))
+        await restarted.resume_goal_loop(judge_llm=judge)
+        task = restarted._goal_loop_task
+        assert task is not None
+        await asyncio.wait_for(task, timeout=15)
+        status = conversation.state.goal
+        assert status is not None and status["status"] == "complete"
+        assert judge.call_count == 1
+        assert [
+            e.llm_message.content
+            for e in conversation.state.events
+            if isinstance(e, MessageEvent) and e.sender == "goal"
+        ] == [[TextContent(text="build x")]]
+    finally:
+        await restarted.close()
