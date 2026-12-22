@@ -375,3 +375,48 @@ def test_goal_callable_not_evaluated_when_prompt_is_blocked(tmp_path):
         "blocked",
         0,
     )
+
+
+def test_remote_branch_preserves_parent_order_and_rejects_missing_parent():
+    from unittest.mock import MagicMock
+
+    from openhands.sdk.conversation.goal.runner import _remote_branch
+    from openhands.sdk.conversation.impl.remote_conversation import RemoteConversation
+    from openhands.sdk.event.types import ROOT_PARENT_ID
+
+    conversation = MagicMock(spec=RemoteConversation)
+    root = MessageEvent(
+        source="user",
+        llm_message=Message(role="user", content=[TextContent(text="root")]),
+        parent_id=ROOT_PARENT_ID,
+    )
+    parent = MessageEvent(
+        source="agent",
+        llm_message=Message(role="assistant", content=[TextContent(text="parent")]),
+        parent_id=root.id,
+    )
+    leaf = MessageEvent(
+        source="user",
+        llm_message=Message(role="user", content=[TextContent(text="leaf")]),
+        parent_id=parent.id,
+    )
+    abandoned = MessageEvent(
+        source="agent",
+        llm_message=Message(role="assistant", content=[TextContent(text="abandoned")]),
+        parent_id=root.id,
+    )
+    conversation.state.events._fetch_events.return_value = [
+        root,
+        leaf,
+        parent,
+        abandoned,
+    ]
+    assert _remote_branch(conversation, {"leaf_event_id": leaf.id}) == [
+        root,
+        parent,
+        leaf,
+    ]
+    assert _remote_branch(conversation, {"leaf_event_id": None}) == []
+    conversation.state.events._fetch_events.return_value = [root, leaf, abandoned]
+    with pytest.raises(RuntimeError, match="incomplete remote branch"):
+        _remote_branch(conversation, {"leaf_event_id": leaf.id})

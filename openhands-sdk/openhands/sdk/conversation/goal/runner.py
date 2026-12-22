@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 from typing import overload
 
 from openhands.sdk.conversation.base import BaseConversation
+from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.goal._confirmation import _require_confirmation_off
 from openhands.sdk.conversation.goal.controller import (
     GoalAsked,
@@ -112,6 +113,8 @@ def _run_local_goal(
         with state:
             _require_confirmation_off(state)
             _require_no_pending_actions(state)
+            if revision is not None and revision[1] != conversation._pause_requests:
+                return GoalResult("interrupted", iterations, "paused")
             if revision is not None and revision != (
                 _revision(state.walk_back()),
                 conversation._pause_requests,
@@ -179,21 +182,34 @@ def _run_local_goal(
 def _remote_branch(conversation: BaseConversation, info: dict | None) -> list[Event]:
     if not isinstance(conversation, RemoteConversation):
         return list(conversation.state.events)
-    state = conversation.state
-    state.events.reconcile()
-    events = list(state.events)
-    leaf = info.get("leaf_event_id") if info is not None else None
-    if leaf is None:
+    events = conversation.state.events._fetch_events()
+    if info is None or "leaf_event_id" not in info:
         return events
+    leaf = info["leaf_event_id"]
+    if leaf is None:
+        # Unstamped legacy histories may still have an implicit linear HEAD.
+        return [] if any(event.parent_id is not None for event in events) else events
+    indices = {event.id: index for index, event in enumerate(events)}
     branch: list[Event] = []
-    for event in reversed(events):
-        if leaf is not None and event.id != leaf:
-            continue
+    seen: set[str] = set()
+    while leaf is not None and leaf != ROOT_PARENT_ID:
+        if leaf not in indices or leaf in seen:
+            raise RuntimeError("Goal interrupted: incomplete remote branch")
+        seen.add(leaf)
+        index = indices[leaf]
+        event = events[index]
         branch.append(event)
         leaf = event.parent_id
-        if leaf == ROOT_PARENT_ID:
-            break
+        if leaf is None and index:
+            leaf = events[index - 1].id
     return list(reversed(branch))
+
+
+def _remote_budget_exhausted(info: dict | None) -> bool:
+    if info is None or info.get("max_budget_per_run") is None:
+        return False
+    stats = ConversationStats.model_validate(info.get("stats", {}))
+    return stats.get_combined_metrics().accumulated_cost >= info["max_budget_per_run"]
 
 
 def _run_remote_judge(
@@ -202,6 +218,8 @@ def _run_remote_judge(
     info = _require_confirmation_off(conversation.state)
     if pending := _ask(reversed(_remote_branch(conversation, info))):
         return pending
+    if _remote_budget_exhausted(info):
+        raise RuntimeError("Goal interrupted: budget")
     message = controller.start()
     while True:
         conversation.send_message(message, sender=GOAL_LOOP_SENDER)
@@ -235,6 +253,10 @@ def _run_remote_judge(
             return step.outcome
         if isinstance(step, GoalAsked):
             return step
+        if _remote_budget_exhausted(current):
+            return GoalOutcome(
+                status="capped", iterations=controller.iteration, verdict=step.verdict
+            )
         message = step.followup
 
 
