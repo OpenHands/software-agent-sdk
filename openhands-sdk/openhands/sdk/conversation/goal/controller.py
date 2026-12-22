@@ -102,21 +102,69 @@ def _judge_decision(ctx: GoalContext, verdict: GoalVerdict) -> Complete | Contin
     return Continue(feedback, value=verdict)
 
 
+# Provider dictionaries can carry credentials and request-specific metadata.
+_INFERENCE_KEYS = frozenset(
+    """
+    model models provider order only ignore allow_fallbacks require_parameters
+    sort quantizations data_collection zdr route
+    reasoning effort reasoning_effort summary exclude enabled thinking type
+    budget_tokens thinking_budget enable_thinking chat_template_kwargs
+    temperature top_p top_k min_p seed max_tokens max_output_tokens
+    max_completion_tokens frequency_penalty presence_penalty repetition_penalty
+    response_format verbosity stop stop_token_ids
+    """.split()
+)
+
+
+def _inference_options(value: object) -> object:
+    if isinstance(value, dict):
+        return {
+            key: _inference_options(item)
+            for key, item in value.items()
+            if key in _INFERENCE_KEYS
+        }
+    if isinstance(value, (list, tuple)):
+        return [_inference_options(item) for item in value]
+    return value if isinstance(value, (str, bool, int, float)) else None
+
+
+def _endpoint(url: str | None) -> tuple[object, ...]:
+    endpoint = urlsplit(url or "")
+    return endpoint.scheme, endpoint.hostname, endpoint.port, endpoint.path
+
+
 def _policy_id(llm: LLM) -> str:
-    endpoint = urlsplit(llm.base_url or "")
+    fallback = llm.fallback_strategy
     identity: tuple[object, ...] = (
         llm.model,
-        endpoint.scheme,
-        endpoint.hostname,
-        endpoint.port,
-        endpoint.path,
+        llm.model_canonical_name,
+        _endpoint(llm.base_url),
+        _endpoint(llm.ollama_base_url),
+        _endpoint(llm.aws_bedrock_runtime_endpoint),
+        llm.aws_region_name,
         llm.api_version,
+        llm.api_mode,
+        llm.auth_type,
+        llm.subscription_vendor,
+        {
+            key: value
+            for key, value in llm.capability_overrides.items()
+            if isinstance(value, bool) or key == "thinking_mode"
+        },
         llm.reasoning_effort,
+        llm.reasoning_summary,
+        llm.extended_thinking_budget,
+        llm.enable_encrypted_reasoning,
         llm.temperature,
         llm.top_p,
         llm.top_k,
         llm.seed,
+        llm.max_message_chars,
+        llm.max_input_tokens,
         llm.max_output_tokens,
+        llm.drop_params,
+        _inference_options(llm.litellm_extra_body),
+        (fallback.fallback_llms, str(fallback.profile_store_dir)) if fallback else None,
     )
     if isinstance(llm, RouterLLM):
         identity += (
@@ -124,7 +172,8 @@ def _policy_id(llm: LLM) -> str:
             llm.selection.model_dump(),
             [(name, _policy_id(model)) for name, model in llm.llms_for_routing.items()],
         )
-    return "llm/v1/" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    payload = json.dumps(identity, sort_keys=True).encode()
+    return "llm/v2/" + hashlib.sha256(payload).hexdigest()
 
 
 def _judge_models(llm: LLM) -> Iterator[LLM]:

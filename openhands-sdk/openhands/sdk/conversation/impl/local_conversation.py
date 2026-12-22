@@ -184,6 +184,10 @@ class _GoalRun:
     expected: _GoalGeneration
     on_start: Callable[[], bool] | None
     paused: bool = False
+    pause_pending: bool = False
+
+    def request_pause(self) -> None:
+        self.pause_pending = True
 
 
 ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
@@ -457,7 +461,7 @@ class LocalConversation(BaseConversation):
         self._pause_requests = 0
         # Internal recovery nudges also update state.last_user_message_id.
         self._submitted_message_id: EventID | None = None
-        self._navigation_generation = 0
+        self._goal_epoch = 0
         self._active_goal: _GoalRun | None = None
         self._goal_delivery: tuple[tuple[object, ...], str] | None = None
         self._goal_checkpoint = False
@@ -1089,6 +1093,7 @@ class LocalConversation(BaseConversation):
         during startup (see :meth:`_start_running`).
         """
         with self._state:
+            self._interrupt_goal()
             if self._state.execution_status in (
                 ConversationExecutionStatus.IDLE,
                 ConversationExecutionStatus.RUNNING,
@@ -1313,7 +1318,7 @@ class LocalConversation(BaseConversation):
         with self._state:
             if event_id is not None and event_id not in self._state.events:
                 raise ValueError(f"Unknown event_id: {event_id}")
-            self._navigation_generation += 1
+            self._goal_epoch += 1
             self._state.leaf_event_id = event_id  # autosaves base_state.json
             # Mark an explicit empty HEAD so it is not misread as a legacy/unset
             # leaf (which would resolve back to the last event). See
@@ -2751,10 +2756,22 @@ class LocalConversation(BaseConversation):
         """Pause now if a pause was requested while the step held the lock."""
         with self._inbox_lock:
             pending, self._pause_pending = self._pause_pending, False
-        if pending:
+            goal = self._active_goal
+            if goal is not None and goal.pause_pending:
+                goal.pause_pending = False
+            else:
+                goal = None
+        if pending or goal is not None:
             with self._state:
-                self._pause_requests += 1
-                self._pause_now()
+                if (
+                    not pending
+                    and goal is not None
+                    and goal.expected == self._goal_generation()
+                ):
+                    self._pause_for_goal(goal)
+                else:
+                    self._pause_requests += 1
+                    self._pause_now()
 
     def _pause_now(self) -> None:
         if self._state.execution_status in (
@@ -2800,17 +2817,28 @@ class LocalConversation(BaseConversation):
 
     def pause_for_goal(self) -> bool:
         """Request a scheduled checkpoint during the current Goal attempt."""
+        goal = self._active_goal
+        if goal is None:
+            return False
+        if self._park_or_lock_state(goal.request_pause):
+            return True
+        try:
+            return self._pause_for_goal(goal)
+        finally:
+            self._state.release()
+
+    def _pause_for_goal(self, goal: _GoalRun) -> bool:
         with self._state:
-            goal = self._active_goal
             if (
-                goal is None
+                self._active_goal is not goal
                 or goal.expected != self._goal_generation()
-                or self._state.execution_status
-                not in (
-                    ConversationExecutionStatus.IDLE,
-                    ConversationExecutionStatus.RUNNING,
-                    ConversationExecutionStatus.PAUSED,
-                )
+            ):
+                return False
+            if self._state.execution_status == ConversationExecutionStatus.PAUSED:
+                return goal.paused
+            if self._state.execution_status not in (
+                ConversationExecutionStatus.IDLE,
+                ConversationExecutionStatus.RUNNING,
             ):
                 return False
             message, pauses, branch = goal.expected
@@ -2865,12 +2893,17 @@ class LocalConversation(BaseConversation):
                 or bool(self._state.get_unmatched_actions(self._state.active_branch()))
             )
 
+    def _interrupt_goal(self) -> None:
+        goal = self._active_goal
+        if goal is not None and goal.expected[2] == self._goal_epoch:
+            self._goal_epoch += 1
+
     def _goal_generation(self) -> _GoalGeneration:
         with self._state:
             return (
                 self._submitted_message_id,
                 self._pause_requests,
-                self._navigation_generation,
+                self._goal_epoch,
             )
 
     def _goal_revision(self) -> tuple[object, ...]:
@@ -3954,6 +3987,7 @@ class LocalConversation(BaseConversation):
             # PAUSED so the conversation can be resumed later.
             logger.info("arun() interrupted via task cancellation")
             with self._state:
+                self._interrupt_goal()
                 updated_agent_state = dict(self._state.agent_state)
                 inflight_prompt_user_message_id = updated_agent_state.pop(
                     ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID, None
@@ -4325,6 +4359,8 @@ class LocalConversation(BaseConversation):
 
         task = self._arun_task
         if task is not None and not task.done():
+            # A final callback can finish arun before the loop delivers cancellation.
+            self._interrupt_goal()
             # Marshal cancellation onto the task's event loop so this is
             # safe to call from any thread (e.g. signal handlers, the
             # agent-server's HTTP thread).

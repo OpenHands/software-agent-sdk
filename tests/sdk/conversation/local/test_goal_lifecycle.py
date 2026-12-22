@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
@@ -30,6 +31,7 @@ from openhands.sdk.llm.exceptions import (
     LLMContentPolicyViolationError,
 )
 from openhands.sdk.testing import TestLLM
+from openhands.sdk.tool.builtins.think import ThinkExecutor
 from tests.command_utils import python_command
 from tests.sdk.conversation.confirmation_batch import (
     finish_call,
@@ -39,7 +41,7 @@ from tests.sdk.conversation.confirmation_batch import (
 
 
 def _conversation(
-    tmp_path, *turns: Message | Exception, **kwargs
+    tmp_path, *turns: Message | Exception, concurrency: int = 1, **kwargs
 ) -> closing[LocalConversation]:
     return closing(
         LocalConversation(
@@ -47,6 +49,7 @@ def _conversation(
                 llm=TestLLM.from_messages(list(turns)),
                 tools=[],
                 include_default_tools=["FinishTool", "ThinkTool"],
+                tool_concurrency_limit=concurrency,
             ),
             workspace=tmp_path,
             visualizer=None,
@@ -604,3 +607,95 @@ def test_custom_delivery_cannot_accept_replacement_input(tmp_path, before):
         assert len(_goal_messages(conversation)) == (1 if before else 2)
         assert isinstance(conversation.agent.llm, TestLLM)
         assert conversation.agent.llm.call_count == 1
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("external", [None, "pause", "user"])
+def test_scheduled_pause_settles_parallel_workers(
+    tmp_path, monkeypatch, asynchronous, external
+):
+    requests = []
+    original = ThinkExecutor.__call__
+
+    def request(self, action, conversation: LocalConversation):
+        requests.append((conversation.state.owned(), conversation.pause_for_goal()))
+        if external == "pause":
+            conversation.pause()
+        elif external == "user":
+            conversation.send_message("other")
+        return original(self, action, conversation)
+
+    def check(ctx):
+        observations = [e for e in ctx.events if isinstance(e, ObservationEvent)]
+        return Complete((ctx.boundary, len(observations)))
+
+    monkeypatch.setattr(ThinkExecutor, "__call__", request)
+    with _conversation(
+        tmp_path, _batch(think_call("a"), think_call("b")), concurrency=2
+    ) as conversation:
+        result = run_goal(
+            conversation,
+            "task",
+            evaluate=check,
+            run=(lambda: asyncio.run(conversation.arun())) if asynchronous else None,
+        )
+        assert requests == [(False, True)] * 2
+        if external:
+            assert result.status == "interrupted" and not result.records
+        else:
+            assert result.status == "complete" and result.value == ("checkpoint", 2)
+
+
+@pytest.mark.parametrize("interrupt", [True, False])
+def test_late_worker_cannot_claim_cancelled_goal(tmp_path, monkeypatch, interrupt):
+    entered, release, returned = (threading.Event() for _ in range(3))
+    accepted = []
+    original = ThinkExecutor.__call__
+
+    def request(self, action, conversation: LocalConversation):
+        accepted.append(conversation.pause_for_goal())
+        entered.set()
+        release.wait(timeout=5)
+        accepted.append(conversation.pause_for_goal())
+        returned.set()
+        return original(self, action, conversation)
+
+    async def drive():
+        task = asyncio.create_task(conversation.arun())
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            if interrupt:
+                conversation.interrupt()
+            else:
+                task.cancel()
+            await asyncio.wait_for(task, timeout=2)
+        finally:
+            release.set()
+        assert await asyncio.to_thread(returned.wait, 2)
+
+    monkeypatch.setattr(ThinkExecutor, "__call__", request)
+    with _conversation(tmp_path, _batch(think_call("a"))) as conversation:
+        result = run_goal(
+            conversation,
+            "task",
+            run=lambda: asyncio.run(drive()),
+            evaluate=lambda _: pytest.fail("cancelled goal"),
+        )
+        assert accepted == [True, False]
+        assert result.status == "interrupted" and not result.records
+
+
+def test_interrupt_in_final_callback_invalidates_before_task_cancel(tmp_path):
+    def interrupt(event):
+        if isinstance(event, MessageEvent) and event.source == "agent":
+            conversation.interrupt()
+
+    with _conversation(tmp_path, _text("done"), callbacks=[interrupt]) as conversation:
+        result = run_goal(
+            conversation,
+            "task",
+            run=lambda: asyncio.run(conversation.arun()),
+            evaluate=lambda _: pytest.fail("interrupted during publication"),
+        )
+        assert result.status == "interrupted" and not result.records

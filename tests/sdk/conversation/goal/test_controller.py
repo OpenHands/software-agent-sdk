@@ -15,6 +15,7 @@ from openhands.sdk.conversation.goal import (
     run_goal,
 )
 from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm.fallback_strategy import FallbackStrategy
 from openhands.sdk.llm.router import RouterLLM
 from openhands.sdk.testing import TestLLM
 from tests.conftest import create_mock_litellm_response
@@ -118,6 +119,46 @@ def test_judge_identity_tracks_routes_and_ignores_credentials():
     assert policy(router) == policy(
         RouterLLM(llms_for_routing={"one": rotated, "two": second})
     )
+
+
+def test_judge_identity_preserves_inference_and_routing_options():
+    base = LLM(model="openai/gpt-4o", api_key=SecretStr("key"), api_mode="chat")
+
+    def policy(**changes):
+        return GoalController("work", base.model_copy(update=changes)).policy_id
+
+    identities = [
+        policy(),
+        policy(api_mode="responses"),
+        policy(capability_overrides={"supports_reasoning_effort": False}),
+        policy(extended_thinking_budget=1024),
+        policy(litellm_extra_body={"reasoning": {"effort": "low"}}),
+        policy(litellm_extra_body={"reasoning": {"effort": "high"}}),
+        policy(litellm_extra_body={"provider": {"order": ["a", "b"]}}),
+        policy(litellm_extra_body={"provider": {"order": ["b", "a"]}}),
+        policy(fallback_strategy=FallbackStrategy(fallback_llms=["a", "b"])),
+        policy(fallback_strategy=FallbackStrategy(fallback_llms=["b", "a"])),
+    ]
+    assert len(set(identities)) == len(identities)
+
+
+def test_judge_identity_ignores_nested_credentials_and_key_order():
+    def policy(token, reverse):
+        body = {
+            "provider": {"order": ["a"], "api_key": token},
+            "reasoning": {"effort": "high", "headers": {"X-Auth": token}},
+            "credentials": {"secret": SecretStr(token)},
+        }
+        llm = LLM(
+            model="openai/gpt-4o",
+            api_key=SecretStr(token),
+            base_url=f"https://user:{token}@judge.example/v1?api_key={token}",
+            extra_headers={"Authorization": token},
+            litellm_extra_body=dict(reversed(body.items())) if reverse else body,
+        )
+        return GoalController("work", llm).policy_id
+
+    assert policy("one", False) == policy("two", True)
 
 
 @pytest.mark.parametrize("routed", [False, True])
