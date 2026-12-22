@@ -1,6 +1,7 @@
 """Tests for the /goal driver loop and command parsing."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -23,6 +24,7 @@ from openhands.sdk.conversation.goal import (
     deliver_goal_message,
     goal_admission,
     run_goal,
+    run_goal_loop,
 )
 from openhands.sdk.event import (
     ActionEvent,
@@ -295,3 +297,77 @@ def test_delivery_before_remote_websocket_echo(ws, delivery):
             else:
                 assert deliver_goal_message(conversation, "fix tests") == delivery
                 assert sent == ["fix tests"]
+
+
+@pytest.mark.parametrize("replace_task", [False, True])
+@patch("openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient")
+def test_custom_remote_delivery_uses_checked_revision_across_threads(ws, replace_task):
+    head = "initial"
+    events = []
+    sent = []
+
+    def serve(request):
+        nonlocal head
+        if request.url.path.endswith("/events/search"):
+            return httpx.Response(200, json={"items": events})
+        if request.url.path.endswith("/conversations"):
+            return httpx.Response(
+                200, json={"id": str(uuid4()), "execution_status": "idle"}
+            )
+        assert request.url.path.endswith("/goal/boundary")
+        data = json.loads(request.content)
+        reply = {}
+        if data["operation"] == "send":
+            if data["revision"] != head:
+                reply["reason"] = "superseded"
+            else:
+                sent.append(data["feedback"])
+                head = data["feedback"]
+                reply["delivery"] = "delivered"
+        elif data["operation"] == "run":
+            assert data["revision"] == head
+            message = Message(role="assistant", content=[TextContent(text="draft")])
+            event = MessageEvent(source="agent", llm_message=message)
+            events.append(event.model_dump(mode="json"))
+            head = event.id
+        elif data["operation"] == "inspect":
+            assert data["generation"] == sent[-1]
+            assert data["start"] == len(events) - 1
+            reply.update(boundary="finished", event_ids=[head])
+        reply.update(revision=head, generation=head, start=len(events))
+        return httpx.Response(200, json=reply)
+
+    def deliver(text):
+        nonlocal head
+        if text == "fix" and replace_task:
+            head = "other task"
+        return pool.submit(deliver_goal_message, conversation, text).result(timeout=3)
+
+    workspace = RemoteWorkspace(host="http://test", working_dir="/tmp")
+    with (
+        httpx.Client(
+            transport=httpx.MockTransport(serve), base_url="http://test"
+        ) as client,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        workspace._client = client
+        with closing(
+            RemoteConversation(
+                agent=Agent(llm=_text_llm(), tools=[]),
+                workspace=workspace,
+                visualizer=None,
+            )
+        ) as conversation:
+            check = Mock(side_effect=[Continue("fix"), Complete()])
+            result = run_goal_loop(
+                "task",
+                conversation=conversation,
+                send_objective=True,
+                run=lambda: conversation.run(blocking=False),
+                evaluate=check,
+                deliver=deliver,
+                max_followups=1,
+            )
+            assert result.status == ("interrupted" if replace_task else "complete")
+            assert sent == (["task"] if replace_task else ["task", "fix"])
+            assert check.call_args.args[0].events[-1].id == events[-1]["id"]

@@ -399,22 +399,44 @@ def test_internal_critic_nudge_does_not_skip_requested_checkpoint(
         assert conversation.agent.llm.call_count == 1
 
 
+@pytest.mark.parametrize("custom", [False, True])
 @pytest.mark.parametrize("allow_more", [False, True])
-def test_final_inspection_needs_separate_allowance_to_extend(tmp_path, allow_more):
+def test_final_inspection_needs_separate_allowance_to_extend(
+    tmp_path, allow_more, custom
+):
     def evaluate(ctx):
         return Continue("correct") if ctx.round == 1 else Complete()
 
     with _conversation(
         tmp_path, _batch(think_call("a")), _text("done"), max_iteration_per_run=1
     ) as conversation:
-        result = run_goal(
-            conversation,
-            "task",
-            evaluate=evaluate,
-            max_followups=1,
-            inspect_iteration_limit=True,
-            can_run=(lambda: True) if allow_more else None,
-        )
+
+        def can_run() -> bool:
+            return True
+
+        if custom:
+            result = run_goal_loop(
+                "task",
+                conversation=conversation,
+                send_objective=True,
+                run=conversation.run,
+                evaluate=evaluate,
+                deliver=lambda text: deliver_goal_message(
+                    conversation, text, allow_iteration_limit=True
+                ),
+                max_followups=1,
+                inspect_iteration_limit=True,
+                can_run=can_run if allow_more else None,
+            )
+        else:
+            result = run_goal(
+                conversation,
+                "task",
+                evaluate=evaluate,
+                max_followups=1,
+                inspect_iteration_limit=True,
+                can_run=can_run if allow_more else None,
+            )
         assert result.status == ("complete" if allow_more else "capped")
         assert result.followups == int(allow_more)
         assert len(_goal_messages(conversation)) == 1 + int(allow_more)
@@ -458,3 +480,127 @@ def test_custom_transport_claims_explicit_local_goal_id(tmp_path):
         assert execute().status == "complete"
         assert execute().reason == "reconciliation_required"
         assert len(_goal_messages(conversation)) == 1
+
+
+@pytest.mark.parametrize("change", ["navigate", "user", "pause", "no_work"])
+def test_custom_transport_requires_new_work_on_original_branch(tmp_path, change):
+    def run() -> None:
+        if change == "no_work":
+            return
+        if change == "navigate":
+            conversation.navigate_to(None)
+            conversation.send_message("other")
+        elif change == "user":
+            conversation.send_message("other")
+        else:
+            conversation.pause()
+        conversation.run()
+
+    with _conversation(tmp_path, _text("unused")) as conversation:
+        result = run_goal_loop(
+            "task",
+            conversation=conversation,
+            send_objective=True,
+            run=run,
+            evaluate=lambda _: pytest.fail("unrelated task"),
+            deliver=lambda text: deliver_goal_message(conversation, text),
+            max_followups=1,
+        )
+        assert result.status == "interrupted" and not result.records
+        assert isinstance(conversation.agent.llm, TestLLM)
+        assert conversation.agent.llm.call_count == 0
+
+
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("correct", [False, True])
+def test_scheduled_pause_before_first_model_turn_cannot_complete(
+    tmp_path, correct, custom
+):
+    def run():
+        if len(_goal_messages(conversation)) == 1:
+            assert conversation.pause_for_goal()
+        conversation.run()
+
+    def check(ctx):
+        assert ctx.events
+        if ctx.round == 1:
+            assert ctx.boundary == "checkpoint"
+            if correct:
+                return Continue("submit the final report")
+        return Complete("accepted")
+
+    with _conversation(tmp_path, _text("report")) as conversation:
+        assert not conversation.pause_for_goal()
+        if custom:
+            result = run_goal_loop(
+                "task",
+                conversation=conversation,
+                send_objective=True,
+                run=run,
+                evaluate=check,
+                deliver=lambda text: deliver_goal_message(
+                    conversation, text, allow_paused=True
+                ),
+                max_followups=1,
+            )
+        else:
+            result = run_goal(
+                conversation, "task", run=run, evaluate=check, max_followups=1
+            )
+        assert result.status == ("complete" if correct else "interrupted")
+        assert result.value == ("accepted" if correct else None)
+        assert isinstance(conversation.agent.llm, TestLLM)
+        assert conversation.agent.llm.call_count == int(correct)
+        assert conversation.send_goal_reminder("late") == "superseded"
+
+
+@pytest.mark.parametrize("change", ["user", "pause", "navigate", None])
+def test_scheduled_reminder_cannot_override_new_input(tmp_path, change):
+    def run():
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(conversation.pause_for_goal).result(timeout=3)
+        if change == "user":
+            conversation.send_message("other")
+        elif change == "pause":
+            conversation.pause()
+        elif change == "navigate":
+            conversation.navigate_to(None)
+        sent = conversation.send_goal_reminder("wrap up")
+        assert sent == ("superseded" if change else "delivered")
+        conversation.run()
+
+    with _conversation(tmp_path, _text("done")) as conversation:
+        result = run_goal(
+            conversation, "task", run=run, evaluate=lambda ctx: Complete(ctx.boundary)
+        )
+        assert result.status == ("interrupted" if change else "complete")
+        assert result.value == (None if change else "finished")
+        assert isinstance(conversation.agent.llm, TestLLM)
+        assert conversation.agent.llm.call_count == int(change is None)
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_custom_delivery_cannot_accept_replacement_input(tmp_path, before):
+    def deliver(text):
+        if before and text == "fix":
+            conversation.send_message("other")
+        sent = deliver_goal_message(conversation, text)
+        if not before and text == "fix":
+            conversation.send_message("other")
+        return sent
+
+    with _conversation(tmp_path, _text("draft"), _text("unused")) as conversation:
+        result = run_goal_loop(
+            "task",
+            conversation=conversation,
+            send_objective=True,
+            run=conversation.run,
+            evaluate=lambda _: Continue("fix"),
+            deliver=deliver,
+            max_followups=1,
+        )
+        assert result.status == "interrupted" and result.followups == int(not before)
+        assert result.records[0].delivery == ("superseded" if before else "delivered")
+        assert len(_goal_messages(conversation)) == (1 if before else 2)
+        assert isinstance(conversation.agent.llm, TestLLM)
+        assert conversation.agent.llm.call_count == 1

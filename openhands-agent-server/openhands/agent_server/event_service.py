@@ -2193,7 +2193,11 @@ class EventService:
         except Exception:
             logger.exception("Goal loop failed")
         finally:
-            if not self._closing and not session.closed:
+            checking = (
+                session.status is not None
+                and session.status.value.get("phase") == "checking"
+            )
+            if not session.closed and (not self._closing or checking):
                 await self.run_state_op(session.interrupt, failed_evaluation_id)
             self._goal_loop_outcome = session.outcome
 
@@ -2238,7 +2242,6 @@ class EventService:
                             update={
                                 "active": False,
                                 "status": "interrupted",
-                                "verdict": None,
                             }
                         ).model_dump(exclude_unset=True),
                     )

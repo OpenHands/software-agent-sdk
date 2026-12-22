@@ -11,7 +11,6 @@ from openhands.sdk.conversation import LocalConversation, RemoteConversation
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.goal.boundary import (
     GoalAsked,
-    _revision,
     at_iteration_limit,
     can_continue,
     claim,
@@ -74,9 +73,19 @@ def deliver_goal_message(
             return "superseded" if sent == "delivered" and not admitted else sent
 
     if isinstance(conversation, RemoteConversation):
-        remote = RemoteGoal(conversation, None)
+        delivery = conversation._goal_delivery
+        if delivery is None:
+            remote = RemoteGoal(conversation, None)
+        else:
+            remote, expected = delivery
+            if expected != feedback or remote.view.delivery is not None:
+                return "superseded"
         resume = (allow_paused and remote.view.resume_from == "paused") or (
-            allow_iteration_limit and remote.view.resume_from == "iteration_limit"
+            allow_iteration_limit
+            and (
+                remote.view.resume_from == "iteration_limit"
+                or remote.view.boundary == "iteration_limit"
+            )
         )
         sent, admitted = remote.send(feedback, resume=resume)
         return "superseded" if sent == "delivered" and not admitted else sent
@@ -151,37 +160,82 @@ def _drive(
     goal: Goal,
     run: Callable[[], object],
     evaluate: Evaluate,
-    deliver: Deliver,
+    deliver: Deliver | None,
     can_run: Callable[[], bool] | None,
     *,
     conversation: BaseConversation | None = None,
     send_objective: bool = False,
     inspect_iteration_limit: bool = False,
     claim_id: bool = False,
-    guard: BaseConversation | None = None,
 ) -> GoalResult:
     records: list[GoalRecord] = []
-    guarded = conversation if conversation is not None else guard
-    local = guarded if isinstance(guarded, LocalConversation) else None
+    scheduled_pause = False
+    local = conversation if isinstance(conversation, LocalConversation) else None
     lock = local.state if local else nullcontext()
 
     if can_run is not None and not can_run():
         return _interrupted("budget_exhausted", records)
     remote = (
-        RemoteGoal(guarded, goal.goal_id if claim_id else None)
-        if isinstance(guarded, RemoteConversation)
+        RemoteGoal(conversation, goal.goal_id if claim_id else None)
+        if isinstance(conversation, RemoteConversation)
         else None
     )
 
     def send(text: str, *, initial: bool = False) -> tuple[Delivery, bool]:
-        if remote and conversation is not None:
-            return remote.send(
-                text, resume=initial or remote.view.boundary == "iteration_limit"
-            )
-        if local and conversation is not None:
-            resume = initial or (inspect_iteration_limit and at_iteration_limit(local))
-            return local._send_goal_message(text, resume=resume)
-        sent = deliver(text)
+        if deliver is None:
+            if remote:
+                return remote.send(
+                    text, resume=initial or remote.view.boundary == "iteration_limit"
+                )
+            if local:
+                resume = (
+                    initial
+                    or scheduled_pause
+                    or (inspect_iteration_limit and at_iteration_limit(local))
+                )
+                return local._send_goal_message(text, resume=resume)
+            assert conversation is not None
+            sent = deliver_goal_message(conversation, text)
+        elif remote:
+            with remote.conversation.state._lock:
+                if remote.conversation._goal_delivery is not None:
+                    return "superseded", False
+                remote.conversation._goal_delivery = (remote, text)
+            try:
+                sent = deliver(text)
+            finally:
+                with remote.conversation.state._lock:
+                    remote.conversation._goal_delivery = None
+            if remote.view.delivery == "delivered":
+                return "delivered", sent == "delivered" and remote.view.reason is None
+            if sent == "delivered":
+                return "superseded", False
+        elif local:
+            if local._goal_delivery is not None:
+                return "superseded", False
+            before = local._goal_generation()
+            first = len(local.state.events)
+            local._goal_delivery = (local._goal_revision(), text)
+            try:
+                sent = deliver(text)
+            finally:
+                local._goal_delivery = None
+            messages = [
+                event
+                for event in local.state.events[first:]
+                if isinstance(event, MessageEvent) and event.source == "user"
+            ]
+            if messages and messages[0].sender == GOAL_LOOP_SENDER:
+                expected = (messages[0].id, before[1], before[2])
+                return "delivered", (
+                    sent == "delivered"
+                    and local._goal_generation() == expected
+                    and not local._goal_waiting()
+                )
+            if sent == "delivered":
+                return "superseded", False
+        else:
+            sent = deliver(text)
         if sent not in ("delivered", "blocked", "superseded"):
             raise TypeError(
                 "Goal delivery must return delivered, blocked, or superseded."
@@ -189,8 +243,8 @@ def _drive(
         return sent, sent == "delivered"
 
     with lock:
-        if guarded is not None:
-            reason = remote.view.reason if remote else goal_admission(guarded)
+        if conversation is not None:
+            reason = remote.view.reason if remote else goal_admission(conversation)
             if reason:
                 return _interrupted(reason, records)
         if claim_id and local and not claim(local, goal.goal_id):
@@ -202,38 +256,34 @@ def _drive(
                     "superseded" if sent == "delivered" else sent, records
                 )
         generation = local._goal_generation() if local else None
-        start = len(conversation.state.events) if conversation else 0
+        start = len(conversation.state.events) if conversation and not remote else 0
 
     while True:
         if (send_objective or records) and can_run is not None and not can_run():
             return _interrupted("budget_exhausted", records)
-        if guard and local and generation != local._goal_generation():
-            return _interrupted("superseded", records)
+        scheduled_pause = False
+        progress = True
         if remote:
             try:
-                revision = remote.view.revision if conversation is not None else None
-                with remote.conversation._goal_run(revision):
+                with remote.conversation._goal_run(remote.view.revision):
                     attempt = run()
             except RemoteGoalSuperseded:
                 return _interrupted("superseded", records)
-        else:
-            with (
-                local._goal_run(None if guard is not None else generation)
-                if local
-                else nullcontext()
-            ):
+        elif local:
+            assert generation is not None
+            if generation != local._goal_generation():
+                return _interrupted("superseded", records)
+            with local._goal_run(generation) as active:
                 attempt = run()
+            generation = active.expected
+            scheduled_pause = active.paused
+        else:
+            attempt = run()
         with lock:
-            if guard is None and local and generation != local._goal_generation():
+            if local and generation != local._goal_generation():
                 return _interrupted("superseded", records)
             if conversation is None:
-                if guard is not None and (reason := goal_admission(guard)):
-                    return _interrupted(reason, records)
-                ctx = goal.context(
-                    len(records),
-                    attempt=attempt,
-                    revision=_revision(guard) if guard else None,
-                )
+                ctx = goal.context(len(records), attempt=attempt)
             elif remote:
                 ctx = remote.snapshot(
                     goal, len(records), attempt, inspect_iteration_limit
@@ -247,10 +297,12 @@ def _drive(
                     len(records),
                     attempt=attempt,
                     inspect_iteration_limit=inspect_iteration_limit,
+                    scheduled_pause=scheduled_pause,
                 )
                 if not isinstance(ctx, GoalContext):
                     return _interrupted(ctx, records)
-                if not made_progress(conversation, start):
+                progress = made_progress(conversation, start)
+                if not progress and not scheduled_pause:
                     return _interrupted("no_new_work", records)
 
         records.append(
@@ -285,14 +337,16 @@ def _drive(
                 ):
                     return _interrupted("superseded", records)
                 allowed = allowed and current.reason is None
-            elif guarded is not None:
-                if not is_current(guarded, ctx):
+            elif conversation is not None:
+                if not is_current(conversation, ctx):
                     return _interrupted("superseded", records)
-                allowed = allowed and can_continue(guarded)
+                if not progress and isinstance(decision, Complete):
+                    return _interrupted("no_new_work", records)
+                allowed = allowed and can_continue(conversation)
             if result := _commit(ctx, decision, records, send, allowed):
                 return result
             generation = local._goal_generation() if local else None
-            start = len(conversation.state.events) if conversation else 0
+            start = len(conversation.state.events) if conversation and not remote else 0
 
 
 def run_goal_loop(
@@ -306,18 +360,20 @@ def run_goal_loop(
     can_run: Callable[[], bool] | None = None,
     conversation: BaseConversation | None = None,
     send_objective: bool = False,
+    inspect_iteration_limit: bool = False,
 ) -> GoalResult:
-    """Drive a custom transport that owns admission and goal ID reconciliation."""
+    """Drive a custom transport with optional SDK conversation guards."""
     goal = Goal(objective, max_followups, uuid4().hex if goal_id is None else goal_id)
     return _drive(
         goal,
         run,
-        evaluate,
+        partial(_evaluate_detached, evaluate) if conversation else evaluate,
         deliver,
         can_run,
-        guard=conversation,
+        conversation=conversation,
         claim_id=goal_id is not None,
         send_objective=send_objective,
+        inspect_iteration_limit=inspect_iteration_limit,
     )
 
 
@@ -386,11 +442,7 @@ def run_goal(
         goal,
         conversation.run if run is None else run,
         evaluate,
-        partial(
-            deliver_goal_message,
-            conversation,
-            allow_iteration_limit=inspect_iteration_limit,
-        ),
+        None,
         can_run,
         conversation=conversation,
         send_objective=send_objective,

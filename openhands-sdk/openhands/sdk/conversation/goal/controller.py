@@ -47,6 +47,8 @@ class GoalOutcome(BaseModel):
 GoalStatusName = Literal["running", "complete", "capped", "interrupted"]
 """Lifecycle state of a ``/goal`` loop."""
 
+GoalPhase = Literal["delivering", "ready", "running", "checking"]
+
 
 class GoalStatus(BaseModel):
     """Live status of a ``/goal`` loop, for a UI progress chip.
@@ -58,6 +60,7 @@ class GoalStatus(BaseModel):
 
     active: bool = Field(description="Whether the goal loop is still running.")
     status: GoalStatusName
+    phase: GoalPhase | None = None
     iteration: int = Field(ge=0, description="Audit rounds completed so far.")
     attempts: int = Field(default=0, ge=0, description="Agent attempts started.")
     max_iterations: int = Field(ge=1)

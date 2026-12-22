@@ -178,11 +178,11 @@ async def test_goal_loop_emits_per_round_verdicts(event_service, tmp_path):
 
         updates = _goal_status_updates(event_service)
         # The kickoff update (iteration 0) has no verdict yet.
-        kickoff = next(u for u in updates if u["iteration"] == 0)
+        kickoff = next(u for u in updates if u["phase"] == "ready")
         assert kickoff["verdict"] is None
         # The mid-loop "running" update for round 1 carries the round's verdict.
         round_one = next(
-            u for u in updates if u["status"] == "running" and u["iteration"] == 1
+            u for u in updates if u["phase"] == "ready" and u["iteration"] == 1
         )
         assert round_one["verdict"] is not None
         assert round_one["verdict"]["score"] == 0.2
@@ -532,14 +532,19 @@ async def test_goal_loop_halts_on_run_error_as_interrupted(event_service, tmp_pa
     )
     try:
         await event_service.start_goal_loop(
-            "build x", judge_llm=judge, max_iterations=5
+            "build x", judge_llm=judge, max_iterations=1
         )
         await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
 
         updates = _goal_status_updates(event_service)
         assert updates[-1]["status"] == "interrupted"
         assert updates[-1]["active"] is False
+        assert updates[-1]["attempts"] == 1
         assert event_service._goal_loop_outcome is None
+        await event_service.resume_goal_loop(judge_llm=judge)
+        await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
+        assert _goal_status_updates(event_service)[-1]["status"] == "capped"
+        assert judge.call_count == 0
     finally:
         await event_service.close()
 
@@ -1015,7 +1020,132 @@ async def test_goal_waits_for_explicit_tool_approval(event_service, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("when", ["message", "receipt", "run"])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_goal_pause_before_first_run_preserves_the_prompt_and_budget(
+    event_service, tmp_path, restart
+):
+    await _start(event_service, tmp_path, "done")
+    conversation = event_service.get_conversation()
+    judge = _scripted(_DONE, usage_id="judge")
+    service = event_service
+    try:
+        session = GoalSession.prepare(conversation, "build x", judge, 1)
+        session.begin(lambda: True)
+        conversation.pause()
+        assert session.runner is not None
+        await session.runner.arun()
+        session.interrupt()
+        last = _goal_status_updates(service)[-1]
+        assert last["phase"] == "ready"
+        assert last["attempts"] == last["iteration"] == judge.call_count == 0
+        if restart:
+            await service.close()
+            service = _reopen(event_service, tmp_path)
+            await service.start()
+            conversation = service.get_conversation()
+            conversation.switch_llm(_scripted("done", usage_id="agent"))
+        await service.resume_goal_loop(judge_llm=judge)
+        assert service._goal_loop_task is not None
+        await asyncio.wait_for(service._goal_loop_task, timeout=15)
+        final = _goal_status_updates(service)[-1]
+        assert final["status"] == "complete"
+        assert final["attempts"] == final["iteration"] == judge.call_count == 1
+        assert [
+            e.llm_message.content
+            for e in conversation.state.events
+            if isinstance(e, MessageEvent) and e.sender == "goal"
+        ] == [[TextContent(text="build x")]]
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_during_agent_call_spends_the_attempt(event_service, tmp_path):
+    await _start(event_service, tmp_path)
+    agent = _gated_judge("draft")
+    event_service.get_conversation().switch_llm(agent)
+    judge = _scripted(_DONE, usage_id="checker")
+    try:
+        await event_service.start_goal_loop(
+            "build x", judge_llm=judge, max_iterations=1
+        )
+        task = event_service._goal_loop_task
+        await asyncio.wait_for(agent._entered.wait(), timeout=5)
+        await event_service.interrupt()
+        await asyncio.wait_for(task, timeout=5)
+        assert agent._cancelled
+        last = _goal_status_updates(event_service)[-1]
+        assert last["status"] == "interrupted" and last["attempts"] == 1
+        await event_service.resume_goal_loop(judge_llm=judge)
+        await asyncio.wait_for(event_service._goal_loop_task, timeout=5)
+        assert _goal_status_updates(event_service)[-1]["status"] == "capped"
+        assert judge.call_count == 0
+    finally:
+        agent._gate.set()
+        await event_service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["checking", "delivering", "ready"])
+async def test_restart_after_check_requires_a_durable_feedback_receipt(
+    event_service, tmp_path, monkeypatch, phase
+):
+    await _start(event_service, tmp_path, "draft")
+    conversation = event_service.get_conversation()
+    judge = _scripted(_NOT_DONE, _DONE, usage_id="judge")
+
+    def crash(*args, **kwargs):
+        raise SystemExit
+
+    try:
+        session = GoalSession.prepare(conversation, "build x", judge, 2)
+        session.begin(lambda: True)
+        assert session.runner is not None
+        session.runner.run()
+        ctx = session.snapshot()
+        assert ctx is not None
+        decision = session.controller.evaluate(ctx, conversation=conversation)
+        if phase == "delivering":
+            monkeypatch.setattr(session, "_publish", crash)
+            with pytest.raises(SystemExit):
+                session.commit(ctx, decision, lambda: True)
+        elif phase == "ready":
+            session.commit(ctx, decision, lambda: True)
+    finally:
+        await event_service.close()
+
+    service = _reopen(event_service, tmp_path)
+    await service.start()
+    try:
+        status = _goal_status_updates(service)[-1]
+        assert status["status"] == "interrupted" and status["phase"] == phase
+        assert status["evaluation_id"] == ctx.evaluation_id
+        assert status["attempts"] == 1
+        if phase != "checking":
+            assert status["verdict"]["missing"] == "tests"
+            assert status["iteration"] == 1
+        if phase == "ready":
+            service.get_conversation().switch_llm(_scripted("fixed", usage_id="agent"))
+            await service.resume_goal_loop(judge_llm=judge)
+            assert service._goal_loop_task is not None
+            await asyncio.wait_for(service._goal_loop_task, timeout=15)
+            final = _goal_status_updates(service)[-1]
+            assert final["status"] == "complete"
+            assert final["attempts"] == final["iteration"] == judge.call_count == 2
+        else:
+            with pytest.raises(ValueError, match="goal_reconciliation_required"):
+                await service.resume_goal_loop(judge_llm=judge)
+            assert judge.call_count == 1
+        assert sum(
+            isinstance(e, MessageEvent) and e.sender == "goal"
+            for e in service.get_conversation().state.events
+        ) == (1 if phase == "checking" else 2)
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["message", "ready", "run", "running"])
 async def test_goal_superseded_before_agent_start(
     event_service, tmp_path, when, monkeypatch
 ):
@@ -1023,9 +1153,10 @@ async def test_goal_superseded_before_agent_start(
         if when == "message" and isinstance(event, MessageEvent):
             conversation.navigate_to(None)
         if (
-            when == "receipt"
+            when in ("ready", "running")
             and isinstance(event, ConversationStateUpdateEvent)
             and event.key == "goal"
+            and event.value.get("phase") == when
         ):
             conversation.navigate_to(None)
 
@@ -1045,6 +1176,7 @@ async def test_goal_superseded_before_agent_start(
         await event_service.start_goal_loop("build x", judge_llm=judge)
         await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
         assert _goal_status_updates(event_service)[-1]["status"] == "interrupted"
+        assert _goal_status_updates(event_service)[-1]["attempts"] == 0
         assert judge.call_count == 0
         assert not any(
             isinstance(e, MessageEvent) and e.source == "agent"
@@ -1133,7 +1265,11 @@ async def test_resume_cannot_bypass_a_blocked_objective(event_service, tmp_path)
         await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
         await event_service.resume_goal_loop(judge_llm=judge)
         await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
-        assert [u["delivery"] for u in _goal_status_updates(event_service)] == [
+        assert [
+            u["delivery"]
+            for u in _goal_status_updates(event_service)
+            if not u["active"]
+        ] == [
             "blocked",
             "blocked",
         ]

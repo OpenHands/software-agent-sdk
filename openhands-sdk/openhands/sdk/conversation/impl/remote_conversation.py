@@ -23,6 +23,7 @@ from openhands.sdk.utils.pydantic_secrets import client_context
 
 
 if TYPE_CHECKING:
+    from openhands.sdk.conversation.goal.remote import RemoteGoal
     from openhands.sdk.conversation.request import StartConversationRequest
     from openhands.sdk.tool.schema import Action, Observation
 from openhands.sdk.conversation.conversation_stats import ConversationStats
@@ -1187,6 +1188,7 @@ class RemoteConversation(BaseConversation):
         self._terminal_status_queue: Queue[str] = Queue()
         self._run_armed = threading.Event()
         self._goal_request: dict[str, object] | None = None
+        self._goal_delivery: tuple[RemoteGoal, str] | None = None
 
         self._id = conversation_id
         # Register client tool action types locally so WebSocket/persisted

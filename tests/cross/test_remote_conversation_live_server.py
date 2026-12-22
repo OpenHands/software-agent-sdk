@@ -433,7 +433,9 @@ def test_pending_question_blocks_goal_resume_over_http(
         conversation.close()
 
 
-def test_goal_blocked_correction_returns_control_over_http(server_env, monkeypatch):
+def test_goal_blocked_correction_returns_control_over_http(
+    server_env, monkeypatch, patched_llm
+):
     judge_failure = '{"score":0.2,"complete":false,"missing":"tests"}'
     llm = TestLLM.from_messages(
         [

@@ -18,10 +18,11 @@ from openhands.sdk.conversation.goal import (
     goal_admission,
 )
 from openhands.sdk.conversation.goal.boundary import is_current, made_progress
+from openhands.sdk.conversation.goal.controller import GoalPhase
 from openhands.sdk.conversation.goal.prompts import RESUME_PROMPT
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
-from openhands.sdk.event import ActionEvent, MessageEvent
+from openhands.sdk.event import ActionEvent, LLMConvertibleEvent, MessageEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID
 from openhands.sdk.llm import LLM
@@ -31,13 +32,14 @@ from openhands.sdk.llm import LLM
 class GoalRun:
     conversation: LocalConversation
     generation: tuple[str | None, int, int]
+    on_start: Callable[[], bool] | None = None
 
     def run(self) -> None:
-        with self.conversation._goal_run(self.generation):
+        with self.conversation._goal_run(self.generation, on_start=self.on_start):
             self.conversation.run()
 
     async def arun(self) -> None:
-        with self.conversation._goal_run(self.generation):
+        with self.conversation._goal_run(self.generation, on_start=self.on_start):
             await self.conversation.arun()
 
 
@@ -88,6 +90,23 @@ def _resumable(
         e.id == anchor for e in conversation.state.walk_back(until=anchor)
     ):
         raise ValueError("no_resumable_goal")
+    if last.phase in ("delivering", "running", "checking"):
+        raise ValueError("goal_reconciliation_required")
+    if last.phase == "ready":
+        latest = next(
+            (
+                e
+                for e in conversation.state.walk_back()
+                if isinstance(e, LLMConvertibleEvent)
+            ),
+            None,
+        )
+        if (
+            not isinstance(latest, MessageEvent)
+            or latest.id != anchor
+            or latest.sender != GOAL_LOOP_SENDER
+        ):
+            raise ValueError("goal_reconciliation_required")
     if (
         last.delivery == "blocked"
         and (last.attempts or last.iteration)
@@ -178,7 +197,7 @@ class GoalSession:
                     session.prompt = RESUME_PROMPT
             return session
 
-    def _publish(
+    def _record(
         self,
         status: GoalStatusName,
         *,
@@ -186,6 +205,7 @@ class GoalSession:
         evaluation_id: str | None = None,
         delivery: Delivery | None = None,
         anchor: str | None = None,
+        phase: GoalPhase | None = None,
     ) -> None:
         anchor = anchor or (
             self.status.parent_id
@@ -199,6 +219,7 @@ class GoalSession:
                 active=status == "running",
                 attempts=self.attempts,
                 status=status,
+                phase=phase,
                 goal_id=self.controller.goal_id,
                 policy_id=self.controller.policy_id,
                 iteration=self.controller.iteration,
@@ -213,12 +234,61 @@ class GoalSession:
         if self.closed:
             # Final judge usage changes stats in place, outside the agent run.
             self.conversation.state.save_soon()
-        elif self.retry is None:
+        self.conversation._on_event(self.status)
+
+    def _start_attempt(self, current: Callable[[], bool]) -> bool:
+        if self.closed or not current() or not self._owns_status():
+            return False
+        assert self.status is not None and self.runner is not None
+        ready = self.status
+        if ready.value["phase"] != "ready":
+            return False
+        self.attempts += 1
+        self._record("running", phase="running")
+        if not self._owns_status():
+            return False
+        if (
+            current()
+            and self.runner.generation == self.conversation._goal_generation()
+            and not self.conversation._goal_waiting()
+        ):
+            return True
+        self.attempts -= 1
+        self._record(
+            "interrupted",
+            phase="ready",
+            delivery="delivered",
+            anchor=ready.parent_id,
+            evaluation_id=ready.value["evaluation_id"],
+            verdict=ready.value["verdict"],
+        )
+        return False
+
+    def _publish(
+        self,
+        delivery: Delivery,
+        admitted: bool,
+        current: Callable[[], bool],
+        *,
+        verdict: GoalVerdict | None,
+        evaluation_id: str | None,
+        anchor: str | None = None,
+    ) -> None:
+        if admitted:
             self.runner = GoalRun(
-                self.conversation, self.conversation._goal_generation()
+                self.conversation,
+                self.conversation._goal_generation(),
+                lambda: self._start_attempt(current),
             )
             self.start = len(self.conversation.state.events)
-        self.conversation._on_event(self.status)
+        self._record(
+            "running" if admitted else "interrupted",
+            phase="ready" if delivery == "delivered" else None,
+            verdict=verdict,
+            evaluation_id=evaluation_id,
+            delivery=delivery,
+            anchor=anchor,
+        )
 
     def _deliver(
         self,
@@ -229,28 +299,31 @@ class GoalSession:
         evaluation_id: str | None = None,
     ) -> None:
         events = self.conversation.state.events
-        start = len(events)
-        delivery, admitted = self.conversation._send_goal_message(
-            prompt, is_current=current, resume=verdict is None
+        revision = self.conversation._goal_revision()
+        self._record(
+            "running", phase="delivering", verdict=verdict, evaluation_id=evaluation_id
         )
+        start = len(events)
+        if not current() or revision != self.conversation._goal_revision():
+            delivery, admitted = "superseded", False
+        else:
+            delivery, admitted = self.conversation._send_goal_message(
+                prompt, is_current=current, resume=verdict is None
+            )
         anchor = None
-        if admitted:
-            self.attempts += 1
-        elif delivery == "delivered":
+        if not admitted and delivery == "delivered":
             # A publication callback can move HEAD off the delivered prompt.
             anchor = next(
                 e.id
                 for e in events[start:]
                 if isinstance(e, MessageEvent) and e.sender == GOAL_LOOP_SENDER
             )
-        elif delivery == "superseded" and verdict is None:
-            self.interrupt()
-            return
         self._publish(
-            "running" if admitted else "interrupted",
+            delivery,
+            admitted,
+            current,
             verdict=verdict,
             evaluation_id=evaluation_id,
-            delivery=delivery,
             anchor=anchor,
         )
 
@@ -276,10 +349,20 @@ class GoalSession:
                 if not is_current(self.conversation, self.retry):
                     self.interrupt()
                     return
-                self._publish("running")
                 return
             if self.attempts >= self.controller.max_iterations:
-                self._publish("capped")
+                self._record("capped")
+                return
+            if self.status and self.status.value.get("phase") == "ready":
+                previous = GoalStatus.model_validate(self.status.value)
+                self._publish(
+                    "delivered",
+                    True,
+                    current,
+                    verdict=previous.verdict,
+                    evaluation_id=previous.evaluation_id,
+                    anchor=self.status.parent_id,
+                )
                 return
             self._deliver(self.prompt, current)
 
@@ -302,6 +385,11 @@ class GoalSession:
                 if not isinstance(result, GoalContext):
                     return None
             self.controller.register_judge(self.conversation)
+            self._record(
+                "running", phase="checking", evaluation_id=result.evaluation_id
+            )
+            if not is_current(self.conversation, result):
+                return None
             # An interrupted run spends an attempt even without a completed audit.
             return replace(
                 result,
@@ -325,7 +413,7 @@ class GoalSession:
             )
             if isinstance(step, GoalDone):
                 self.outcome = step.outcome
-                self._publish(
+                self._record(
                     self.outcome.status,
                     verdict=self.outcome.verdict,
                     evaluation_id=ctx.evaluation_id,
@@ -338,7 +426,7 @@ class GoalSession:
                     evaluation_id=ctx.evaluation_id,
                 )
             else:
-                self._publish(
+                self._record(
                     "interrupted",
                     evaluation_id=ctx.evaluation_id,
                     delivery="superseded",
@@ -352,6 +440,16 @@ class GoalSession:
             if not self._owns_status():
                 return
             if self.status is None:
-                self._publish("interrupted", delivery="superseded")
+                self._record("interrupted", delivery="superseded")
             elif self.status.value["active"]:
-                self._publish("interrupted", evaluation_id=failed_evaluation_id)
+                last = GoalStatus.model_validate(self.status.value)
+                if last.phase in ("delivering", "ready"):
+                    self._record(
+                        "interrupted",
+                        phase=last.phase,
+                        delivery=last.delivery,
+                        evaluation_id=last.evaluation_id,
+                        verdict=last.verdict,
+                    )
+                else:
+                    self._record("interrupted", evaluation_id=failed_evaluation_id)
