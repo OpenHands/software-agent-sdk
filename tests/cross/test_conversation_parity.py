@@ -714,8 +714,9 @@ def _agent() -> Agent:
     return Agent(llm=llm, tools=[Tool(name="ParityEchoTool")])
 
 
+@pytest.mark.parametrize("explicit_response", [False, True])
 def test_remote_run_returns_pending_actions_without_websocket(
-    server, scripted_llm, monkeypatch
+    server, scripted_llm, monkeypatch, explicit_response
 ):
     workspace = RemoteWorkspace(
         host=server["host"], working_dir=str(server["workspace_path"])
@@ -754,6 +755,11 @@ def test_remote_run_returns_pending_actions_without_websocket(
             "first",
             "second",
         ]
+        if explicit_response:
+            conversation.respond_to_confirmation(False)
+        else:
+            conversation.reject_pending_actions()
+        assert conversation.state.execution_status.value == "idle"
 
 
 @pytest.mark.parametrize("explicit_approval", [False, True])

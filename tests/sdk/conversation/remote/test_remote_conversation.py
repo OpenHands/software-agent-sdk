@@ -81,6 +81,65 @@ def test_mutation_updates_state_before_websocket_delivery(
             conversation.close()
 
 
+@pytest.mark.parametrize("explicit_response", [False, True])
+@patch("openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient")
+def test_rejection_invalidates_state_before_websocket_delivery(
+    mock_ws_client: Mock, explicit_response: bool
+) -> None:
+    server_state = {
+        "id": str(uuid.uuid4()),
+        "execution_status": "waiting_for_confirmation",
+    }
+    reject_count = 0
+    fail_get = False
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        nonlocal reject_count
+        if request.url.path.endswith("/events/search"):
+            return httpx.Response(200, json={"items": [], "next_page_id": None})
+        if request.method == "POST" and request.url.path.endswith(
+            "/events/respond_to_confirmation"
+        ):
+            reject_count += 1
+            server_state["execution_status"] = "idle"
+        if request.method == "GET" and fail_get:
+            return httpx.Response(503)
+        return httpx.Response(200, json=server_state)
+
+    workspace = RemoteWorkspace(host="http://test", working_dir="/tmp")
+    agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
+    with httpx.Client(
+        transport=httpx.MockTransport(handle_request), base_url="http://test"
+    ) as client:
+        workspace._client = client
+        conversation = RemoteConversation(
+            agent=agent, workspace=workspace, visualizer=None
+        )
+        try:
+            assert (
+                conversation.state.execution_status.value == "waiting_for_confirmation"
+            )
+            fail_get = True
+            if explicit_response:
+                conversation.respond_to_confirmation(False)
+            else:
+                conversation.reject_pending_actions()
+            deliver = mock_ws_client.call_args.kwargs["callback"]
+            deliver(
+                ConversationStateUpdateEvent(
+                    key=FULL_STATE_KEY,
+                    value={"execution_status": "waiting_for_confirmation"},
+                )
+            )
+            with pytest.raises(httpx.HTTPStatusError):
+                _ = conversation.state.execution_status
+            fail_get = False
+            assert conversation.state.execution_status.value == "idle"
+            assert reject_count == 1
+        finally:
+            conversation.close()
+
+
 class TestRemoteConversation:
     """Test RemoteConversation functionality."""
 

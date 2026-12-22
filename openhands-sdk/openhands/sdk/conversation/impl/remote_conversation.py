@@ -602,6 +602,7 @@ class RemoteState(ConversationStateProtocol):
     _conversation_info_base_path: str
     _events: RemoteEventsList
     _cached_state: dict | None
+    _refresh_required: bool
     _lock: threading.RLock
 
     def __init__(
@@ -620,16 +621,16 @@ class RemoteState(ConversationStateProtocol):
         # Cache for state information to avoid REST calls. Seeded with the
         # ConversationInfo the server returned on create/attach, when known.
         self._cached_state = initial_state
+        self._refresh_required = False
         self._lock = threading.RLock()
 
     def _get_conversation_info(self) -> dict:
         """Fetch the latest conversation info from the remote API."""
         with self._lock:
             # Return cached state if available
-            if self._cached_state is not None:
+            if self._cached_state is not None and not self._refresh_required:
                 return self._cached_state
 
-            # Fallback to REST API if no cached state
             return self.refresh_from_server()
 
     def refresh_from_server(self) -> dict:
@@ -646,6 +647,11 @@ class RemoteState(ConversationStateProtocol):
     def _replace_snapshot(self, state: dict) -> None:
         with self._lock:
             self._cached_state = state
+            self._refresh_required = False
+
+    def _invalidate_snapshot(self) -> None:
+        with self._lock:
+            self._refresh_required = True
 
     def update_state_from_event(self, event: ConversationStateUpdateEvent) -> None:
         """Update cached state from a ConversationStateUpdateEvent."""
@@ -1863,6 +1869,7 @@ class RemoteConversation(BaseConversation):
             (f"{CONVERSATIONS_PATH}/{self._id}/events/respond_to_confirmation"),
             json={"accept": False, "reason": reason},
         )
+        self._state._invalidate_snapshot()
 
     def respond_to_confirmation(
         self, accept: bool, reason: str = "User rejected the action"
