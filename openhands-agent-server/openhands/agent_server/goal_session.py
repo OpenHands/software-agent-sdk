@@ -131,6 +131,7 @@ class GoalSession:
     status: ConversationStateUpdateEvent | None = None
     outcome: GoalOutcome | None = None
     closed: bool = False
+    started: bool = False
     stop_requested: bool = False
 
     @classmethod

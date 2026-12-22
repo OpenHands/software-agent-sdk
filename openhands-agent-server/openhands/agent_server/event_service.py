@@ -352,7 +352,7 @@ class EventService:
     # Background task for a /goal loop that is running inside this conversation.
     _goal_loop_task: asyncio.Task | None = field(default=None, init=False)
     _goal_loop_outcome: GoalOutcome | None = field(default=None, init=False)
-    _starting_goal: GoalSession | None = field(default=None, init=False)
+    _goal_session: GoalSession | None = field(default=None, init=False)
     _goal_feedback_blocked: bool = field(default=False, init=False)
     # Monotonic clock of the last activity, used for idle eviction.
     _last_active_monotonic: float = field(default_factory=time.monotonic, init=False)
@@ -2117,6 +2117,14 @@ class EventService:
         self, objective: str | None, judge_llm: LLM | None, max_iterations: int | None
     ) -> None:
         generation = self._explicit_interrupt_generation
+        # A subscriber can see the terminal event before the task releases its slot.
+        prior = self._goal_loop_task
+        if (
+            prior is not None
+            and self._goal_session is not None
+            and self._goal_session.closed
+        ):
+            await asyncio.wait({prior})
         async with self._run_lock:
             if self._closing or self._conversation is None:
                 raise ServiceInactive()
@@ -2139,7 +2147,7 @@ class EventService:
                 self._run_session_slot = await RunSlot.acquire(self._run_semaphore)
             self._pin_run_session()
             self._goal_loop_outcome = None
-            self._starting_goal = session
+            self._goal_session = session
             self._goal_loop_task = asyncio.create_task(
                 self._run_goal_loop(session, generation)
             )
@@ -2149,11 +2157,11 @@ class EventService:
     def _release_goal_slot(self, task: asyncio.Task) -> None:
         if self._goal_loop_task is task:
             self._goal_loop_task = None
-            self._starting_goal = None
+            self._goal_session = None
         self._unpin_run_session()
 
     async def _run_goal_loop(self, session: GoalSession, generation: int) -> None:
-        self._starting_goal = None
+        session.started = True
         task = asyncio.current_task()
         assert task is not None
 
@@ -2212,8 +2220,8 @@ class EventService:
         if task is None or task.done():
             return False
         # A task cancelled before its first instruction skips its finally block.
-        if self._starting_goal is not None:
-            self._starting_goal.stop_requested = True
+        if self._goal_session is not None and not self._goal_session.started:
+            self._goal_session.stop_requested = True
         elif not task.cancelling():
             task.cancel()
         with suppress(asyncio.CancelledError):
@@ -2528,6 +2536,7 @@ class EventService:
         # while we drain the current one below.
         await self.stop_goal_loop()
         self._goal_loop_task = None
+        self._goal_session = None
 
         if self._lease_task is not None:
             self._lease_task.cancel()

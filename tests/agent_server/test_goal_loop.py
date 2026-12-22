@@ -832,7 +832,7 @@ async def test_restart_leaves_inactive_goal_status_alone(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answer_in_chat", [False, True], ids=["card", "chat"])
 async def test_goal_resume_waits_for_a_real_answer(
-    event_service, tmp_path, answer_in_chat
+    event_service, tmp_path, answer_in_chat, monkeypatch
 ):
     assert isinstance(event_service.agent, Agent)
     event_service.agent.tools.append(Tool(name=AskUserTool.name))
@@ -858,9 +858,19 @@ async def test_goal_resume_waits_for_a_real_answer(
         )
     )
     judge = _scripted(_DONE, usage_id="judge")
+    published = asyncio.Event()
+    release = asyncio.Event()
+    run_loop = event_service._run_goal_loop
+
+    async def hold_after_publication(session, generation):
+        await run_loop(session, generation)
+        published.set()
+        await release.wait()
+
+    monkeypatch.setattr(event_service, "_run_goal_loop", hold_after_publication)
     try:
         await event_service.start_goal_loop("Ship the fix", judge_llm=judge)
-        await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
+        await asyncio.wait_for(published.wait(), timeout=15)
         status = _goal_status_updates(event_service)[-1]
         assert status["status"] == "interrupted"
         assert not status["active"]
@@ -874,8 +884,11 @@ async def test_goal_resume_waits_for_a_real_answer(
         )
         pending = find_pending_ask(conversation.state.events)
         assert pending is not None
+        asyncio.get_running_loop().call_soon(release.set)
         with pytest.raises(ValueError, match="pending_ask"):
             await event_service.resume_goal_loop(judge_llm=judge)
+        assert event_service._run_session_pins == 0
+        assert event_service._run_session_slot is None
         assert find_pending_ask(conversation.state.events) == pending
 
         await event_service.send_message(
@@ -895,6 +908,7 @@ async def test_goal_resume_waits_for_a_real_answer(
         assert event_service._goal_loop_outcome is not None
         assert event_service._goal_loop_outcome.status == "complete"
     finally:
+        release.set()
         await event_service.close()
 
 
