@@ -203,7 +203,12 @@ export type {
 
 export type { AgentOptions } from './agent/agent';
 
-export { EventSortOrder, AgentExecutionStatus, ConversationExecutionStatus } from './types/base';
+export {
+  EventSortOrder,
+  AgentExecutionStatus,
+  ConversationExecutionStatus,
+  isTerminalStatus,
+} from './types/base';
 export { ConversationSortOrder } from './models/conversation';
 
 // Workspace models
@@ -584,7 +589,12 @@ import {
   getCachedAgentServerInfo,
   isAgentServerVersionError,
 } from './client/agent-server-compatibility';
-import { EventSortOrder, AgentExecutionStatus, ConversationExecutionStatus } from './types/base';
+import {
+  EventSortOrder,
+  AgentExecutionStatus,
+  ConversationExecutionStatus,
+  isTerminalStatus,
+} from './types/base';
 import { ConversationSortOrder } from './models/conversation';
 import { Agent } from './agent/agent';
 import { LLM, OpenRouterLLM, createLLM, createOpenRouterLLM } from './llm';
@@ -643,6 +653,7 @@ export default {
   ConversationSortOrder,
   AgentExecutionStatus,
   ConversationExecutionStatus,
+  isTerminalStatus,
   Agent,
   LLM,
   OpenRouterLLM,
