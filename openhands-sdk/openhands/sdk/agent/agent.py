@@ -267,8 +267,6 @@ class _ActionBatch:
     ends_turn: bool = False
     blocked_reasons: dict[str, str] = field(default_factory=dict)
     results_by_id: dict[str, list[Event]] = field(default_factory=dict)
-    # Calls after FinishTool. Their ActionEvents are already in the event log, so
-    # each needs a result or the next step runs it as a pending action.
     discarded: list[ActionEvent] = field(default_factory=list)
 
     @staticmethod
@@ -390,6 +388,8 @@ class _ActionBatch:
         kept, has_finish = cls._truncate_at_finish(action_events)
         discarded = action_events[len(kept) :]
         action_events = kept
+        for ae in discarded:
+            state.pop_blocked_action(ae.id)
 
         blocked_reasons: dict[str, str] = {}
         executable: list[ActionEvent] = []
@@ -441,6 +441,8 @@ class _ActionBatch:
         kept, has_finish = cls._truncate_at_finish(action_events)
         discarded = action_events[len(kept) :]
         action_events = kept
+        for ae in discarded:
+            state.pop_blocked_action(ae.id)
 
         blocked_reasons: dict[str, str] = {}
         executable: list[ActionEvent] = []
@@ -514,6 +516,7 @@ class _ActionBatch:
                     "Tool call not executed: it came after the finish tool call "
                     "in the same response."
                 ),
+                action_id=ae.id,
                 tool_name=ae.tool_name,
                 tool_call_id=ae.tool_call_id,
                 classification=AGENT_OUTCOME,
