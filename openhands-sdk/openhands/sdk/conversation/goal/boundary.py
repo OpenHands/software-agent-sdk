@@ -8,6 +8,7 @@ from openhands.sdk.conversation.goal.policy import (
     Goal,
     GoalAsked,
     GoalContext,
+    GoalResult,
 )
 from openhands.sdk.conversation.goal.remote import AdmitGoal, remote_boundary
 from openhands.sdk.conversation.state import (
@@ -20,17 +21,47 @@ from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 
 
-def claim(conversation: LocalConversation, goal_id: str) -> bool:
+def prior_claim(conversation: LocalConversation, goal_id: str) -> str | None:
     key = sha256(goal_id.encode()).hexdigest()
-    if any(
-        isinstance(e, ConversationStateUpdateEvent)
-        and e.key == "goal_call"
-        and e.value == key
-        for e in conversation.state.events
-    ):
+    for event in reversed(conversation.state.events):
+        if not isinstance(event, ConversationStateUpdateEvent):
+            continue
+        if (
+            event.key == "goal_call_terminal"
+            and isinstance(event.value, dict)
+            and event.value.get("id") == key
+        ):
+            return "prior_terminal_result_unavailable"
+        if event.key == "goal_call" and event.value == key:
+            return "reconciliation_required"
+    return None
+
+
+def claim(conversation: LocalConversation, goal_id: str) -> bool:
+    if prior_claim(conversation, goal_id):
         return False
-    conversation._on_event(ConversationStateUpdateEvent(key="goal_call", value=key))
+    record_claim(conversation, goal_id)
     return True
+
+
+def record_claim(conversation: LocalConversation, goal_id: str) -> None:
+    key = sha256(goal_id.encode()).hexdigest()
+    conversation._on_event(ConversationStateUpdateEvent(key="goal_call", value=key))
+
+
+def record_terminal(
+    conversation: LocalConversation, goal_id: str, result: GoalResult
+) -> None:
+    conversation._on_event(
+        ConversationStateUpdateEvent(
+            key="goal_call_terminal",
+            value={
+                "id": sha256(goal_id.encode()).hexdigest(),
+                "status": result.status,
+                "iterations": result.iterations,
+            },
+        )
+    )
 
 
 def made_progress(conversation: BaseConversation, start: int) -> bool:

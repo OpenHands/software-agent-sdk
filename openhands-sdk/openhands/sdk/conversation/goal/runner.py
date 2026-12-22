@@ -2,21 +2,26 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
+from types import MethodType
 from typing import overload
 from uuid import uuid4
 
+from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import LocalConversation, RemoteConversation
 from openhands.sdk.conversation.base import BaseConversation
+from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.goal.boundary import (
     GoalAsked,
     at_iteration_limit,
     can_continue,
-    claim,
     goal_admission,
     is_current,
     made_progress,
+    prior_claim,
+    record_claim,
+    record_terminal,
     snapshot,
 )
 from openhands.sdk.conversation.goal.controller import GoalController, GoalOutcome
@@ -46,13 +51,101 @@ from openhands.sdk.event import (
     MessageEvent,
     SystemPromptEvent,
 )
+from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.llm import LLM, TextContent
 from openhands.sdk.llm.call_context import llm_call_context_scope
+from openhands.sdk.llm.exceptions import (
+    LLMNoResponseError,
+    LLMRateLimitError,
+    LLMServiceUnavailableError,
+    LLMTimeoutError,
+)
 from openhands.sdk.trajectory.capture import bind_capture
 
 
 type Evaluate = Callable[[GoalContext], GoalDecision]
 type Deliver = Callable[[str], Delivery]
+
+
+def _same_callable(left: Callable | None, right: Callable | None) -> bool:
+    return left is right or (
+        isinstance(left, MethodType)
+        and isinstance(right, MethodType)
+        and left.__self__ is right.__self__
+        and left.__func__ is right.__func__
+    )
+
+
+@dataclass(frozen=True)
+class _LocalGoalRequest:
+    goal: Goal
+    send_objective: bool
+    inspect_iteration_limit: bool
+    judge_policy_id: str | None
+    evaluate: Evaluate | None
+    run: Callable[[], object]
+    deliver: Deliver | None
+    can_run: Callable[[], bool] | None
+
+    def matches(self, other: _LocalGoalRequest) -> bool:
+        return (
+            self.goal == other.goal
+            and self.send_objective == other.send_objective
+            and self.inspect_iteration_limit == other.inspect_iteration_limit
+            and self.judge_policy_id == other.judge_policy_id
+            and _same_callable(self.evaluate, other.evaluate)
+            and _same_callable(self.run, other.run)
+            and _same_callable(self.deliver, other.deliver)
+            and _same_callable(self.can_run, other.can_run)
+        )
+
+
+@dataclass(frozen=True)
+class _GoalRetry:
+    records: tuple[GoalRecord, ...]
+    start: int
+    ctx: GoalContext | None = None
+    progress: bool = True
+    scheduled_pause: bool = False
+
+
+@dataclass(frozen=True)
+class _LocalGoalCall:
+    request: _LocalGoalRequest
+    revision: object
+    outcome: GoalResult | _GoalRetry
+
+
+def _previous_local_call(
+    conversation: LocalConversation, request: _LocalGoalRequest
+) -> _GoalRetry | GoalResult | None:
+    call = conversation._goal_call
+    goal_id = request.goal.goal_id
+    if call is not None and call.revision != conversation._goal_revision():
+        conversation._goal_call = None
+        if call.request.goal.goal_id == goal_id:
+            return _interrupted("reconciliation_required", [])
+        call = None
+    if call is not None and call.request.goal.goal_id == goal_id:
+        if not call.request.matches(request) or conversation._active_goal is not None:
+            return _interrupted("reconciliation_required", [])
+        return call.outcome
+    if reason := prior_claim(conversation, goal_id):
+        return _interrupted(reason, [])
+    return None
+
+
+def _terminal_result(
+    conversation: LocalConversation, request: _LocalGoalRequest, result: GoalResult
+) -> GoalResult:
+    if result.status not in ("complete", "stopped", "capped"):
+        return result
+    revision = conversation._goal_revision()
+    record_terminal(conversation, request.goal.goal_id, result)
+    if revision != conversation._goal_revision():
+        return _interrupted("superseded", list(result.records))
+    conversation._goal_call = _LocalGoalCall(request, revision, result)
+    return result
 
 
 def deliver_goal_message(
@@ -167,11 +260,32 @@ def _drive(
     send_objective: bool = False,
     inspect_iteration_limit: bool = False,
     claim_id: bool = False,
+    judge_policy_id: str | None = None,
 ) -> GoalResult:
     records: list[GoalRecord] = []
     scheduled_pause = False
     local = conversation if isinstance(conversation, LocalConversation) else None
     lock = local.state if local else nullcontext()
+    legacy_judge = local is not None and judge_policy_id is not None
+    native_run = local is not None and _same_callable(run, local.run)
+    inspect_iteration_limit = inspect_iteration_limit or legacy_judge
+    request = _LocalGoalRequest(
+        goal,
+        send_objective,
+        inspect_iteration_limit,
+        judge_policy_id,
+        evaluate if judge_policy_id is None else None,
+        run,
+        deliver,
+        can_run,
+    )
+    retry: _GoalRetry | None = None
+
+    if claim_id and local and can_run is not None:
+        with lock:
+            previous = _previous_local_call(local, request)
+            if isinstance(previous, GoalResult):
+                return previous
 
     if can_run is not None and not can_run():
         return _interrupted("budget_exhausted", records)
@@ -243,67 +357,145 @@ def _drive(
         return sent, sent == "delivered"
 
     with lock:
+        if claim_id and local:
+            previous = _previous_local_call(local, request)
+            if isinstance(previous, GoalResult):
+                return previous
+            retry = previous
         if conversation is not None:
             reason = remote.view.reason if remote else goal_admission(conversation)
             if reason:
                 return _interrupted(reason, records)
-        if claim_id and local and not claim(local, goal.goal_id):
-            return _interrupted("reconciliation_required", records)
-        if send_objective:
+        if claim_id and local:
+            if retry is not None:
+                local._goal_call = None
+                records.extend(retry.records)
+            else:
+                revision = local._goal_revision()
+                record_claim(local, goal.goal_id)
+                if revision != local._goal_revision():
+                    return _interrupted("superseded", records)
+        if send_objective and retry is None:
             sent, admitted = send(goal.objective, initial=True)
             if not admitted:
                 return _interrupted(
                     "superseded" if sent == "delivered" else sent, records
                 )
         generation = local._goal_generation() if local else None
+        ready_revision = local._goal_revision() if local else None
         start = len(conversation.state.events) if conversation and not remote else 0
+        if retry is not None:
+            start = retry.start
 
     while True:
         if (send_objective or records) and can_run is not None and not can_run():
-            return _interrupted("budget_exhausted", records)
-        scheduled_pause = False
-        progress = True
-        if remote:
-            try:
-                with remote.conversation._goal_run(remote.view.revision):
-                    attempt = run()
-            except RemoteGoalSuperseded:
-                return _interrupted("superseded", records)
-        elif local:
-            assert generation is not None
-            if generation != local._goal_generation():
-                return _interrupted("superseded", records)
-            with local._goal_run(generation) as active:
-                attempt = run()
-            generation = active.expected
-            scheduled_pause = active.paused
+            result = _interrupted("budget_exhausted", records)
+            if claim_id and local:
+                with lock:
+                    if (
+                        ready_revision != local._goal_revision()
+                        or local._active_goal is not None
+                    ):
+                        return _interrupted("superseded", records)
+                    return _terminal_result(local, request, result)
+            return result
+        if retry is not None and retry.ctx is not None:
+            ctx = retry.ctx
+            assert local is not None
+            with lock:
+                if not is_current(local, ctx):
+                    return _interrupted("superseded", records)
+            scheduled_pause = retry.scheduled_pause
+            progress = retry.progress
+            retry = None
         else:
-            attempt = run()
-        with lock:
-            if local and generation != local._goal_generation():
-                return _interrupted("superseded", records)
-            if conversation is None:
-                ctx = goal.context(len(records), attempt=attempt)
-            elif remote:
-                ctx = remote.snapshot(
-                    goal, len(records), attempt, inspect_iteration_limit
-                )
-                if not isinstance(ctx, GoalContext):
-                    return _interrupted(ctx, records)
+            retry = None
+            scheduled_pause = False
+            progress = True
+            if remote:
+                try:
+                    with remote.conversation._goal_run(remote.view.revision):
+                        attempt = run()
+                except RemoteGoalSuperseded:
+                    return _interrupted("superseded", records)
+            elif local:
+                assert generation is not None
+                if generation != local._goal_generation():
+                    return _interrupted("superseded", records)
+                active = None
+                try:
+                    with local._goal_run(generation) as active:
+                        attempt = run()
+                except ConversationRunError as exc:
+                    with lock:
+                        if (
+                            claim_id
+                            and active is not None
+                            and local._active_goal is None
+                            and native_run
+                            and isinstance(local.agent, Agent)
+                            and local.state.execution_status
+                            == ConversationExecutionStatus.ERROR
+                            and active.expected == local._goal_generation()
+                            and not local._goal_waiting()
+                            and isinstance(
+                                exc.original_exception,
+                                (
+                                    LLMNoResponseError,
+                                    LLMRateLimitError,
+                                    LLMServiceUnavailableError,
+                                    LLMTimeoutError,
+                                ),
+                            )
+                        ):
+                            local._goal_call = _LocalGoalCall(
+                                request,
+                                local._goal_revision(),
+                                _GoalRetry(tuple(records), start),
+                            )
+                    raise
+                generation = active.expected
+                scheduled_pause = active.paused
             else:
-                ctx = snapshot(
-                    conversation,
-                    goal,
-                    len(records),
-                    attempt=attempt,
-                    inspect_iteration_limit=inspect_iteration_limit,
-                    scheduled_pause=scheduled_pause,
-                )
-                if not isinstance(ctx, GoalContext):
-                    return _interrupted(ctx, records)
-                progress = made_progress(conversation, start)
-                if not progress and not scheduled_pause:
-                    return _interrupted("no_new_work", records)
+                attempt = run()
+            with lock:
+                if local and generation != local._goal_generation():
+                    return _interrupted("superseded", records)
+                if conversation is None:
+                    ctx = goal.context(len(records), attempt=attempt)
+                elif remote:
+                    ctx = remote.snapshot(
+                        goal, len(records), attempt, inspect_iteration_limit
+                    )
+                    if not isinstance(ctx, GoalContext):
+                        return _interrupted(ctx, records)
+                else:
+                    ctx = snapshot(
+                        conversation,
+                        goal,
+                        len(records),
+                        attempt=attempt,
+                        inspect_iteration_limit=inspect_iteration_limit,
+                        scheduled_pause=scheduled_pause,
+                    )
+                    if not isinstance(ctx, GoalContext):
+                        return _interrupted(ctx, records)
+                    progress = made_progress(conversation, start)
+                    if not progress and not scheduled_pause:
+                        # A filtered reply can exhaust the turn without an agent event.
+                        if not (
+                            local
+                            and not legacy_judge
+                            and ctx.boundary == "iteration_limit"
+                            and any(
+                                isinstance(event, ConversationErrorEvent)
+                                and event.code == "MaxIterationsReached"
+                                for event in local.state.events[start:]
+                            )
+                        ):
+                            return _interrupted("no_new_work", records)
+                        ctx = replace(ctx, empty_turn=True)
+                        progress = True
 
         records.append(
             GoalRecord(ctx.evaluation_id, ctx.round, None, boundary=ctx.boundary)
@@ -315,18 +507,38 @@ def _drive(
                 if local
                 else nullcontext(),
             ):
-                decision = evaluate(ctx)
+                decision = (
+                    _evaluate_detached(evaluate, ctx)
+                    if conversation and judge_policy_id is None
+                    else evaluate(ctx)
+                )
             if not isinstance(decision, (Complete, Continue, Stop)):
                 raise TypeError(
                     "Goal evaluator must return Complete, Continue, or Stop."
                 )
         except Exception as exc:
+            if claim_id and legacy_judge and local:
+                with lock:
+                    if is_current(local, ctx):
+                        local._goal_call = _LocalGoalCall(
+                            request,
+                            ctx._revision,
+                            _GoalRetry(
+                                tuple(records[:-1]),
+                                start,
+                                ctx,
+                                progress,
+                                scheduled_pause,
+                            ),
+                        )
             return GoalResult("error", "evaluation_error", tuple(records), error=exc)
         records[-1] = replace(records[-1], decision=decision)
         allowed = True
         if isinstance(decision, Continue) and ctx.remaining_followups:
             allowed = (
-                can_run() if can_run is not None else ctx.boundary != "iteration_limit"
+                can_run()
+                if can_run is not None
+                else ctx.boundary != "iteration_limit" or legacy_judge
             )
         with lock:
             if remote:
@@ -344,8 +556,11 @@ def _drive(
                     return _interrupted("no_new_work", records)
                 allowed = allowed and can_continue(conversation)
             if result := _commit(ctx, decision, records, send, allowed):
+                if claim_id and local:
+                    return _terminal_result(local, request, result)
                 return result
             generation = local._goal_generation() if local else None
+            ready_revision = local._goal_revision() if local else None
             start = len(conversation.state.events) if conversation and not remote else 0
 
 
@@ -367,7 +582,7 @@ def run_goal_loop(
     return _drive(
         goal,
         run,
-        partial(_evaluate_detached, evaluate) if conversation else evaluate,
+        evaluate,
         deliver,
         can_run,
         conversation=conversation,
@@ -427,12 +642,13 @@ def run_goal(
             objective, judge_llm, max_iterations=max_iterations, goal_id=goal_id
         )
         goal = controller.goal
+        judge_policy_id = controller.policy_id
         evaluate = partial(controller.evaluate, conversation=conversation)
     else:
         if max_iterations != 10:
             raise ValueError("Use max_followups with an evaluator.")
         assert evaluate is not None
-        evaluate = partial(_evaluate_detached, evaluate)
+        judge_policy_id = None
         goal = Goal(
             objective,
             9 if max_followups is None else max_followups,
@@ -448,6 +664,7 @@ def run_goal(
         send_objective=send_objective,
         inspect_iteration_limit=inspect_iteration_limit,
         claim_id=goal_id is not None,
+        judge_policy_id=judge_policy_id,
     )
     if judge_llm is None:
         return result
@@ -456,7 +673,8 @@ def run_goal(
     if result.error is not None:
         raise result.error
     if result.status in ("complete", "capped") and result.value is not None:
+        # A caller can mutate its verdict without changing the cached decision.
         return GoalOutcome(
             status=result.status, iterations=result.iterations, verdict=result.value
-        )
+        ).model_copy(deep=True)
     raise RuntimeError(f"Goal interrupted: {result.reason}")

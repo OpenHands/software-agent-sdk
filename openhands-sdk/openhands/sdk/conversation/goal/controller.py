@@ -227,14 +227,18 @@ class GoalController:
         if isinstance(conversation, LocalConversation):
             self.register_judge(conversation)
         try:
-            verdict = judge_goal(self.judge_llm, ctx.objective, ctx.events)
+            verdict = judge_goal(
+                self.judge_llm, ctx.objective, ctx.events, require_valid=True
+            )
             return _judge_decision(ctx, verdict)
         finally:
             if isinstance(conversation, LocalConversation):
                 conversation.state.save_soon()
 
     async def aevaluate(self, ctx: GoalContext) -> GoalDecision:
-        verdict = await ajudge_goal(self.judge_llm, ctx.objective, ctx.events)
+        verdict = await ajudge_goal(
+            self.judge_llm, ctx.objective, ctx.events, require_valid=True
+        )
         return _judge_decision(ctx, verdict)
 
     def commit(

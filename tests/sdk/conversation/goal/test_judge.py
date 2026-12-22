@@ -1,19 +1,30 @@
 """Tests for judge_goal / GoalVerdict (the goal-completion judge kernel)."""
 
+from contextlib import closing
 from typing import cast
 
 import pytest
 from pydantic import PrivateAttr
 
-from openhands.sdk.conversation.goal import GoalVerdict, judge_goal
+from openhands.sdk import Agent, LocalConversation
+from openhands.sdk.conversation.goal import (
+    Complete,
+    GoalController,
+    GoalOutcome,
+    GoalVerdict,
+    judge_goal,
+    run_goal,
+)
+from openhands.sdk.conversation.goal.judge import ajudge_goal
+from openhands.sdk.event import MessageEvent
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.testing import TestLLM
 
 
-def _judge(text: str) -> TestLLM:
-    """A judge LLM scripted to return a single verdict string."""
+def _judge(*texts: str) -> TestLLM:
     return TestLLM.from_messages(
-        [Message(role="assistant", content=[TextContent(text=text)])]
+        [Message(role="assistant", content=[TextContent(text=text)]) for text in texts],
+        usage_id="judge",
     )
 
 
@@ -79,7 +90,41 @@ class _StreamGuardLLM(TestLLM):
             False,
             "Judge verdict could not be parsed.",
         ),
-        ('{"complete":true}', 0.0, False, "Judge verdict could not be parsed."),
+        ('{"complete":true}', 0.0, True, ""),
+        ('{"score":null,"complete":true}', 0.0, True, ""),
+        ('{"score":0.9,"complete":true,"missing":null}', 0.9, True, ""),
+        ('{"score":"0.9","complete":true}', 0.9, True, ""),
+        ('{"score":1.0}', 0.0, False, "Judge verdict could not be parsed."),
+        (
+            '{"score":true,"complete":true}',
+            0.0,
+            False,
+            "Judge verdict could not be parsed.",
+        ),
+        (
+            '{"score":"NaN","complete":true}',
+            0.0,
+            False,
+            "Judge verdict could not be parsed.",
+        ),
+        (
+            '{"score":Infinity,"complete":true}',
+            0.0,
+            False,
+            "Judge verdict could not be parsed.",
+        ),
+        (
+            '{"score":1.0,"complete":true,"missing":[]}',
+            0.0,
+            False,
+            "Judge verdict could not be parsed.",
+        ),
+        (
+            '[{"score":1.0,"complete":true}]',
+            0.0,
+            False,
+            "Judge verdict could not be parsed.",
+        ),
         # out-of-range score is clamped into [0, 1]
         ('{"score": 1.5, "complete": true, "missing": ""}', 1.0, True, ""),
     ],
@@ -91,15 +136,117 @@ class _StreamGuardLLM(TestLLM):
         "malformed-bool",
         "malformed-score",
         "missing-score",
+        "null-score",
+        "null-missing",
+        "numeric-text-score",
+        "missing-complete",
+        "boolean-score",
+        "nan-score",
+        "infinite-score",
+        "malformed-missing",
+        "array-verdict",
         "clamped-score",
     ],
 )
-def test_judge_goal_parses_verdict(response, score, complete, missing):
-    verdict = judge_goal(_judge(response), "build it", [])
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_judge_goal_parses_verdict(
+    response, score, complete, missing, asynchronous
+):
+    llm = _judge(response)
+    verdict = (
+        await ajudge_goal(llm, "build it", [])
+        if asynchronous
+        else judge_goal(llm, "build it", [])
+    )
     assert isinstance(verdict, GoalVerdict)
     assert verdict.score == score
     assert verdict.complete is complete
     assert verdict.missing == missing
+    assert llm.call_count == 1
+
+
+@pytest.fixture
+def goal_conversation(tmp_path):
+    llm = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="done")])],
+        usage_id="agent",
+    )
+    with closing(
+        LocalConversation(agent=Agent(llm=llm, tools=[]), workspace=tmp_path)
+    ) as conversation:
+        yield conversation, llm
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"score": 1, "complete": true, "missing": null}',
+        '{"complete": true}',
+        '{"score": "1.0", "complete": true}',
+    ],
+)
+def test_goal_loop_accepts_legacy_verdict(goal_conversation, reply):
+    conversation, agent_llm = goal_conversation
+    judge = _judge(reply)
+
+    outcome = run_goal(conversation, "build it", judge, max_iterations=3)
+
+    assert isinstance(outcome, GoalOutcome)
+    assert outcome.status == "complete"
+    assert outcome.iterations == 1
+    assert agent_llm.call_count == judge.call_count == 1
+
+
+def test_goal_loop_retries_malformed_judge_without_rerunning_agent(goal_conversation):
+    conversation, agent_llm = goal_conversation
+    judge = _judge("Invalid response", '{"score": "1.0", "complete": true}')
+
+    outcome = run_goal(conversation, "build it", judge, max_iterations=1)
+
+    assert isinstance(outcome, GoalOutcome)
+    assert outcome.status == "complete"
+    assert outcome.iterations == 1
+    assert outcome.verdict.complete
+    assert agent_llm.call_count == 1
+    assert judge.call_count == 2
+
+
+def test_goal_loop_rejects_repeated_malformed_judge_without_feedback(goal_conversation):
+    conversation, agent_llm = goal_conversation
+    judge = _judge(
+        "Invalid response",
+        '{"score": 1, "complete": "false"}',
+        '{"score": 1, "complete": true}',
+    )
+
+    with pytest.raises(ValueError, match="Judge verdict could not be parsed"):
+        run_goal(conversation, "build it", judge, max_iterations=3)
+
+    assert agent_llm.call_count == 1
+    assert judge.call_count == 2
+    user_messages = [
+        event
+        for event in conversation.state.events
+        if isinstance(event, MessageEvent) and event.source == "user"
+    ]
+    assert len(user_messages) == 1
+
+
+@pytest.mark.parametrize("recover", [False, True])
+async def test_async_goal_controller_retries_malformed_judge(recover):
+    reply = '{"complete": true, "missing": null}' if recover else "Still invalid"
+    judge = _judge("Invalid response", reply)
+    controller = GoalController("build it", judge, max_iterations=1)
+    ctx = controller.goal.context(0)
+
+    if recover:
+        decision = await controller.aevaluate(ctx)
+        assert isinstance(decision, Complete)
+        assert decision.value.complete
+    else:
+        with pytest.raises(ValueError, match="Judge verdict could not be parsed"):
+            await controller.aevaluate(ctx)
+    assert judge.call_count == 2
 
 
 def test_judge_goal_disables_streaming_on_judge_llm():

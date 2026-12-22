@@ -104,6 +104,30 @@ def test_checkpoint_yields_once_after_full_tool_batch(tmp_path, asynchronous):
         assert boundaries == [("checkpoint", 2), ("finished", 2)]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_plain_run_does_not_consume_goal_checkpoint(tmp_path, asynchronous):
+    def checkpoint(event: Event) -> None:
+        if isinstance(event, ActionEvent):
+            conversation.request_goal_checkpoint()
+
+    with _conversation(
+        tmp_path, _batch(think_call("a")), _text("done"), callbacks=[checkpoint]
+    ) as conversation:
+        conversation.send_message("task")
+        if asynchronous:
+            asyncio.run(conversation.arun())
+        else:
+            conversation.run()
+        assert isinstance(conversation.agent.llm, TestLLM)
+        assert conversation.agent.llm.call_count == 2
+        assert any(
+            isinstance(event, MessageEvent)
+            and event.source == "agent"
+            and event.llm_message.content == [TextContent(text="done")]
+            for event in conversation.state.events
+        )
+
+
 def test_recheck_server_cancellation_after_prompt_hook(tmp_path):
     cancelled = False
 
@@ -467,6 +491,16 @@ def test_custom_transport_drops_stale_result(tmp_path, decision):
 
 def test_custom_transport_claims_explicit_local_goal_id(tmp_path):
     with _conversation(tmp_path, _text("done"), _text("again")) as conversation:
+        value = object()
+
+        class Policy:
+            def evaluate(self, _):
+                return Complete(value)
+
+            def deliver(self, text):
+                return deliver_goal_message(conversation, text)
+
+        policy = Policy()
 
         def execute():
             return run_goal_loop(
@@ -475,13 +509,14 @@ def test_custom_transport_claims_explicit_local_goal_id(tmp_path):
                 goal_id="attempt",
                 send_objective=True,
                 run=conversation.run,
-                evaluate=lambda _: Complete(),
-                deliver=lambda text: deliver_goal_message(conversation, text),
+                evaluate=policy.evaluate,
+                deliver=policy.deliver,
                 max_followups=0,
             )
 
-        assert execute().status == "complete"
-        assert execute().reason == "reconciliation_required"
+        result = execute()
+        assert result.status == "complete" and result.value is value
+        assert execute() is result
         assert len(_goal_messages(conversation)) == 1
 
 

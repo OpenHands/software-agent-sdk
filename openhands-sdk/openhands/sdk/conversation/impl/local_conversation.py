@@ -8,10 +8,10 @@ import threading
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from os import getenv
 from pathlib import Path, PurePath
-from typing import Any, Final, Literal, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeGuard, cast
 
 from openhands.sdk.agent.acp_agent import ACP_LAST_PROMPT_USER_MESSAGE_ID, ACPAgent
 from openhands.sdk.agent.base import AgentBase
@@ -174,9 +174,16 @@ from openhands.sdk.utils.redact import (
 from openhands.sdk.workspace import LocalWorkspace
 
 
+if TYPE_CHECKING:
+    from openhands.sdk.conversation.goal.runner import _LocalGoalCall
+
+
 logger = get_logger(__name__)
 
 type _GoalGeneration = tuple[EventID | None, int, int]
+type _GoalSubmissionCallback = Callable[
+    [_GoalGeneration, tuple[object, ...], MessageEvent], bool
+]
 
 
 @dataclass
@@ -185,6 +192,7 @@ class _GoalRun:
     on_start: Callable[[], bool] | None
     paused: bool = False
     pause_pending: bool = False
+    checkpoint_requested: threading.Event = field(default_factory=threading.Event)
 
     def request_pause(self) -> None:
         self.pause_pending = True
@@ -463,12 +471,14 @@ class LocalConversation(BaseConversation):
         self._submitted_message_id: EventID | None = None
         self._goal_epoch = 0
         self._active_goal: _GoalRun | None = None
+        self._goal_call: _LocalGoalCall | None = None
         self._goal_delivery: tuple[tuple[object, ...], str] | None = None
         self._goal_checkpoint = False
-        self._checkpoint_requested = threading.Event()
         self._step_holds_state_lock = False
         # Messages sent while a step holds the state lock, saved when it ends.
-        self._inbox: list[tuple[Message, str | None]] = []
+        self._inbox: list[
+            tuple[Message, str | None, _GoalSubmissionCallback | None]
+        ] = []
         self._inbox_lock = threading.Lock()
         self._pause_pending = False
 
@@ -1073,7 +1083,8 @@ class LocalConversation(BaseConversation):
         ):
             return False
         self._goal_checkpoint = False
-        self._checkpoint_requested.clear()
+        if goal is not None:
+            goal.checkpoint_requested.clear()
         self._resume_if_stuck()
         status = self._state.execution_status
         if status in [
@@ -2702,7 +2713,13 @@ class LocalConversation(BaseConversation):
 
     @observe(name="conversation.send_message")
     @captured
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        *,
+        _on_goal_submission: _GoalSubmissionCallback | None = None,
+    ) -> None:
         """Send a message to the agent.
 
         Returns without waiting for a running step. A message sent while a
@@ -2730,13 +2747,15 @@ class LocalConversation(BaseConversation):
             "Only user messages are allowed to be sent to the agent."
         )
         if self._park_or_lock_state(
-            lambda: self._inbox.append((message, sender)),
+            lambda: self._inbox.append((message, sender, _on_goal_submission)),
         ):
             return
         try:
             if not self._step_holds_state_lock:
                 self._drain_inbox()
-            self._append_user_message(message, sender)
+            self._append_user_message(
+                message, sender, on_goal_submission=_on_goal_submission
+            )
         finally:
             self._state.release()
 
@@ -2762,8 +2781,10 @@ class LocalConversation(BaseConversation):
             with self._inbox_lock:
                 if not self._inbox:
                     return
-                message, sender = self._inbox.pop(0)
-            self._append_user_message(message, sender)
+                message, sender, on_goal_submission = self._inbox.pop(0)
+            self._append_user_message(
+                message, sender, on_goal_submission=on_goal_submission
+            )
 
     def _apply_pending_pause(self) -> None:
         """Pause now if a pause was requested while the step held the lock."""
@@ -3004,8 +3025,12 @@ class LocalConversation(BaseConversation):
         sender: str | None,
         *,
         goal_guard: Callable[[], bool] | None = None,
+        on_goal_submission: _GoalSubmissionCallback | None = None,
     ) -> MessageEvent | Literal["blocked", "superseded"]:
         with self._state:
+            previous = self._goal_generation() if on_goal_submission else None
+            revision = self._goal_revision() if on_goal_submission else None
+            active_goal = self._active_goal if on_goal_submission else None
             activated_skill_names: list[str] = []
             extended_content: list[TextContent] = []
 
@@ -3058,6 +3083,18 @@ class LocalConversation(BaseConversation):
             self._state.activated_knowledge_skills.extend(activated_skill_names)
             self._submitted_message_id = user_msg_event.id
             publish(user_msg_event)
+            if (
+                on_goal_submission is not None
+                and previous is not None
+                and revision is not None
+                and on_goal_submission(previous, revision, user_msg_event)
+            ):
+                if (
+                    active_goal is not None
+                    and self._active_goal is active_goal
+                    and active_goal.expected == previous
+                ):
+                    active_goal.expected = self._goal_generation()
             return user_msg_event
 
     def react(
@@ -3267,15 +3304,19 @@ class LocalConversation(BaseConversation):
         """Yield to Goal after the current step has settled all its tools."""
         if self._cancel_token is None:
             raise RuntimeError("A goal checkpoint requires an active run.")
-        self._checkpoint_requested.set()
+        goal = self._active_goal
+        if goal is not None:
+            goal.checkpoint_requested.set()
 
     def _settle_goal_checkpoint(self, submitted_id: EventID | None) -> bool:
-        if not self._checkpoint_requested.is_set():
+        goal = self._active_goal
+        if goal is None or not goal.checkpoint_requested.is_set():
             return False
-        self._checkpoint_requested.clear()
+        goal.checkpoint_requested.clear()
         if (
             self._state.execution_status != ConversationExecutionStatus.RUNNING
             or self._submitted_message_id != submitted_id
+            or goal.expected != self._goal_generation()
             or self._state.waiting_actions()
         ):
             return False

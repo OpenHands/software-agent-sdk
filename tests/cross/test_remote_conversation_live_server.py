@@ -44,6 +44,7 @@ from openhands.sdk.conversation import RemoteConversation
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.exceptions import WebSocketConnectionError
+from openhands.sdk.conversation.goal.prompts import FOLLOWUP_PROMPT
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -440,7 +441,12 @@ def test_goal_blocked_correction_returns_control_over_http(
     llm = TestLLM.from_messages(
         [
             Message(role="assistant", content=[TextContent(text=text)])
-            for text in ("Initial reply", judge_failure)
+            for text in (
+                "Initial reply",
+                judge_failure,
+                "Corrected draft",
+                '{"score":1,"complete":true,"missing":""}',
+            )
         ]
     )
 
@@ -455,8 +461,11 @@ def test_goal_blocked_correction_returns_control_over_http(
             if not event.value["active"]:
                 terminal.put(event.value)
 
+    marker = Path(server_env["workspace_path"]) / "allow-goal-feedback"
     command = python_command(
-        "import sys; sys.exit(0 if 'Ship the fix' in sys.stdin.read() else 2)"
+        "import pathlib, sys; "
+        f"allowed = pathlib.Path({str(marker)!r}).exists(); "
+        "sys.exit(0 if 'Ship the fix' in sys.stdin.read() or allowed else 2)"
     )
     workspace = RemoteWorkspace(
         host=server_env["host"], working_dir=str(server_env["workspace_path"])
@@ -491,6 +500,35 @@ def test_goal_blocked_correction_returns_control_over_http(
                 )
                 == 1
             )
+            ws_host = server_env["host"].replace("http://", "ws://")
+            with connect(f"{ws_host}/sockets/events/{conversation.id}") as websocket:
+                snapshot = json.loads(websocket.recv(timeout=15))
+                assert snapshot["key"] == "full_state"
+                assert snapshot["value"]["goal"] == status
+
+            response = client.post(f"{path}/resume")
+            assert response.status_code == 400
+            assert "goal_feedback_blocked" in response.text
+
+            marker.touch()
+            conversation.send_message("I resolved the blocker.")
+            client.post(f"{path}/resume").raise_for_status()
+            final = terminal.get(timeout=15)
+            assert final["status"] == "complete" and final["iteration"] == 2
+            assert final["goal_id"] == status["goal_id"]
+            assert llm.call_count == 4
+            assert [
+                e.llm_message.content
+                for e in conversation.state.events
+                if isinstance(e, MessageEvent) and e.sender == "goal"
+            ] == [
+                [TextContent(text="Ship the fix")],
+                [
+                    TextContent(
+                        text=FOLLOWUP_PROMPT.format(iteration=1, missing="tests")
+                    )
+                ],
+            ]
     finally:
         conversation.close()
 

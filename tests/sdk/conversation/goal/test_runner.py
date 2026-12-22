@@ -16,10 +16,12 @@ from openhands.sdk.conversation import (
     RemoteConversation,
 )
 from openhands.sdk.conversation.base import BaseConversation
+from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.goal import (
     Complete,
     Continue,
     GoalOutcome,
+    Stop,
     deliver_goal_message,
     goal_admission,
     run_goal,
@@ -27,10 +29,13 @@ from openhands.sdk.conversation.goal import (
 )
 from openhands.sdk.event import (
     ActionEvent,
+    ConversationStateUpdateEvent,
     MessageEvent,
+    ObservationEvent,
     SystemPromptEvent,
 )
 from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.llm.exceptions import LLMContentPolicyViolationError, LLMTimeoutError
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.workspace import RemoteWorkspace
@@ -138,12 +143,231 @@ def test_repeated_settled_boundary_does_not_authorize_another_check():
 def test_repeated_judge_goal_id_cannot_run_or_charge_again():
     judge = _text_llm(_DONE, _DONE)
     with closing(_conversation("done", "again")) as conversation:
-        run_goal(conversation, "write", judge, goal_id="submission")
+        outcome = run_goal(conversation, "write", judge, goal_id="submission")
+        assert isinstance(outcome, GoalOutcome)
         count = len(conversation.state.events)
-        with pytest.raises(RuntimeError, match="reconciliation_required"):
-            run_goal(conversation, "write", judge, goal_id="submission")
+        assert run_goal(conversation, "write", judge, goal_id="submission") == outcome
+        outcome.verdict.complete = False
+        repeated = run_goal(conversation, "write", judge, goal_id="submission")
+        assert isinstance(repeated, GoalOutcome) and repeated.verdict.complete
         assert len(conversation.state.events) == count
         assert judge.call_count == 1
+
+
+@pytest.mark.parametrize("max_iterations", [1, 2])
+def test_legacy_judge_inspects_iteration_limit_and_can_continue(
+    tmp_path, max_iterations
+):
+    step = Message(role="assistant", content=[], tool_calls=[think_call("a").tool_call])
+    done = Message(role="assistant", content=[TextContent(text="done")])
+    llm = TestLLM.from_messages([step, done])
+    agent = Agent(llm=llm, tools=[], include_default_tools=["ThinkTool"])
+    judge = _text_llm(_NOT_DONE, _DONE)
+    with closing(
+        LocalConversation(agent=agent, workspace=tmp_path, max_iteration_per_run=1)
+    ) as conversation:
+        outcome = run_goal(conversation, "write", judge, max_iterations=max_iterations)
+        assert isinstance(outcome, GoalOutcome)
+        assert outcome.status == ("complete" if max_iterations == 2 else "capped")
+        assert outcome.iterations == judge.call_count == max_iterations
+        assert llm.call_count == max_iterations
+
+
+@pytest.mark.parametrize(
+    "change", ["objective", "evaluator", "user", "pause", "navigate"]
+)
+def test_terminal_goal_id_requires_the_same_request_and_revision(change):
+    check = Mock(return_value=Complete())
+    with closing(_conversation("done", "unused")) as conversation:
+        result = run_goal(conversation, "write", goal_id="submission", evaluate=check)
+        assert result.status == "complete"
+        objective = "write"
+        retry_check = check
+        if change == "objective":
+            objective = "another task"
+        elif change == "evaluator":
+            retry_check = Mock(return_value=Stop("changed"))
+        elif change == "user":
+            conversation.send_message("another task")
+        elif change == "pause":
+            conversation.pause()
+        else:
+            assert isinstance(conversation, LocalConversation)
+            conversation.navigate_to(None)
+        retry = run_goal(
+            conversation, objective, goal_id="submission", evaluate=retry_check
+        )
+        assert (
+            retry.status == "interrupted" and retry.reason == "reconciliation_required"
+        )
+        assert check.call_count == 1
+
+
+def test_explicit_goal_id_resumes_agent_work_after_model_failure(tmp_path):
+    draft = Message(role="assistant", content=[TextContent(text="draft")])
+    step = Message(role="assistant", content=[], tool_calls=[think_call("a").tool_call])
+    done = Message(role="assistant", content=[TextContent(text="done")])
+    llm = TestLLM.from_messages([draft, step, LLMTimeoutError(), done])
+    agent = Agent(llm=llm, tools=[], include_default_tools=["ThinkTool"])
+    check = Mock(side_effect=[Continue("fix"), Complete("checked")])
+
+    with closing(LocalConversation(agent=agent, workspace=tmp_path)) as conversation:
+        with pytest.raises(ConversationRunError):
+            run_goal(conversation, "write", goal_id="submission", evaluate=check)
+        result = run_goal(conversation, "write", goal_id="submission", evaluate=check)
+        assert result.status == "complete" and result.value == "checked"
+        assert result.iterations == 2 and result.followups == 1
+        assert [call.args[0].round for call in check.call_args_list] == [1, 2]
+        events = conversation.state.events
+        assert sum(isinstance(e, ActionEvent) for e in events) == 1
+        assert sum(isinstance(e, ObservationEvent) for e in events) == 1
+        assert [
+            e.llm_message.content
+            for e in events
+            if isinstance(e, MessageEvent) and e.source == "user"
+        ] == [[TextContent(text="write")], [TextContent(text="fix")]]
+        assert llm.call_count == 4
+
+
+@pytest.mark.parametrize("replace_task", [False, True])
+def test_explicit_goal_id_can_retry_no_work_model_error(replace_task):
+    done = Message(role="assistant", content=[TextContent(text="done")])
+    llm = TestLLM.from_messages([LLMTimeoutError(), done])
+    check = Mock(return_value=Complete())
+    with closing(Conversation(agent=Agent(llm=llm, tools=[]))) as conversation:
+        with pytest.raises(ConversationRunError):
+            run_goal(conversation, "write", goal_id="submission", evaluate=check)
+        if replace_task:
+            conversation.send_message("new task")
+        retry = run_goal(conversation, "write", goal_id="submission", evaluate=check)
+        assert retry.status == ("interrupted" if replace_task else "complete")
+        assert check.call_count == int(not replace_task)
+        assert llm.call_count == 1 + int(not replace_task)
+        assert (
+            sum(
+                isinstance(e, MessageEvent)
+                and e.llm_message.content == [TextContent(text="write")]
+                for e in conversation.state.events
+            )
+            == 1
+        )
+
+
+@pytest.mark.parametrize("wrapper", [False, True])
+def test_explicit_goal_id_holds_ambiguous_run_failure(wrapper):
+    failure = LLMTimeoutError() if wrapper else RuntimeError("unknown failure")
+    done = Message(role="assistant", content=[TextContent(text="done")])
+    llm = TestLLM.from_messages([failure, done])
+    check = Mock(return_value=Complete())
+    with closing(Conversation(agent=Agent(llm=llm, tools=[]))) as conversation:
+
+        def custom_run():
+            conversation.run()
+
+        run = custom_run if wrapper else None
+        with pytest.raises(ConversationRunError):
+            run_goal(
+                conversation, "write", goal_id="submission", evaluate=check, run=run
+            )
+        retry = run_goal(
+            conversation, "write", goal_id="submission", evaluate=check, run=run
+        )
+        assert (
+            retry.status == "interrupted" and retry.reason == "reconciliation_required"
+        )
+        check.assert_not_called()
+        assert llm.call_count == 1
+
+
+@pytest.mark.parametrize("change", ["evaluate", "run", "deliver", "can_run"])
+def test_explicit_goal_id_rejects_replaced_callbacks(change):
+    with closing(_conversation("done", "unused")) as conversation:
+        check = Mock(return_value=Complete("old result"))
+        new_callback = Mock(return_value=Stop("changed"))
+
+        def deliver(text):
+            return deliver_goal_message(conversation, text)
+
+        def can_run():
+            return True
+
+        def invoke(replaced):
+            return run_goal_loop(
+                "write",
+                conversation=conversation,
+                goal_id="submission",
+                send_objective=True,
+                max_followups=0,
+                run=new_callback if replaced and change == "run" else conversation.run,
+                evaluate=new_callback if replaced and change == "evaluate" else check,
+                deliver=new_callback if replaced and change == "deliver" else deliver,
+                can_run=new_callback if replaced and change == "can_run" else can_run,
+            )
+
+        assert invoke(False).status == "complete"
+        retry = invoke(True)
+        assert (
+            retry.status == "interrupted" and retry.reason == "reconciliation_required"
+        )
+        new_callback.assert_not_called()
+
+
+@pytest.mark.parametrize("after_feedback", [False, True])
+def test_explicit_goal_id_retains_the_budget_cap_after_delivery(after_feedback):
+    restored = False
+    check = Mock(side_effect=[Continue("fix"), Complete()])
+
+    with closing(_conversation("draft", "unused")) as conversation:
+
+        def can_run():
+            blocked_after = "fix" if after_feedback else "write"
+            return restored or not any(
+                isinstance(e, MessageEvent)
+                and e.source == "user"
+                and e.llm_message.content == [TextContent(text=blocked_after)]
+                for e in conversation.state.events
+            )
+
+        result = run_goal(
+            conversation, "write", evaluate=check, goal_id="submission", can_run=can_run
+        )
+        assert result.status == "capped" and result.reason == "budget_exhausted"
+        assert result.iterations == result.followups == int(after_feedback)
+        count = len(conversation.state.events)
+        restored = True
+        retry = run_goal(
+            conversation, "write", evaluate=check, goal_id="submission", can_run=can_run
+        )
+        assert retry is result
+        assert len(conversation.state.events) == count
+        assert check.call_count == int(after_feedback)
+
+
+def test_explicit_goal_id_retries_judge_without_repeating_agent_work():
+    judge = TestLLM.from_messages(
+        [
+            Message(role="assistant", content=[TextContent(text=_NOT_DONE)]),
+            LLMTimeoutError(),
+            Message(role="assistant", content=[TextContent(text=_DONE)]),
+        ]
+    )
+    with closing(_conversation("draft", "done")) as conversation:
+        with pytest.raises(LLMTimeoutError):
+            run_goal(conversation, "write", judge, goal_id="submission")
+        outcome = run_goal(conversation, "write", judge, goal_id="submission")
+        assert isinstance(outcome, GoalOutcome)
+        assert outcome.status == "complete" and outcome.iterations == 2
+        assert judge.call_count == 3
+        assert isinstance(conversation, LocalConversation)
+        assert isinstance(conversation.agent.llm, TestLLM)
+        assert conversation.agent.llm.call_count == 2
+        assert (
+            sum(
+                isinstance(e, MessageEvent) and e.source == "user"
+                for e in conversation.state.events
+            )
+            == 2
+        )
 
 
 def test_running_action_only_requests_approval_after_the_agent_parks(tmp_path):
@@ -168,7 +392,10 @@ def test_running_action_only_requests_approval_after_the_agent_parks(tmp_path):
         assert goal_admission(conversation) == "pending_approval"
 
 
-def test_explicit_goal_id_cannot_be_replayed_after_ambiguous_evaluation(tmp_path):
+@pytest.mark.parametrize("completed", [False, True])
+def test_explicit_goal_id_persists_a_claim_without_serializing_value(
+    tmp_path, completed
+):
     cid = uuid4()
 
     def open_session():
@@ -183,19 +410,36 @@ def test_explicit_goal_id_cannot_be_replayed_after_ambiguous_evaluation(tmp_path
         )
 
     with open_session() as conversation:
+        value = object()
         first = run_goal(
             conversation,
             "write",
             goal_id="submission",
-            evaluate=Mock(side_effect=TimeoutError()),
+            evaluate=Mock(return_value=Complete(value))
+            if completed
+            else Mock(side_effect=TimeoutError()),
         )
-        assert first.status == "error"
-        assert isinstance(first.error, TimeoutError)
+        if completed:
+            assert first.status == "complete" and first.value is value
+            terminal = next(
+                e
+                for e in conversation.state.events
+                if isinstance(e, ConversationStateUpdateEvent)
+                and e.key == "goal_call_terminal"
+            )
+            assert set(terminal.value) == {"id", "status", "iterations"}
+            assert terminal.value["status"] == "complete"
+        else:
+            assert first.status == "error"
+            assert isinstance(first.error, TimeoutError)
     with open_session() as conversation:
         check = Mock(return_value=Complete())
         retry = run_goal(conversation, "write", goal_id="submission", evaluate=check)
-        assert (
-            retry.status == "interrupted" and retry.reason == "reconciliation_required"
+        assert retry.status == "interrupted"
+        assert retry.reason == (
+            "prior_terminal_result_unavailable"
+            if completed
+            else "reconciliation_required"
         )
         check.assert_not_called()
 
@@ -343,3 +587,32 @@ def test_custom_remote_delivery_uses_checked_revision_across_threads(ws, replace
             assert result.status == ("interrupted" if replace_task else "complete")
             assert sent == (["task"] if replace_task else ["task", "fix"])
             assert check.call_args.args[0].events[-1].id == events[-1]["id"]
+
+
+def test_filtered_turn_allows_one_explicit_check_at_a_fresh_limit(tmp_path):
+    llm = TestLLM.from_messages([LLMContentPolicyViolationError("filtered")])
+    with closing(
+        LocalConversation(
+            agent=Agent(llm=llm, tools=[]), workspace=tmp_path, max_iteration_per_run=1
+        )
+    ) as conversation:
+        check = Mock(return_value=Complete("verified"))
+        result = run_goal(
+            conversation, "verify", evaluate=check, inspect_iteration_limit=True
+        )
+        check.assert_called_once()
+        ctx = check.call_args.args[0]
+        assert ctx.boundary == "iteration_limit" and ctx.empty_turn
+        assert result.status == "complete" and result.value == "verified"
+        assert result.followups == 0 and llm.call_count == 1
+
+        repeated = run_goal(
+            conversation,
+            "verify",
+            evaluate=check,
+            run=lambda: None,
+            send_objective=False,
+            inspect_iteration_limit=True,
+        )
+        assert repeated.reason == "no_new_work"
+        check.assert_called_once()

@@ -21,6 +21,7 @@ from openhands.sdk.conversation.fifo_lock import FIFOLock
 from openhands.sdk.conversation.persistence_const import BASE_STATE, EVENTS_DIR
 from openhands.sdk.conversation.secret_registry import SecretRegistry
 from openhands.sdk.conversation.types import (
+    GOAL_LOOP_SENDER,
     ConversationCallbackType,
     ConversationID,
     ConversationTags,
@@ -525,6 +526,73 @@ class ConversationState(OpenHandsModel):
         super().__setattr__("goal", value)
         super().__setattr__("goal_receipt", receipt if value is not None else None)
 
+    def _recover_running_head(self, cursor: int | None) -> bool:
+        if (
+            cursor is None
+            or self.head_is_empty
+            or self.execution_status != ConversationExecutionStatus.RUNNING
+            or self.goal is None
+            or not self.goal.get("active")
+            or self.goal.get("phase") != "running"
+        ):
+            return False
+        head = self._uncommitted_head(cursor)
+        return head is not None and self._advance_recovered_head(head)
+
+    def _uncommitted_head(self, cursor: int) -> EventID | None:
+        events = self._events
+        start = events.index_after_seq(cursor)
+        if len(events) - start > LEGACY_GOAL_STATUS_SCAN_LIMIT:
+            return None
+        head = None
+        for i in range(start, len(events)):
+            cursor += 1
+            event = events[i]
+            if events.get_seq(i) != cursor or (
+                isinstance(event, ConversationErrorEvent)
+                and event.code == UNREADABLE_EVENT_FILE_CODE
+            ):
+                return None
+            if not isinstance(
+                event, (ConversationStateUpdateEvent, ConversationErrorEvent)
+            ):
+                head = event.id
+        return head
+
+    def _advance_recovered_head(self, event_id: EventID) -> bool:
+        leaf = self._resolve_active_leaf()
+        if leaf is not None and not any(
+            event.id == leaf for event in self._events.walk_back(event_id, until=leaf)
+        ):
+            return False
+        self.leaf_event_id = event_id
+        self.head_is_empty = False
+        return True
+
+    def _recover_ready_goal_head(
+        self, cursor: int, event: ConversationStateUpdateEvent
+    ) -> None:
+        value = event.value
+        if (
+            not isinstance(value, dict)
+            or value.get("phase") != "ready"
+            or value.get("delivery") != "delivered"
+            or not value.get("active")
+            or event.parent_id is None
+            or event.parent_id not in self._events
+        ):
+            return
+        index = self._events.get_index(event.parent_id)
+        prompt = self._events[index]
+        if (
+            self._uncommitted_head(cursor) == prompt.id
+            and isinstance(prompt, MessageEvent)
+            and prompt.sender == GOAL_LOOP_SENDER
+            and self._advance_recovered_head(prompt.id)
+        ):
+            if self.execution_status in (_Status.FINISHED, _Status.STUCK):
+                self.transition(_Status.IDLE, "recovered delivered goal prompt")
+
     def _recover_goal_state(self) -> bool:
         events = self._events
         cursor = self.goal_log_cursor
@@ -535,7 +603,11 @@ class ConversationState(OpenHandsModel):
         uncommitted = 0 if cursor is None else events.index_after_seq(cursor)
         start = max(uncommitted, end - LEGACY_GOAL_STATUS_SCAN_LIMIT)
         try:
+            expected_seq = latest
             for i in range(end - 1, start - 1, -1):
+                if cursor is not None and events.get_seq(i) != expected_seq:
+                    raise ValueError("A missing event may contain a goal receipt")
+                expected_seq -= 1
                 event = events[i]
                 if (
                     isinstance(event, ConversationErrorEvent)
@@ -549,9 +621,13 @@ class ConversationState(OpenHandsModel):
                     continue
                 if cursor is not None or self.goal is None or self.goal == event.value:
                     self._remember_goal_event(event)
+                    if cursor is not None:
+                        self._recover_ready_goal_head(cursor, event)
                 break
             else:
-                if cursor is not None and start > uncommitted:
+                if cursor is not None and (
+                    start > uncommitted or expected_seq > cursor
+                ):
                     self.goal = None
                     self.goal_receipt = None
         except Exception:
@@ -773,7 +849,9 @@ class ConversationState(OpenHandsModel):
             state._fs = file_store
             state._events = EventLog(file_store, dir_path=EVENTS_DIR)
             state._cipher = cipher
+            goal_cursor = state.goal_log_cursor
             goal_recovered = state._recover_goal_state()
+            head_recovered = state._recover_running_head(goal_cursor)
             head_repaired = state._repair_missing_leaf()
 
             # Cold-load: rebuild the cached view with full property
@@ -783,7 +861,7 @@ class ConversationState(OpenHandsModel):
 
             # Commit runtime-provided values (may autosave)
             state._autosave_enabled = True
-            if head_repaired or goal_recovered:
+            if head_repaired or head_recovered or goal_recovered:
                 state._save_base_state(file_store)
             # Agent: base_state.json is the single source of truth. When the
             # caller does not supply an agent (``agent is None``), keep the

@@ -83,6 +83,7 @@ from openhands.sdk.credential import (
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    MessageEvent,
     ObservationEvent,
     ReactionEvent,
     StreamingDeltaEvent,
@@ -1060,7 +1061,35 @@ class EventService:
             if sender is not None
             else self._conversation.send_message
         )
+        session = self._goal_session if keep_goal_loop else None
+        accepted: bool | None = None
+        if session is not None and not session.closed:
+
+            def on_submission(
+                previous: tuple[str | None, int, int],
+                revision: tuple[object, ...],
+                event: MessageEvent,
+            ) -> bool:
+                nonlocal accepted
+                accepted = session.accept_kept_input(previous, revision, event)
+                return accepted
+
+            send_message = partial(send_message, _on_goal_submission=on_submission)
         await self.run_state_op(send_message, message)
+        if (
+            session is not None
+            and self._goal_session is session
+            and not session.closed
+            and (
+                accepted is True
+                or (
+                    accepted is None
+                    and self._run_task is not None
+                    and not self._run_task.done()
+                )
+            )
+        ):
+            return
         if run:
             if self._explicit_interrupt_generation != explicit_interrupt_generation:
                 return
@@ -1668,17 +1697,26 @@ class EventService:
             if state.execution_status != ConversationExecutionStatus.RUNNING:
                 return
 
-            # HEAD may lag the latest action or sibling result after a crash.
-            parent_id = next(
-                (
-                    event.id
-                    for event in reversed(state.events)
-                    if not isinstance(
-                        event, (ConversationStateUpdateEvent, ConversationErrorEvent)
-                    )
-                ),
-                None,
-            )
+            goal = state.goal
+            if (
+                isinstance(goal, dict)
+                and goal.get("active")
+                and goal.get("phase") == "running"
+            ):
+                parent_id = state._resolve_active_leaf()
+            else:
+                # HEAD may lag the latest action or sibling result after a crash.
+                parent_id = next(
+                    (
+                        event.id
+                        for event in reversed(state.events)
+                        if not isinstance(
+                            event,
+                            (ConversationStateUpdateEvent, ConversationErrorEvent),
+                        )
+                    ),
+                    None,
+                )
             branch = state.events.path_to_root(parent_id) if parent_id else []
             actions = [event for event in branch if isinstance(event, ActionEvent)]
             if actions:
@@ -2184,6 +2222,8 @@ class EventService:
                     await self.wait_for_run_completion()
                     if not current():
                         break
+                    if await self.run_state_op(session.continue_kept_run, current):
+                        continue
                 ctx = await self.run_state_op(session.snapshot)
                 if ctx is None or not current():
                     break
@@ -2194,6 +2234,8 @@ class EventService:
                     try:
                         decision = await session.controller.aevaluate(ctx)
                     except Exception:
+                        if await self.run_state_op(session.continue_kept, current):
+                            continue
                         failed_evaluation_id = ctx.evaluation_id
                         raise
                 await self.run_state_op(session.commit, ctx, decision, current)
@@ -2207,7 +2249,11 @@ class EventService:
                 and session.status.value.get("phase") == "checking"
             )
             if not session.closed and (not self._closing or checking):
-                await self.run_state_op(session.interrupt, failed_evaluation_id)
+                await self.run_state_op(
+                    session.interrupt,
+                    failed_evaluation_id,
+                    not task.cancelling() and not session.stop_requested,
+                )
             self._goal_loop_outcome = session.outcome
 
     async def stop_goal_loop(self) -> bool:
@@ -2220,10 +2266,11 @@ class EventService:
         task = self._goal_loop_task
         if task is None or task.done():
             return False
+        session = self._goal_session
+        if session is not None:
+            session.stop_requested = True
         # A task cancelled before its first instruction skips its finally block.
-        if self._goal_session is not None and not self._goal_session.started:
-            self._goal_session.stop_requested = True
-        elif not task.cancelling():
+        if (session is None or session.started) and not task.cancelling():
             task.cancel()
         with suppress(asyncio.CancelledError):
             await task
@@ -2365,6 +2412,8 @@ class EventService:
                 self._explicit_interrupt_generation += 1
                 self._rerun_requested = False
                 self._acp_internal_rerun_requested = False
+                if self._goal_session is not None:
+                    self._goal_session.stop_requested = True
             self._conversation.interrupt()
             # Wait for the run task to finish so we can publish the final
             # state update (PAUSED + InterruptEvent) cleanly. The shield keeps

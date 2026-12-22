@@ -44,29 +44,39 @@ class GoalVerdict(BaseModel):
     )
 
 
-def judge_goal(judge_llm: LLM, objective: str, events: Sequence[Event]) -> GoalVerdict:
-    """Audit the transcript and decide whether ``objective`` is complete.
+def judge_goal(
+    judge_llm: LLM,
+    objective: str,
+    events: Sequence[Event],
+    *,
+    require_valid: bool = False,
+) -> GoalVerdict:
+    """Audit the transcript with an incomplete fallback for malformed replies.
 
-    Args:
-        judge_llm: The second LLM that grades completion.
-        objective: The goal to audit against.
-        events: Conversation events (non-LLM events are ignored).
-
-    Returns:
-        A GoalVerdict. On a judge response that cannot be parsed, returns a
-        conservative low score so the caller keeps working rather than
-        falsely finishing.
+    Set ``require_valid=True`` to retry once and raise if parsing still fails.
     """
     llm, messages = _prepare_judge(judge_llm, objective, events)
-    return _parse_verdict(llm.completion(messages=messages).message)
+    for _ in range(2 if require_valid else 1):
+        verdict = _parse_verdict(llm.completion(messages=messages).message)
+        if verdict is not None:
+            return verdict
+    return _invalid_verdict(require_valid)
 
 
 async def ajudge_goal(
-    judge_llm: LLM, objective: str, events: Sequence[Event]
+    judge_llm: LLM,
+    objective: str,
+    events: Sequence[Event],
+    *,
+    require_valid: bool = False,
 ) -> GoalVerdict:
     llm, messages = _prepare_judge(judge_llm, objective, events)
-    response = await llm.acompletion(messages=messages)
-    return _parse_verdict(response.message)
+    for _ in range(2 if require_valid else 1):
+        response = await llm.acompletion(messages=messages)
+        verdict = _parse_verdict(response.message)
+        if verdict is not None:
+            return verdict
+    return _invalid_verdict(require_valid)
 
 
 def _prepare_judge(
@@ -104,30 +114,39 @@ def _render_transcript(events: Sequence[LLMConvertibleEvent]) -> str:
     return "\n\n".join(f"{role}: {text}" for role, text in turns)
 
 
-def _parse_verdict(message: Message) -> GoalVerdict:
-    """Normalize the judge response into a GoalVerdict, conservatively."""
+def _parse_verdict(message: Message) -> GoalVerdict | None:
     raw = "\n".join(content_to_str(message.content)).strip()
 
-    data: dict[str, Any] | None = None
+    data: Any = None
     candidates = [raw]
     block = re.search(r"\{.*\}", raw, re.DOTALL)
     if block:
         candidates.append(block.group(0))
     for candidate in candidates:
-        with contextlib.suppress(json.JSONDecodeError):
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                data = parsed
-                break
+        with contextlib.suppress(ValueError, RecursionError):
+            data = json.loads(candidate)
+            break
 
-    if data is not None:
+    if isinstance(data, dict):
         score = data.get("score")
+        if score is None:
+            score = 0.0
+        elif isinstance(score, str):
+            with contextlib.suppress(ValueError):
+                score = float(score)
+        if data.get("missing") is None:
+            data["missing"] = ""
         if type(score) is int or (type(score) is float and math.isfinite(score)):
             data["score"] = max(0.0, min(1.0, score))
             with contextlib.suppress(ValidationError):
                 return GoalVerdict.model_validate(data, strict=True)
 
     logger.warning("judge_goal: could not parse verdict")
-    return GoalVerdict(
-        score=0.0, complete=False, missing="Judge verdict could not be parsed."
-    )
+    return None
+
+
+def _invalid_verdict(require_valid: bool) -> GoalVerdict:
+    reason = "Judge verdict could not be parsed."
+    if require_valid:
+        raise ValueError(reason)
+    return GoalVerdict(score=0.0, complete=False, missing=reason)

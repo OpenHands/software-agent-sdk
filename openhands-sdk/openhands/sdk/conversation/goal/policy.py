@@ -52,6 +52,7 @@ class GoalContext:
     events: tuple[Event, ...] = ()
     attempt: Any = None
     _revision: object = field(default=None, repr=False)
+    empty_turn: bool = False
 
 
 @dataclass(frozen=True)
