@@ -33,4 +33,7 @@ def _require_confirmation_off(state: ConversationStateProtocol) -> dict | None:
 
 def _require_no_pending_actions(events: Sequence[Event]) -> None:
     if ConversationState.get_unmatched_actions(events):
-        raise ValueError("Resolve pending tool calls before running a goal.")
+        raise ValueError(
+            "Resolve pending tool calls before running a goal. Check for prior "
+            "effects before using reject_pending_actions() to discard pending calls."
+        )

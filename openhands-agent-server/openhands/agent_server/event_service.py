@@ -1059,6 +1059,7 @@ class EventService:
             def _send_goal_message() -> None:
                 with state:
                     _require_confirmation_off(state)
+                    _require_no_pending_actions(state.active_branch())
                     send_message(message)
                     if state.last_user_message_id in state.blocked_messages:
                         raise GoalPromptBlocked(
@@ -2253,7 +2254,7 @@ class EventService:
 
             def _persist() -> None:
                 with conversation._state:
-                    if status != "interrupted":
+                    if active:
                         _require_confirmation_off(conversation._state)
                     conversation._state.goal = status_payload
 
