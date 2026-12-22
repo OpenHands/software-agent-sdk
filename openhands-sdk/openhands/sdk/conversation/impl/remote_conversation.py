@@ -1184,6 +1184,7 @@ class RemoteConversation(BaseConversation):
         self._cleanup_initiated = False
         self._terminal_status_queue: Queue[str] = Queue()
         self._run_armed = threading.Event()
+        self._pause_requests = 0
 
         self._id = conversation_id
         # Register client tool action types locally so WebSocket/persisted
@@ -1796,6 +1797,7 @@ class RemoteConversation(BaseConversation):
         )
 
     def pause(self) -> None:
+        self._pause_requests += 1
         _send_request(
             self._client,
             "POST",
@@ -1803,6 +1805,7 @@ class RemoteConversation(BaseConversation):
         )
 
     def interrupt(self) -> None:
+        self._pause_requests += 1
         _send_request(
             self._client,
             "POST",

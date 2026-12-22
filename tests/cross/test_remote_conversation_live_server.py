@@ -4608,11 +4608,18 @@ def test_runtime_added_mcp_tools_keep_their_names_after_server_restart(
 
 
 @pytest.mark.parametrize(
-    ("done", "limit", "expected"),
-    [(True, 2, "complete"), (False, 1, "capped"), (False, 2, "interrupted")],
+    ("activity", "done", "limit", "expected"),
+    [
+        ("message", True, 2, "complete"),
+        ("message", False, 1, "capped"),
+        ("message", False, 2, "new_input"),
+        ("pause", True, 2, "complete"),
+        ("pause", False, 2, "paused"),
+        ("interrupt", False, 2, "paused"),
+    ],
 )
-def test_remote_judge_does_not_correct_over_new_input(
-    server_env, patched_llm, monkeypatch, done, limit, expected
+def test_remote_judge_blocks_only_stale_corrections(
+    server_env, patched_llm, monkeypatch, activity, done, limit, expected
 ):
     from openhands.sdk.conversation.goal import GoalOutcome, controller
 
@@ -4635,15 +4642,21 @@ def test_remote_judge_does_not_correct_over_new_input(
     ) as conversation:
 
         def interject(*args, **kwargs):
-            conversation.send_message("next request")
+            if activity == "message":
+                conversation.send_message("next request")
+            elif activity == "pause":
+                conversation.pause()
+            else:
+                conversation.interrupt()
             return audit(*args, **kwargs)
 
         monkeypatch.setattr(controller, "judge_goal", interject)
-        if expected == "interrupted":
-            with pytest.raises(RuntimeError, match="new_input"):
+        if expected in ("new_input", "paused"):
+            with pytest.raises(RuntimeError, match=expected):
                 run_goal(conversation, "build x", judge, max_iterations=limit)
         else:
             outcome = run_goal(conversation, "build x", judge, max_iterations=limit)
             assert isinstance(outcome, GoalOutcome) and outcome.status == expected
         assert judge.call_count == 1
-        assert conversation.state.execution_status.value == "idle"
+        status = "idle" if activity == "message" else "finished"
+        assert conversation.state.execution_status.value == status

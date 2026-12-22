@@ -237,6 +237,8 @@ def _run_remote_judge(
         )
         if status not in (Execution.FINISHED, Execution.STUCK):
             raise RuntimeError(f"Goal interrupted: {status.value}")
+        remote = conversation if isinstance(conversation, RemoteConversation) else None
+        pauses = remote._pause_requests if remote else 0
         with bind_capture(conversation):
             step = controller.on_run_finished(events)
         if isinstance(step, GoalDone):
@@ -256,6 +258,8 @@ def _run_remote_judge(
             return GoalOutcome(
                 status="capped", iterations=controller.iteration, verdict=step.verdict
             )
+        if remote and remote._pause_requests != pauses:
+            raise RuntimeError("Goal interrupted: paused")
         message = step.followup
 
 
