@@ -36,6 +36,12 @@ _HEAD_REF_PREFIX: Final[str] = "refs/heads/"
 _TAG_REF_PREFIX: Final[str] = "refs/tags/"
 _REMOTE_REF_PREFIX: Final[str] = "refs/remotes/origin/"
 _REQUESTED_BRANCH_CONFIG: Final[str] = "openhands.requested-branch"
+_CACHE_GIT_CONFIG_OVERRIDES: Final[tuple[str, ...]] = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+)
 _SYMBOLIC_DEFAULT_REFS: Final[frozenset[str]] = frozenset(
     {
         "HEAD",
@@ -51,6 +57,26 @@ class _RequestedRef:
     source: str
     cached: str | None
     pinned: bool = False
+
+
+def _run_cached_git_command(
+    args: list[str],
+    cwd: str | Path | None = None,
+    timeout: int = 30,
+    *,
+    expected_failure: bool = False,
+    strip: bool = True,
+) -> str:
+    """Run a Git command with cache-local execution hooks disabled."""
+    if args and args[0] == "git":
+        args = [args[0], *_CACHE_GIT_CONFIG_OVERRIDES, *args[1:]]
+    return run_git_command(
+        args,
+        cwd=cwd,
+        timeout=timeout,
+        expected_failure=expected_failure,
+        strip=strip,
+    )
 
 
 def _requested_ref_candidates(ref: str) -> tuple[list[_RequestedRef], bool]:
@@ -166,7 +192,7 @@ class GitHelper:
 
         cmd.extend([url, str(dest)])
 
-        run_git_command(cmd, timeout=timeout)
+        _run_cached_git_command(cmd, timeout=timeout)
 
     def fetch(
         self,
@@ -190,7 +216,7 @@ class GitHelper:
         if ref:
             cmd.append(ref)
 
-        run_git_command(cmd, cwd=repo_path, timeout=timeout)
+        _run_cached_git_command(cmd, cwd=repo_path, timeout=timeout)
 
     def fetch_requested_ref(
         self,
@@ -321,7 +347,7 @@ class GitHelper:
             command = ["git", "check-ref-format", "--branch", name]
         else:
             command = ["git", "check-ref-format", "--branch", ref]
-        run_git_command(
+        _run_cached_git_command(
             command,
             cwd=repo_path,
             timeout=timeout,
@@ -376,7 +402,7 @@ class GitHelper:
         timeout: int = 30,
     ) -> None:
         """Checkout one verified commit without creating a local branch."""
-        run_git_command(
+        _run_cached_git_command(
             ["git", "checkout", "--force", "--detach", commit],
             cwd=repo_path,
             timeout=timeout,
@@ -398,7 +424,7 @@ class GitHelper:
                 and self._try_resolve_cached_ref(repo_path, candidate.cached, timeout)
                 == commit
             ):
-                run_git_command(
+                _run_cached_git_command(
                     [
                         "git",
                         "config",
@@ -419,7 +445,7 @@ class GitHelper:
     ) -> str | None:
         """Return the branch selected by the last explicit ref request."""
         try:
-            return run_git_command(
+            return _run_cached_git_command(
                 ["git", "config", "--get", _REQUESTED_BRANCH_CONFIG],
                 cwd=repo_path,
                 timeout=timeout,
@@ -438,7 +464,7 @@ class GitHelper:
         """Clear the branch used for no-ref updates."""
         if self.get_requested_branch(repo_path, timeout) is None:
             return
-        run_git_command(
+        _run_cached_git_command(
             ["git", "config", "--local", "--unset-all", _REQUESTED_BRANCH_CONFIG],
             cwd=repo_path,
             timeout=timeout,
@@ -459,7 +485,7 @@ class GitHelper:
             *(candidate.source for candidate in candidates),
         ]
         try:
-            output = run_git_command(
+            output = _run_cached_git_command(
                 command,
                 cwd=repo_path,
                 timeout=timeout,
@@ -509,7 +535,7 @@ class GitHelper:
         else:
             refspec = selected.source
         command.extend(["origin", refspec])
-        run_git_command(
+        _run_cached_git_command(
             command,
             cwd=repo_path,
             timeout=timeout,
@@ -525,7 +551,7 @@ class GitHelper:
     ) -> None:
         """Cache a validated branch or tag."""
         if selected.cached is not None:
-            run_git_command(
+            _run_cached_git_command(
                 ["git", "update-ref", "--no-deref", selected.cached, object_id],
                 cwd=repo_path,
                 timeout=timeout,
@@ -553,7 +579,7 @@ class GitHelper:
             command.extend(["--depth", "1"])
         command.extend(["origin", ref])
         try:
-            run_git_command(
+            _run_cached_git_command(
                 command,
                 cwd=repo_path,
                 timeout=timeout,
@@ -596,7 +622,7 @@ class GitHelper:
                 f"+{_TAG_REF_PREFIX}*:{_TAG_REF_PREFIX}*",
             ]
         )
-        run_git_command(
+        _run_cached_git_command(
             command,
             cwd=repo_path,
             timeout=timeout,
@@ -609,7 +635,7 @@ class GitHelper:
         ref: str,
         timeout: int,
     ) -> str:
-        return run_git_command(
+        return _run_cached_git_command(
             [
                 "git",
                 "rev-parse",
@@ -628,7 +654,7 @@ class GitHelper:
         ref: str,
         timeout: int,
     ) -> str:
-        return run_git_command(
+        return _run_cached_git_command(
             ["git", "rev-parse", "--verify", "--end-of-options", ref],
             cwd=repo_path,
             timeout=timeout,
@@ -666,7 +692,7 @@ class GitHelper:
         timeout: int,
     ) -> bool:
         try:
-            run_git_command(
+            _run_cached_git_command(
                 ["git", "symbolic-ref", "-q", ref],
                 cwd=repo_path,
                 timeout=timeout,
@@ -692,7 +718,7 @@ class GitHelper:
 
     def _is_shallow(self, repo_path: Path, timeout: int) -> bool:
         return (
-            run_git_command(
+            _run_cached_git_command(
                 ["git", "rev-parse", "--is-shallow-repository"],
                 cwd=repo_path,
                 timeout=timeout,
@@ -706,7 +732,7 @@ class GitHelper:
         ref: str,
         timeout: int,
     ) -> None:
-        run_git_command(
+        _run_cached_git_command(
             ["git", "update-ref", "--no-deref", "-d", ref],
             cwd=repo_path,
             timeout=timeout,
@@ -720,7 +746,7 @@ class GitHelper:
     ) -> bool:
         """Return whether a branch is neither mapped nor explicitly excluded."""
         try:
-            configured = run_git_command(
+            configured = _run_cached_git_command(
                 ["git", "config", "--get-all", "remote.origin.fetch"],
                 cwd=repo_path,
                 timeout=timeout,
@@ -752,7 +778,9 @@ class GitHelper:
         Raises:
             GitCommandError: If checkout fails.
         """
-        run_git_command(["git", "checkout", ref], cwd=repo_path, timeout=timeout)
+        _run_cached_git_command(
+            ["git", "checkout", ref], cwd=repo_path, timeout=timeout
+        )
 
     def reset_hard(self, repo_path: Path, ref: str, timeout: int = 30) -> None:
         """Hard reset to a ref.
@@ -765,7 +793,9 @@ class GitHelper:
         Raises:
             GitCommandError: If reset fails.
         """
-        run_git_command(["git", "reset", "--hard", ref], cwd=repo_path, timeout=timeout)
+        _run_cached_git_command(
+            ["git", "reset", "--hard", ref], cwd=repo_path, timeout=timeout
+        )
 
     def get_current_branch(self, repo_path: Path, timeout: int = 10) -> str | None:
         """Get the current branch name.
@@ -780,7 +810,7 @@ class GitHelper:
         Raises:
             GitCommandError: If command fails.
         """
-        branch = run_git_command(
+        branch = _run_cached_git_command(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
             cwd=repo_path,
             timeout=timeout,
@@ -807,7 +837,7 @@ class GitHelper:
         """
         try:
             # origin/HEAD is a symbolic ref pointing to the default branch
-            ref = run_git_command(
+            ref = _run_cached_git_command(
                 ["git", "symbolic-ref", "refs/remotes/origin/HEAD"],
                 cwd=repo_path,
                 timeout=timeout,
@@ -834,7 +864,7 @@ class GitHelper:
         Raises:
             GitCommandError: If command fails.
         """
-        return run_git_command(
+        return _run_cached_git_command(
             ["git", "rev-parse", "HEAD"],
             cwd=repo_path,
             timeout=timeout,
