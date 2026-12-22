@@ -409,19 +409,24 @@ def test_reasoning_only_responses_item_retries(
 
 
 @patch("openhands.sdk.llm.llm.litellm_completion")
-def test_reasoning_only_length_capped_response_is_not_retried(
+def test_reasoning_only_length_capped_response_retries(
     mock_completion, base_llm: LLM
 ) -> None:
+    """A reasoning-only completion cut off by the output cap is a provider
+    failure (the model spent its whole budget on reasoning), not a usable turn."""
     reasoning_resp = create_reasoning_only_response(finish_reason="length")
-    mock_completion.return_value = reasoning_resp
+    mock_completion.side_effect = [reasoning_resp, create_mock_response("finished")]
 
     resp = base_llm.completion(
         messages=[Message(role="user", content=[TextContent(text="hi")])]
     )
 
     assert isinstance(resp, LLMResponse)
-    assert resp.message.reasoning_content == "Let me think about this..."
-    assert mock_completion.call_count == 1
+    assert resp.message is not None
+    content = resp.message.content[0]
+    assert isinstance(content, TextContent)
+    assert content.text == "finished"
+    assert mock_completion.call_count == 2
 
 
 @patch("openhands.sdk.llm.llm.litellm_completion")

@@ -1931,14 +1931,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 "Response choices is less than 1. Response: " + str(resp)
             )
 
-        # A content-bearing or tool-calling completion is usable. A completion
-        # cut off by the output-token cap (e.g. the profile pre-flight ping
-        # with max_tokens=1) is deterministic, so retrying it would only
-        # repeat the same answer.
+        # A content-bearing or tool-calling completion is usable.
         choice = resp["choices"][0]
         finish_reason = choice.get("finish_reason")
-        if finish_reason == "length":
-            return resp
         message = Message.from_llm_chat_message(choice["message"])
         has_content = any(
             isinstance(c, TextContent) and bool(c.text.strip()) for c in message.content
@@ -1978,6 +1973,8 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 f"reasoning_tokens={reasoning_tokens})."
             )
 
+        if finish_reason == "length":
+            return resp
         raise LLMNoResponseError(
             "Response choices[0] message has no content, tool calls, or "
             "reasoning. Response: " + str(resp)
