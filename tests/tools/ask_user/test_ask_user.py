@@ -17,7 +17,12 @@ from pydantic import SecretStr, ValidationError
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
-from openhands.sdk.conversation.goal import GoalAsked, GoalController, run_goal
+from openhands.sdk.conversation.goal import (
+    Complete,
+    GoalAsked,
+    GoalController,
+    run_goal,
+)
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.critic.base import IterativeRefinementConfig
 from openhands.sdk.event import ActionEvent, MessageEvent, ObservationEvent
@@ -586,3 +591,29 @@ def test_a_goal_stops_on_a_question_without_judging(tmp_path):
     assert isinstance(outcome, GoalAsked)
     assert outcome.ask_id == step.ask_id
     assert find_pending_ask(conversation.state.events) is not None
+
+
+def test_goal_uses_only_active_branch(tmp_path):
+    conversation, _ = _asked(tmp_path)
+    checked = []
+
+    def evaluate(check):
+        checked.append(check.stop_reason)
+        return Complete()
+
+    pending = run_goal(conversation, "other work", evaluate=evaluate)
+    assert pending.status == "interrupted" and pending.reason == "needs_answer"
+    assert pending.ask is not None
+    assert checked == []
+    prior_prompt = next(
+        e
+        for e in conversation.state.events
+        if isinstance(e, MessageEvent) and e.source == "user"
+    )
+    conversation.navigate_to(prior_prompt.id)
+    with patch(
+        "openhands.sdk.llm.llm.litellm_completion", side_effect=_Model(_text("Done"))
+    ):
+        result = run_goal(conversation, "other work", evaluate=evaluate)
+    assert result.status == "complete"
+    assert checked == ["finished"]

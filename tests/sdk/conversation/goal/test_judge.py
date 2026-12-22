@@ -141,3 +141,16 @@ def test_judge_goal_sends_system_then_user():
     assert "{{" not in system_text
     assert "<objective>" in user_text
     assert "build it" in user_text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"score": 1, "complete": "false"}',
+        '{"score": 1}',
+        '{"score": "NaN", "complete": true}',
+        '{"score": "invalid", "complete": true}',
+    ],
+)
+def test_malformed_verdict_cannot_pass(text):
+    assert not judge_goal(_judge(text), "test", []).complete

@@ -2720,6 +2720,7 @@ class LocalConversation(BaseConversation):
             pending, self._pause_pending = self._pause_pending, False
         if pending:
             with self._state:
+                self._pause_requests += 1
                 self._pause_now()
 
     def _pause_now(self) -> None:
@@ -2952,7 +2953,6 @@ class LocalConversation(BaseConversation):
                 queued.append(event.id)
         self._signal_pickup(queued[::-1])
 
-    @observe(name="conversation.run")
     def run(self) -> None:
         """Runs the conversation until the agent finishes.
 
@@ -2973,12 +2973,19 @@ class LocalConversation(BaseConversation):
             ConversationRunError: If an error is raised during the run, such
                 as an LLM error.
         """
+        self._run_with_capture()
+
+    @observe(name="conversation.run")
+    def _run_with_capture(self, expected_pauses: int | None = None) -> None:
         with (
             llm_call_context_scope(self._llm_call_context),
             capture_run(self._trajectory, self._execution_status),
         ):
             try:
-                self._run()
+                if expected_pauses is None:
+                    self._run()
+                else:
+                    self._run(expected_pauses)
             finally:
                 if self._turn_signals:
                     send_turn_finished(str(self._state.id))
@@ -2986,15 +2993,23 @@ class LocalConversation(BaseConversation):
     def _execution_status(self) -> str:
         return self._state.execution_status.value
 
-    def _run(self) -> None:
+    def _run(self, expected_pauses: int | None = None) -> None:
         """Implement :meth:`run` inside the active LLM context scope."""
-        pause_requests_at_call = self._pause_requests
+        from openhands.sdk.conversation.goal._confirmation import (
+            _require_confirmation_off,
+        )
+
+        pause_requests_at_call = (
+            self._pause_requests if expected_pauses is None else expected_pauses
+        )
         # Ensure agent is fully initialized (loads plugins and initializes agent)
         self._ensure_agent_ready()
         self._wait_for_late_mcp_tools()
         self._cancel_token = CancellationToken()
 
         with self._state:
+            if expected_pauses is not None:
+                _require_confirmation_off(self._state)
             started = self._start_running(pause_requests_at_call)
 
         iteration = 0
@@ -3011,6 +3026,11 @@ class LocalConversation(BaseConversation):
                         ConversationExecutionStatus.STUCK,
                     ]:
                         break
+
+                    if expected_pauses is not None:
+                        if self._pause_requests != pause_requests_at_call:
+                            break
+                        _require_confirmation_off(self._state)
 
                     # Handle stop hooks on FINISHED
                     if (

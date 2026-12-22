@@ -1,19 +1,29 @@
 """Tests for the /goal driver loop and command parsing."""
 
+import json
 from contextlib import closing
+from typing import Any, cast
 
 import pytest
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
-from openhands.sdk.conversation.base import BaseConversation
-from openhands.sdk.conversation.goal import GoalOutcome, run_goal
+from openhands.sdk.conversation.goal import (
+    Complete,
+    Continue,
+    GoalOutcome,
+    Stop,
+    run_goal,
+)
 from openhands.sdk.conversation.goal.controller import GoalPromptBlocked
+from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.event import ActionEvent, HookExecutionEvent, MessageEvent
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
-from openhands.sdk.llm import Message, MessageToolCall, TextContent
+from openhands.sdk.llm import Message, MessageToolCall, TextContent, content_to_str
 from openhands.sdk.testing import TestLLM
+from openhands.sdk.tool import Tool
 from openhands.sdk.tool.builtins.finish import FinishAction
+from openhands.tools.file_editor import FileEditorTool
 from tests.command_utils import python_command
 
 
@@ -24,7 +34,7 @@ def _text_llm(*texts: str) -> TestLLM:
     )
 
 
-def _conversation(*agent_turns: str) -> BaseConversation:
+def _conversation(*agent_turns: str) -> LocalConversation:
     """A conversation whose agent finishes (content-only) on each run()."""
     agent = Agent(llm=_text_llm(*agent_turns), tools=[])
     return Conversation(agent=agent)
@@ -211,3 +221,157 @@ def test_run_goal_rejects_invalid_input(objective, max_iterations):
             _text_llm("{}"),
             max_iterations=max_iterations,
         )
+
+
+def test_callable_followup_limit():
+    conversation = _conversation("one", "two", "three")
+    rounds = []
+
+    def evaluate(check):
+        rounds.append((check.round, check.remaining_followups, check.stop_reason))
+        return Continue(f"fix {check.round}")
+
+    result = run_goal(conversation, "build x", evaluate=evaluate, max_followups=2)
+    assert result.status == "capped"
+    assert result.iterations == 3
+    assert rounds == [(1, 2, "finished"), (2, 1, "finished"), (3, 0, "finished")]
+    messages = [
+        e
+        for e in conversation.state.events
+        if isinstance(e, MessageEvent) and e.sender == "goal"
+    ]
+    assert len(messages) == 3
+    assert [content_to_str(e.llm_message.content)[0] for e in messages] == [
+        "build x",
+        "fix 1",
+        "fix 2",
+    ]
+
+
+@pytest.mark.parametrize(
+    "decision,status", [(Complete("ok"), "complete"), (Stop("review", "ok"), "stopped")]
+)
+def test_callable_terminal_decision(decision, status):
+    conversation = _conversation("done")
+    result = run_goal(conversation, "build x", evaluate=lambda _: decision)
+    assert result.status == status
+    assert result.iterations == 1
+    assert result.value == "ok"
+
+
+@pytest.mark.parametrize("activity", ["message", "pause", "branch", "reaction"])
+@pytest.mark.parametrize("decision", [Complete(), Continue("fix this")])
+def test_new_activity_during_check(activity, decision):
+    conversation = _conversation("done")
+    calls = []
+
+    def evaluate(check):
+        calls.append(check.round)
+        if activity == "message":
+            conversation.send_message("new instruction")
+        elif activity == "pause":
+            conversation.pause()
+        elif activity == "branch":
+            conversation.navigate_to(conversation.state.active_branch()[0].id)
+        else:
+            conversation.react("+1")
+        return decision
+
+    result = run_goal(conversation, "build x", evaluate=evaluate, max_followups=0)
+    if activity == "reaction":
+        assert result.status == (
+            "complete" if isinstance(decision, Complete) else "capped"
+        )
+    else:
+        assert result.status == "interrupted"
+        assert result.reason == ("paused" if activity == "pause" else "new_input")
+    assert calls == [1]
+
+
+def test_callback_error_and_bad_decision():
+    def fail(_):
+        raise LookupError("unavailable")
+
+    with pytest.raises(LookupError, match="unavailable"):
+        run_goal(_conversation("done"), "build x", evaluate=fail)
+    with pytest.raises(TypeError):
+        run_goal(_conversation("done"), "build x", evaluate=cast(Any, lambda _: True))
+    with pytest.raises(ValueError):
+        Continue(" ")
+
+
+def test_budget_prevents_continuation():
+    conversation = _conversation("done")
+
+    def evaluate(_):
+        conversation.max_budget_per_run = 0
+        return Continue("try again")
+
+    result = run_goal(conversation, "build x", evaluate=evaluate)
+    assert (result.status, result.reason, result.iterations) == ("capped", "budget", 1)
+
+
+def test_final_step_finish_is_a_finished_boundary():
+    llm = TestLLM.from_messages([_call("finish", message="Done")])
+    conversation = Conversation(agent=Agent(llm=llm, tools=[]), max_iteration_per_run=1)
+    result = run_goal(
+        conversation, "build x", evaluate=lambda check: Complete(check.stop_reason)
+    )
+    assert result.value == "finished"
+
+
+def _call(name, *, call_id="call", **arguments):
+    return Message(
+        role="assistant",
+        content=[],
+        tool_calls=[
+            MessageToolCall(
+                id=call_id,
+                name=name,
+                arguments=json.dumps(arguments),
+                origin="completion",
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize("limit", [1, 10])
+def test_checks_iteration_limit_and_stuck(tmp_path, limit):
+    target = tmp_path / "report.txt"
+    target.write_text("draft")
+    messages: list[Message | Exception] = [
+        _call(
+            FileEditorTool.name, command="view", path=str(target), call_id=f"call-{i}"
+        )
+        for i in range(5)
+    ]
+    llm = TestLLM.from_messages(messages)
+    conversation = Conversation(
+        agent=Agent(llm=llm, tools=[Tool(name=FileEditorTool.name)]),
+        workspace=str(tmp_path),
+        max_iteration_per_run=limit,
+    )
+    result = run_goal(
+        conversation, "build x", evaluate=lambda check: Complete(check.stop_reason)
+    )
+    assert result.value == ("iteration_limit" if limit == 1 else "stuck")
+
+
+def test_goal_callable_not_evaluated_when_prompt_is_blocked(tmp_path):
+    conversation = Conversation(
+        agent=Agent(llm=_text_llm("unreachable"), tools=[]),
+        workspace=str(tmp_path),
+        hook_config=HookConfig(
+            user_prompt_submit=[HookMatcher(hooks=[HookDefinition(command="exit 2")])]
+        ),
+    )
+    result = run_goal(
+        conversation,
+        "build x",
+        evaluate=lambda _: pytest.fail("vetoed work was checked"),
+    )
+    assert (result.status, result.reason, result.iterations) == (
+        "interrupted",
+        "blocked",
+        0,
+    )

@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from openhands.sdk.conversation.goal.judge import GoalVerdict, judge_goal
+from openhands.sdk.conversation.goal.policy import Complete, Continue, _resolve
 from openhands.sdk.conversation.goal.prompts import FOLLOWUP_PROMPT
 from openhands.sdk.event import (
     Event,
@@ -123,6 +124,13 @@ GoalStep = GoalContinue | GoalDone | GoalAsked
 """One decision returned by :meth:`GoalController.on_run_finished`."""
 
 
+def _judge_decision(verdict: GoalVerdict, iteration: int) -> Complete | Continue:
+    if verdict.complete:
+        return Complete(verdict)
+    missing = verdict.missing or "Some requirements are not yet verified."
+    return Continue(FOLLOWUP_PROMPT.format(iteration=iteration, missing=missing))
+
+
 class GoalController:
     """Judges goal completion and decides continue-vs-stop, without doing I/O.
 
@@ -164,6 +172,22 @@ class GoalController:
         if pending is not None:
             return GoalAsked(ask_id=pending.ask_id, question=pending.question)
         _check_goal_prompt(events)
+        verdict = self._audit(events)
+        decision = _judge_decision(verdict, self.iteration)
+        result = _resolve(
+            decision, self.iteration, self.max_iterations - self.iteration
+        )
+        if result is not None:
+            assert result.status in ("complete", "capped")
+            return GoalDone(
+                outcome=GoalOutcome(
+                    status=result.status, iterations=self.iteration, verdict=verdict
+                )
+            )
+        assert isinstance(decision, Continue)
+        return GoalContinue(followup=decision.feedback, verdict=verdict)
+
+    def _audit(self, events: Sequence[Event]) -> GoalVerdict:
         verdict = judge_goal(self.judge_llm, self.objective, events)
         self.iteration += 1
         logger.info(
@@ -173,18 +197,4 @@ class GoalController:
             verdict.score,
             verdict.complete,
         )
-        if verdict.complete:
-            return GoalDone(
-                outcome=GoalOutcome(
-                    status="complete", iterations=self.iteration, verdict=verdict
-                )
-            )
-        if self.iteration >= self.max_iterations:
-            return GoalDone(
-                outcome=GoalOutcome(
-                    status="capped", iterations=self.iteration, verdict=verdict
-                )
-            )
-        missing = verdict.missing or "Some requirements are not yet verified."
-        followup = FOLLOWUP_PROMPT.format(iteration=self.iteration, missing=missing)
-        return GoalContinue(followup=followup, verdict=verdict)
+        return verdict
