@@ -2299,12 +2299,12 @@ class EventService:
                     await _emit_status(active=False, status="interrupted")
                     return
                 if isinstance(step, GoalDone):
+                    self._goal_loop_outcome = step.outcome
                     await _emit_status(
                         active=False,
                         status=step.outcome.status,
                         verdict=step.outcome.verdict,
                     )
-                    self._goal_loop_outcome = step.outcome
                     logger.info(
                         "Goal %s after %d round(s)",
                         step.outcome.status,
@@ -2330,6 +2330,7 @@ class EventService:
                     await _emit_status(active=False, status="interrupted")
             raise
         except Exception:
+            self._goal_loop_outcome = None
             logger.exception("Goal loop failed")
             # An unexpected failure (judge LLM error, controller bug, ...) leaves
             # the loop dead: record an interrupted status (resumable) so the UI
@@ -2349,7 +2350,7 @@ class EventService:
         task = self._goal_loop_task
         if task is None or task.done():
             return False
-        if not task.cancelling():
+        if self._goal_loop_outcome is None and not task.cancelling():
             task.cancel()
         if wait:
             with suppress(asyncio.CancelledError):

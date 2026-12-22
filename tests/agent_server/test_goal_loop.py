@@ -258,6 +258,44 @@ async def test_confirmation_during_judge_blocks_only_followups(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("verdict", "expected"), [(_DONE, "complete"), (_NOT_DONE, "capped")]
+)
+async def test_stop_does_not_overwrite_a_terminal_judgment(
+    event_service, tmp_path, monkeypatch, verdict, expected
+):
+    await _start(event_service, tmp_path, "done")
+    saved = asyncio.Event()
+    release = asyncio.Event()
+    run_state_op = event_service.run_state_op
+
+    async def hold_terminal_update(fn, *args):
+        result = await run_state_op(fn, *args)
+        if asyncio.current_task() is event_service._goal_loop_task:
+            updates = _goal_status_updates(event_service)
+            if updates and updates[-1]["status"] == expected:
+                saved.set()
+                await release.wait()
+        return result
+
+    monkeypatch.setattr(event_service, "run_state_op", hold_terminal_update)
+    try:
+        await event_service.start_goal_loop(
+            "build x", judge_llm=_scripted(verdict, usage_id="judge"), max_iterations=1
+        )
+        task = event_service._goal_loop_task
+        await asyncio.wait_for(saved.wait(), 5)
+        await event_service.stop_goal_loop(wait=False)
+        release.set()
+        await asyncio.wait_for(task, 5)
+        assert _goal_status_updates(event_service)[-1]["status"] == expected
+        assert event_service._goal_loop_outcome.status == expected
+    finally:
+        release.set()
+        await event_service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("agent_turns", "verdicts", "max_iterations", "status", "iterations"),
     [
         (("turn 1", "turn 2"), (_NOT_DONE, _DONE), 5, "complete", 2),
