@@ -5,11 +5,15 @@ These endpoints are separate from the main API routes to handle WebSocket-specif
 authentication.  Three auth methods are supported (highest to lowest precedence):
 
 1. **First-message auth** (recommended): The client sends
+   ``{"type": "auth", "token": "<jwt>"}`` (a signed JWT with the ``api`` scope) or
    ``{"type": "auth", "session_api_key": "..."}`` as the very first WebSocket
    frame after the connection opens.  This keeps tokens out of URLs and
    therefore out of reverse-proxy / load-balancer access logs.
-2. Query parameter ``session_api_key`` — deprecated, kept for backwards compat.
-3. ``X-Session-API-Key`` header — for non-browser clients.
+2. Credentials on the upgrade request — deprecated, kept for backwards compat:
+   the ``session_api_key`` query parameter, the ``X-Session-API-Key`` header or
+   the ``Authorization: Bearer <jwt>`` header. Browsers cannot set headers on a
+   WebSocket, so only non-browser clients can use the headers; first-message
+   auth works for every client.
 """
 
 import asyncio
@@ -29,18 +33,17 @@ from fastapi import (
 )
 from starlette.websockets import WebSocketState
 
+from openhands.agent_server.auth import authenticate
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import Config
-from openhands.agent_server.conversation_service import (
-    ConversationService,
-    CredentialBindingActivationRequired,
-)
+from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import (
     get_config,
     get_conversation_service,
     get_server_bash_event_service,
 )
 from openhands.agent_server.event_router import normalize_datetime_to_server_timezone
+from openhands.agent_server.exceptions import CredentialBindingActivationRequired
 from openhands.agent_server.models import (
     BashError,
     BashEventBase,
@@ -61,6 +64,13 @@ from openhands.sdk.utils.paging import page_iterator
 conversation_sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
 bash_sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
 logger = logging.getLogger(__name__)
+
+
+def _websocket_bearer_token(websocket: WebSocket) -> str | None:
+    scheme, _, credentials = websocket.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not credentials.strip():
+        return None
+    return credentials.strip()
 
 
 def _resolve_websocket_session_api_key(
@@ -100,30 +110,32 @@ async def _accept_authenticated_websocket(
 
     Authentication is attempted in the following order:
 
-    1. Query parameter / header (legacy, deprecated).
-    2. First-message auth — the client sends
-       ``{"type": "auth", "session_api_key": "..."}`` as the first frame.
+    1. Query parameter / ``X-Session-API-Key`` / ``Authorization: Bearer``
+       (all deprecated).
+    2. First-message auth — the client sends ``{"type": "auth", "token": "<jwt>"}``
+       or ``{"type": "auth", "session_api_key": "..."}`` as the first frame.
 
     The WebSocket is always *accepted* before first-message auth is attempted
     because raw WebSocket requires ``accept()`` before any frames can be read.
     """
-    resolved_key = _resolve_websocket_session_api_key(websocket, session_api_key)
-
-    # No auth configured — accept unconditionally.
-    if not config.session_api_keys:
+    # Nothing presented: only a server that requires no credential passes.
+    if authenticate(config) is not None:
         await websocket.accept()
         return True
 
-    # Legacy path: key supplied via query param or header.
-    if resolved_key is not None:
-        if resolved_key and resolved_key in config.session_api_keys:
+    resolved_key = _resolve_websocket_session_api_key(websocket, session_api_key)
+    bearer_token = _websocket_bearer_token(websocket)
+
+    # Credential supplied on the upgrade request (query param or headers).
+    if resolved_key is not None or bearer_token is not None:
+        if authenticate(config, resolved_key, bearer_token=bearer_token) is not None:
             logger.warning(
-                "session_api_key passed via query param or header is deprecated. "
-                "Use first-message auth instead."
+                "Credentials passed on the WebSocket upgrade request (query "
+                "param or headers) are deprecated. Use first-message auth instead."
             )
             await websocket.accept()
             return True
-        logger.warning("WebSocket authentication failed: invalid API key")
+        logger.warning("WebSocket authentication failed: invalid credential")
         await websocket.close(code=4001, reason="Authentication failed")
         return False
 
@@ -174,8 +186,16 @@ async def _accept_authenticated_websocket(
         )
         return False
     presented_key = data.get("session_api_key")
-    if not presented_key or presented_key not in config.session_api_keys:
-        logger.warning("WebSocket first-message auth failed: invalid API key")
+    presented_token = data.get("token")
+    if (
+        authenticate(
+            config,
+            presented_key if isinstance(presented_key, str) else None,
+            bearer_token=presented_token if isinstance(presented_token, str) else None,
+        )
+        is None
+    ):
+        logger.warning("WebSocket first-message auth failed: invalid credential")
         await _safe_close_websocket(
             websocket, code=4001, reason="Authentication failed"
         )
@@ -465,7 +485,7 @@ def _is_auth_control_message(data: object) -> bool:
     return (
         isinstance(data, dict)
         and data.get("type") == "auth"
-        and set(data) <= {"type", "session_api_key"}
+        and set(data) <= {"type", "session_api_key", "token"}
     )
 
 

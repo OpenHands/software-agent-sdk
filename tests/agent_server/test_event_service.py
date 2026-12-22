@@ -7,6 +7,7 @@ import shutil
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,17 +19,24 @@ import pytest
 import pytest_asyncio
 from pydantic import SecretStr
 
-from openhands.agent_server import event_router
+from openhands.agent_server import (
+    event_router,
+    event_service as event_service_module,
+    server_details_router as sdr,
+)
 from openhands.agent_server.conversation_lease import LEASE_FILE_NAME
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.errors import status_for
 from openhands.agent_server.event_router import run_gateway_message
 from openhands.agent_server.event_service import (
-    CondensationUnavailable,
     EventService,
     RunSlot,
-    ServiceInactive,
     _log_emit_failure,
+)
+from openhands.agent_server.exceptions import (
+    CondensationUnavailable,
+    ConversationRunLimitExceeded,
+    ServiceInactive,
 )
 from openhands.agent_server.file_router import _create_zip_from_directory
 from openhands.agent_server.models import (
@@ -38,6 +46,7 @@ from openhands.agent_server.models import (
     StoredConversation,
 )
 from openhands.agent_server.pub_sub import Subscriber
+from openhands.agent_server.title_executor import TitleExecutor
 from openhands.sdk import LLM, Agent, AgentBase, Conversation, Message
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.context import AgentContext
@@ -57,7 +66,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.credential import CredentialSyncError
 from openhands.sdk.errors import DomainError
-from openhands.sdk.event import AgentErrorEvent, Event
+from openhands.sdk.event import AgentErrorEvent, Event, UserRejectObservation
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import (
@@ -82,6 +91,13 @@ from tests.agent_server.stress.scripts import (
     SlowTestLLM,
     start_conversation_with_test_llm,
     text_message,
+)
+from tests.sdk.conversation.confirmation_batch import (
+    decisions,
+    finish_call,
+    make_agent,
+    park_batch,
+    think_call,
 )
 
 
@@ -945,6 +961,28 @@ class TestEventServiceSendMessage:
             assert mock_loop.run_in_executor.call_count == 1  # Only send_message call
 
     @pytest.mark.asyncio
+    async def test_send_message_records_sender(self, event_service):
+        """A sender is passed on to the conversation, which saves it."""
+        conversation = MagicMock()
+        conversation.send_message = MagicMock()
+        event_service._conversation = conversation
+        message = Message(role="user", content=[])
+
+        with patch("asyncio.get_running_loop") as mock_get_loop:
+            mock_loop = MagicMock()
+            mock_get_loop.return_value = mock_loop
+            mock_loop.run_in_executor.side_effect = lambda *args: self._mock_executor()
+
+            await event_service.send_message(
+                message, run=False, sender="conversation:abc"
+            )
+
+        (_, send, sent), _ = mock_loop.run_in_executor.call_args
+        assert sent is message
+        assert send.func is conversation.send_message
+        assert send.keywords == {"sender": "conversation:abc"}
+
+    @pytest.mark.asyncio
     async def test_send_message_with_run_true_agent_already_running(
         self, event_service
     ):
@@ -1753,7 +1791,7 @@ class TestEventServiceRespondToConfirmation:
 
         await event_service.respond_to_confirmation(request)
 
-        event_service.run.assert_awaited_once_with()
+        event_service.run.assert_awaited_once_with(approve_pending_actions=True)
         event_service.reject_pending_actions.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1797,7 +1835,7 @@ class TestEventServiceRespondToConfirmation:
             await event_service.reject_pending_actions("custom reason")
 
             mock_loop.run_in_executor.assert_called_once_with(
-                None, conversation.reject_pending_actions, "custom reason"
+                None, conversation.decide_pending_actions, False, "custom reason"
             )
 
 
@@ -2175,6 +2213,127 @@ class TestEventServiceRun:
         # State update should still be published (in finally block)
         event_service._publish_state_update.assert_called()
 
+    @pytest.mark.asyncio
+    async def test_run_heartbeat_survives_cancellation_of_legacy_thread_pool_worker(
+        self, event_service, monkeypatch
+    ):
+        """EventService.run()'s legacy (non-native-async) thread-pool path
+        (#5384 / #7105 follow-up, PR review comment
+        https://github.com/OpenHands/software-agent-sdk/pull/7105#pullrequestreview-6042227819):
+
+        A ``has_native_arun=False`` conversation runs its blocking ``run()``
+        in a real ``ThreadPoolExecutor`` thread, awaited via
+        ``asyncio.shield``. Cancelling the ``_run_task`` (the asyncio waiter)
+        raises ``CancelledError`` inside ``_run_and_publish()`` while that
+        real thread keeps executing -- ``asyncio.shield`` only protects the
+        inner future from the cancellation, not the other way around.
+
+        This reproduces, at the ``EventService.run()`` level (this file's
+        existing sync-only ``event_service``/``sample_agent`` fixtures, no
+        real LLM or ConversationService), the two specific gaps a leaked or
+        premature heartbeat stop would reintroduce:
+          1. the heartbeat must keep pulsing *through* that cancellation,
+             because the real worker thread is still doing real work; and
+          2. once the worker genuinely finishes, the heartbeat must actually
+             stop so idle_time resumes climbing (no leaked background task).
+        """
+        monkeypatch.setattr(event_service_module, "ACTIVITY_SIGNAL_INTERVAL", 0.05)
+        last_event_time_before_test = sdr._last_event_time
+
+        entered = threading.Event()
+        gate = threading.Event()
+
+        def blocking_run() -> None:
+            entered.set()
+            gate.wait(timeout=10.0)
+
+        conversation = MagicMock(spec=Conversation)
+        state = MagicMock(spec=ConversationState)
+        state.execution_status = ConversationExecutionStatus.IDLE
+        state.__enter__ = MagicMock(return_value=state)
+        state.__exit__ = MagicMock(return_value=None)
+        conversation._state = state
+        conversation.run = blocking_run
+
+        event_service._conversation = conversation
+        event_service._publish_state_update = AsyncMock()
+
+        try:
+            await event_service.run()
+            run_task = event_service._run_task
+            assert run_task is not None
+
+            started = await asyncio.to_thread(entered.wait, 5.0)
+            assert started, "thread-pool worker never started"
+
+            # Cancel the asyncio waiter while the real worker thread is still
+            # blocked on the gate -- this is the scenario the thread-pool
+            # done-callback (not the coroutine's own cancellation) must cover.
+            run_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await run_task
+
+            # The worker is still genuinely running: confirm the heartbeat
+            # kept refreshing idle_time past the 1-second truncation boundary
+            # instead of stopping the moment the asyncio side gave up. One
+            # reset here, then a single sleep past that boundary: if nothing
+            # pulses in between, idle_time reads >= 1; if the heartbeat is
+            # still pulsing every 0.05s, it never leaves 0. (A second manual
+            # reset mid-window would mask a heartbeat that already stopped,
+            # since idle_time truncates to whole seconds.)
+            sdr.update_last_execution_time()
+            await asyncio.sleep(1.5)
+            still_pulsing_idle_time = sdr.build_server_info().idle_time
+            assert still_pulsing_idle_time == 0, (
+                f"idle_time={still_pulsing_idle_time}s grew after the run's "
+                f"asyncio waiter was cancelled while its real thread-pool "
+                f"worker was still executing -- the heartbeat stopped too "
+                f"early instead of pulsing until the worker actually finished."
+            )
+
+            # Release the real worker thread and wait on the heartbeat task
+            # itself (bounded) rather than a fixed scheduling sleep, so the
+            # done-callback chain it depends on has actually run. Plain
+            # asyncio.wait(), not wait_for(): wait_for() cancels the task on
+            # timeout, which would quietly "fix" a leaked heartbeat here
+            # instead of letting the assertion below catch it.
+            gate.set()
+            heartbeat_task = event_service._run_heartbeat_task
+            if heartbeat_task is not None:
+                await asyncio.wait({heartbeat_task}, timeout=2.0)
+
+            # With nothing left running, idle_time must resume climbing: a
+            # leaked heartbeat task would keep idle_time pinned below the
+            # budget here, which is exactly what would make this fail.
+            sdr.update_last_execution_time()
+            await asyncio.sleep(1.2)
+            recovered_idle_time = sdr.build_server_info().idle_time
+            assert recovered_idle_time >= 1, (
+                f"idle_time={recovered_idle_time}s stayed at 0 a full second "
+                f"after the thread-pool worker genuinely finished -- the "
+                f"run-level heartbeat task leaked past completion instead of "
+                f"stopping."
+            )
+        finally:
+            # Always unblock the real worker thread and settle/cancel a
+            # still-pending run or heartbeat task, even on an early
+            # assertion failure above -- without letting cleanup itself
+            # raise and mask that original failure.
+            gate.set()
+            run_task = event_service._run_task
+            if run_task is not None and not run_task.done():
+                run_task.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                if run_task is not None:
+                    await asyncio.wait_for(run_task, timeout=2.0)
+            heartbeat_task = event_service._run_heartbeat_task
+            if heartbeat_task is not None and not heartbeat_task.done():
+                heartbeat_task.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                if heartbeat_task is not None:
+                    await asyncio.wait_for(heartbeat_task, timeout=2.0)
+            sdr._last_event_time = last_event_time_before_test
+
 
 class _PausingWriter:
     """Text file handle that runs ``pause`` halfway through each write.
@@ -2443,7 +2602,7 @@ class TestEventServiceStartWithRunningStatus:
         When a conversation is loaded from disk with RUNNING status, it indicates
         the process crashed or was terminated unexpectedly. The EventService should:
         1. Set execution_status to ERROR
-        2. Add an AgentErrorEvent for the first unmatched action to inform the agent
+        2. Add an AgentErrorEvent for each interrupted action
         """
         from openhands.sdk.event import AgentErrorEvent
         from openhands.sdk.event.llm_convertible import ActionEvent
@@ -2483,7 +2642,8 @@ class TestEventServiceStartWithRunningStatus:
 
             # Set up mock state with RUNNING status and the unmatched action
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = [unmatched_action]
+            mock_state.events = EventLog(InMemoryFileStore())
+            mock_state.events.append(unmatched_action)
             mock_state.stats = MagicMock()
 
             # Setup mock agent
@@ -2670,7 +2830,9 @@ class TestEventServiceStartWithRunningStatus:
             )
 
             mock_state.execution_status = ConversationExecutionStatus.RUNNING
-            mock_state.events = [unmatched_action, stale_observation]
+            mock_state.events = EventLog(InMemoryFileStore())
+            mock_state.events.append(unmatched_action)
+            mock_state.events.append(stale_observation)
             mock_state.stats = MagicMock()
 
             mock_agent.get_all_llms.return_value = []
@@ -2811,6 +2973,53 @@ class TestEventServiceConcurrentSubscriptions:
 
         conversation._state = state
         return conversation
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "wait_on_state_lock",
+        [
+            pytest.param(
+                lambda service: service._get_execution_status(), id="execution-status"
+            ),
+            pytest.param(
+                lambda service: service.subscribe_to_events(AsyncMock()),
+                id="websocket-subscribe",
+            ),
+        ],
+    )
+    async def test_state_lock_waiters_leave_default_executor_free(
+        self, event_service, mock_conversation_with_real_lock, wait_on_state_lock
+    ):
+        """A run holds the state lock across whole tool steps. Requests waiting
+        on it must not park default-executor threads: lock-free work (event
+        reads of every conversation, tool calls) needs that pool."""
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        event_service._conversation = mock_conversation_with_real_lock
+        event_service._state_executor = ThreadPoolExecutor(max_workers=2)
+        lock = mock_conversation_with_real_lock._state._lock
+        held, release = threading.Event(), threading.Event()
+
+        def hold_lock():
+            with lock:
+                held.set()
+                release.wait()
+
+        holder = threading.Thread(target=hold_lock)
+        holder.start()
+        held.wait()
+        waiter = asyncio.create_task(wait_on_state_lock(event_service))
+        try:
+            await asyncio.sleep(0.05)
+            free = await asyncio.wait_for(
+                loop.run_in_executor(None, lambda: "free"), timeout=2
+            )
+            assert free == "free"
+        finally:
+            release.set()
+            holder.join()
+        await asyncio.wait_for(waiter, timeout=2)
+        event_service._state_executor.shutdown()
 
     @pytest.mark.asyncio
     async def test_initial_state_leaves_out_skill_bodies(
@@ -3190,6 +3399,42 @@ class _SyncOnlyAgent(AgentBase):
 
     def step(self, conversation, on_event, on_token=None):
         pass
+
+
+@pytest.mark.asyncio
+async def test_close_drains_running_title_without_saving(event_service):
+    conversation = MagicMock()
+    event_service._conversation = conversation
+    event_service.save_meta = AsyncMock()
+    loop = asyncio.get_running_loop()
+    title_started = asyncio.Event()
+    release_title = threading.Event()
+
+    def generate_title():
+        loop.call_soon_threadsafe(title_started.set)
+        assert release_title.wait(5)
+        return "Generated Title"
+
+    with TitleExecutor(max_workers=1) as executor:
+        event_service._title_executor = executor
+        event_service.schedule_auto_title(
+            lambda: event_service._run_title(generate_title)
+        )
+        try:
+            await asyncio.wait_for(title_started.wait(), timeout=2)
+            close = asyncio.create_task(event_service.close())
+            try:
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(close), timeout=0.05)
+                conversation.close.assert_not_called()
+            finally:
+                release_title.set()
+                await close
+        finally:
+            release_title.set()
+
+    conversation.close.assert_called_once()
+    event_service.save_meta.assert_not_called()
 
 
 class TestEventServiceClose:
@@ -3959,7 +4204,7 @@ async def test_emit_event_from_thread_stamps_event_when_persisted(
         event_service._emit_event_from_thread(event)
         await asyncio.sleep(0.01)
         # Stands in for the step's action/observation appended under the lock.
-        step_end = datetime.now().isoformat()
+        step_end = datetime.now(UTC).isoformat()
         await asyncio.sleep(0.01)
 
     for _ in range(200):
@@ -3997,14 +4242,14 @@ def test_llm_log_callback_swallows_emit_failures(
 @pytest.mark.parametrize("option", ["log_completions", "log_completions_to_file"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_llm_log_streaming_accepts_both_logging_names(event_service, option, enabled):
-    """Both the canonical and deprecated field names wire the same session.
+    """Both the canonical and legacy keys wire the same session.
 
     ``_setup_llm_log_streaming`` registers its callback on the registry
     unconditionally (every session of the conversation, including those a
     later ``switch_llm`` opens); whether a completion is actually logged is
     gated by ``Telemetry.completion_logging_enabled`` at log time, not by
-    registration. So the alias must set that flag the same way regardless of
-    which field name was used to construct the ``LLM``.
+    registration. So the legacy key must set that flag the same way regardless of
+    which key was used to construct the ``LLM``.
     """
     llm = LLM.model_validate(
         {"model": "openai/gpt-4o-mini", "usage_id": "test-usage", option: enabled}
@@ -4113,6 +4358,58 @@ async def test_event_service_checks_the_workspace_repo_off_the_event_loop(
 
     assert len(threads) == 1
     assert threads[0] != loop_thread
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "wait_on_state_lock",
+    [
+        pytest.param(
+            lambda service: service.subscribe_to_events(AsyncMock()),
+            id="websocket-subscribe",
+        ),
+        pytest.param(
+            lambda service: service.send_message(
+                Message(role="user", content=[TextContent(text="hi")])
+            ),
+            id="send-message",
+        ),
+        pytest.param(lambda service: service.pause(), id="pause"),
+    ],
+)
+async def test_state_lock_waiters_leave_the_default_executor_free(
+    tmp_path: Path, wait_on_state_lock
+) -> None:
+    """A run holds the state lock for a whole tool step. Requests waiting on it
+    must not take default-executor threads: lock-free work, such as the event
+    reads of every conversation, needs that pool (#6553)."""
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    service = EventService(
+        stored=_make_stored(tmp_path), agent=_sample_agent(), conversations_dir=tmp_path
+    )
+    await service.start()
+    state = service.get_conversation()._state
+    held, release = threading.Event(), threading.Event()
+
+    def hold_state_lock() -> None:  # stands in for a run inside a tool step
+        with state:
+            held.set()
+            release.wait()
+
+    holder = threading.Thread(target=hold_state_lock)
+    holder.start()
+    held.wait()
+    waiter = asyncio.create_task(wait_on_state_lock(service))
+    try:
+        await asyncio.sleep(0.1)  # let the request reach the lock
+        probe = loop.run_in_executor(None, lambda: "free")
+        assert await asyncio.wait_for(probe, timeout=2) == "free"
+    finally:
+        release.set()
+        holder.join()
+        await asyncio.wait_for(waiter, timeout=5)
+        await service.close()
 
 
 def test_concurrent_repo_checks_on_a_new_directory_all_succeed(
@@ -4249,3 +4546,174 @@ class TestEmitEventFromThreadFailures:
         )
         scheduled = mock_loop.call_soon_threadsafe.call_args.args
         assert scheduled[0] == finished.add_done_callback
+
+
+@pytest.mark.asyncio
+async def test_confirmation_accept_records_an_approval_only_for_an_admitted_run(
+    event_service, tmp_path
+):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [call] = park_batch(conversation, finish_call("call_a"))
+    event_service._conversation = conversation
+    accept = ConfirmationResponseRequest(accept=True)
+
+    # A click while a run is active is a no-op success, not another approval.
+    event_service._run_task = asyncio.create_task(asyncio.Event().wait())
+    await event_service.respond_to_confirmation(accept)
+    event_service._run_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await event_service._run_task
+    event_service._run_task = None
+    # A click refused for capacity (429) is not an approval either.
+    event_service._run_semaphore = asyncio.Semaphore(1)
+    held = await RunSlot.acquire(event_service._run_semaphore)
+    with pytest.raises(ConversationRunLimitExceeded):
+        await event_service.respond_to_confirmation(accept)
+    assert decisions(conversation) == []
+    held.release()
+
+    await event_service.respond_to_confirmation(accept)
+    assert event_service._run_task is not None
+    await asyncio.wait_for(event_service._run_task, timeout=30)
+
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == [
+        ("approved", [call.id])
+    ]
+    assert [
+        e.action_id
+        for e in conversation.state.events
+        if isinstance(e, ObservationEvent)
+    ] == [call.id]
+
+
+@pytest.mark.asyncio
+async def test_confirmation_reject_records_the_rejection_with_its_reason(
+    event_service, tmp_path
+):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [call] = park_batch(conversation, think_call("call_a"))
+    event_service._conversation = conversation
+
+    await event_service.respond_to_confirmation(
+        ConfirmationResponseRequest(accept=False, reason="Not safe")
+    )
+
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == [
+        ("rejected", [call.id])
+    ]
+    assert [
+        (e.action_id, e.rejection_reason)
+        for e in conversation.state.events
+        if isinstance(e, UserRejectObservation)
+    ] == [(call.id, "Not safe")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["pause", "close"])
+@pytest.mark.parametrize(
+    ("when", "recorded"), [("acquiring", False), ("recording", True)]
+)
+async def test_confirmation_accept_stopped_before_its_run_runs_nothing(
+    event_service, tmp_path, monkeypatch, stop, when, recorded
+):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [call] = park_batch(conversation, finish_call("call_a"))
+    event_service._conversation = conversation
+    event_service._run_semaphore = asyncio.Semaphore(1)
+
+    def stop_service():
+        if stop == "pause":
+            event_service._explicit_interrupt_generation += 1
+        else:
+            event_service._closing = True
+
+    if when == "acquiring":
+        acquire = RunSlot.acquire
+
+        async def acquire_then_stop(cls, *args, **kwargs):
+            slot = await acquire(*args, **kwargs)
+            stop_service()
+            return slot
+
+        monkeypatch.setattr(RunSlot, "acquire", classmethod(acquire_then_stop))
+    else:
+        record = conversation.decide_pending_actions
+
+        def record_then_stop(*args, **kwargs):
+            decision = record(*args, **kwargs)
+            stop_service()
+            return decision
+
+        monkeypatch.setattr(conversation, "decide_pending_actions", record_then_stop)
+
+    await event_service.respond_to_confirmation(
+        ConfirmationResponseRequest(accept=True)
+    )
+
+    assert event_service._run_task is None
+    assert event_service._run_session_slot is None
+    assert not event_service._run_semaphore.locked()
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == (
+        [("approved", [call.id])] if recorded else []
+    )
+    assert not any(isinstance(e, ObservationEvent) for e in conversation.state.events)
+    assert (
+        conversation.state.execution_status
+        == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+    )
+
+
+@pytest.mark.asyncio
+async def test_confirmation_accept_runs_when_the_session_permit_ends_while_recording(
+    event_service, tmp_path, monkeypatch
+):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [call] = park_batch(conversation, finish_call("call_a"))
+    event_service._conversation = conversation
+    event_service._run_semaphore = asyncio.Semaphore(1)
+    # A session permit held only by a pin, as a /goal loop holds it between
+    # rounds.
+    event_service._run_session_slot = await RunSlot.acquire(
+        event_service._run_semaphore
+    )
+    event_service._pin_run_session()
+    run_state_op = event_service.run_state_op
+
+    async def record_then_end_session(fn, *args):
+        result = await run_state_op(fn, *args)
+        if fn == conversation.decide_pending_actions:
+            # The session's owner lets go while the approval is recorded.
+            event_service._unpin_run_session()
+            assert event_service._run_session_slot is None
+        return result
+
+    monkeypatch.setattr(event_service, "run_state_op", record_then_end_session)
+
+    await event_service.respond_to_confirmation(
+        ConfirmationResponseRequest(accept=True)
+    )
+
+    # The run was scheduled under a fresh session handle to the same permit.
+    assert event_service._run_task is not None
+    assert event_service._run_session_slot is not None
+    assert event_service._run_semaphore.locked()
+    await asyncio.wait_for(event_service._run_task, timeout=30)
+
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == [
+        ("approved", [call.id])
+    ]
+    assert [
+        e.action_id
+        for e in conversation.state.events
+        if isinstance(e, ObservationEvent)
+    ] == [call.id]
+    assert event_service._run_session_slot is None
+    assert not event_service._run_semaphore.locked()

@@ -176,7 +176,6 @@ export type ReactionEmoji = 'eyes' | '+1' | 'white_check_mark' | 'tada' | 'think
  * The latest event for a (target, emoji, source) triple is the current state.
  * The agent sees the user's reactions on its next turn, as one line with the
  * end of the message (`target_text_ending`); its own stay out of what it sees.
- * Needs the `conversation_reactions` feature.
  */
 export interface ReactionEvent extends BaseEvent {
   kind: 'ReactionEvent';
@@ -195,10 +194,11 @@ export interface ReactionEvent extends BaseEvent {
 
 /** The `openhands.tools.ask_user` tool's question payload. */
 export interface AskUserAction {
-  kind: 'AskUserAction';
+  kind: 'AskUserAction' | 'AskUserForConversationAction';
   question: string;
   options: { label: string; consequence?: string }[];
   recommended?: number | null;
+  for_conversation?: string | null;
 }
 
 /** The tool result acknowledges display; the answer arrives separately. */
@@ -232,6 +232,24 @@ export interface AskUserAnswerEvent extends BaseEvent {
 }
 
 /**
+ * Confirmation decision event - a caller's explicit approval or rejection of
+ * the tool calls that were waiting for confirmation.
+ *
+ * Informational history: it names exactly the calls the decision covered and
+ * says what the caller allowed, not what ran. Each call's `ObservationEvent`,
+ * `AgentErrorEvent` or `UserRejectObservation` (which carries a rejection's
+ * reason) shows what happened to it; an approved call may never run, for
+ * example when the run is stopped first. The LLM does not see this event.
+ */
+export interface ConfirmationDecisionEvent extends BaseEvent {
+  kind: 'ConfirmationDecisionEvent';
+  source: 'user';
+  decision: 'approved' | 'rejected';
+  /** The ActionEvent ids the decision covered, in order; not proof they ran */
+  action_ids: EventID[];
+}
+
+/**
  * Message edit event - the agent's edit of one of its earlier messages.
  *
  * The event log is append-only: the message itself never changes. Show the
@@ -254,6 +272,7 @@ export type ConversationEvent =
   | AgentServerEvent
   | ReactionEvent
   | AskUserAnswerEvent
+  | ConfirmationDecisionEvent
   | MessageEditEvent
   | ConfirmationRequestEvent
   | ConfirmationResponseEvent
@@ -280,6 +299,13 @@ export function isReactionEvent(event: BaseEvent): event is ReactionEvent {
  */
 export function isAskUserAnswerEvent(event: BaseEvent): event is AskUserAnswerEvent {
   return event.kind === 'AskUserAnswerEvent';
+}
+
+/**
+ * Type guard to check if an event is a ConfirmationDecisionEvent
+ */
+export function isConfirmationDecisionEvent(event: BaseEvent): event is ConfirmationDecisionEvent {
+  return event.kind === 'ConfirmationDecisionEvent';
 }
 
 /**

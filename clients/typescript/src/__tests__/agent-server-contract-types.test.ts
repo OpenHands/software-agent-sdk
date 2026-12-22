@@ -30,6 +30,7 @@ import type {
   AgentProfileSaveInput,
   AgentProfileSummary,
   OpenHandsAgentProfile,
+  ProfileSandboxSettings,
 } from '../models/agent-profile';
 import type {
   AgentServerArchiveQuery,
@@ -271,11 +272,77 @@ describe('Agent Server generated contract aliases', () => {
     );
   });
 
-  it('declares every agent-profile payload field the server sends, and no others', () => {
-    assertType<Equal<keyof AgentProfileSummary, keyof GeneratedAgentProfileSummary>>(true);
-    assertType<Equal<keyof OpenHandsAgentProfile, keyof GeneratedOpenHandsAgentProfile>>(true);
-    assertType<Equal<keyof ACPAgentProfile, keyof GeneratedACPAgentProfile>>(true);
-    assertType<Equal<keyof AgentProfileDiagnostics, keyof GeneratedAgentProfileDiagnostics>>(true);
+  it('matches the pinned profile contract plus additive profile fields', () => {
+    // The generated contract follows the released agent-server pin. New
+    // optional fields can be declared ahead of the next release; do not
+    // regenerate the pinned contract from unreleased source or relax checks
+    // for other keys.
+    assertType<
+      Equal<
+        keyof AgentProfileSummary,
+        keyof GeneratedAgentProfileSummary | 'available_llm_profile_refs'
+      >
+    >(true);
+    assertType<
+      Equal<
+        keyof OpenHandsAgentProfile,
+        | keyof GeneratedOpenHandsAgentProfile
+        | 'available_llm_profile_refs'
+        | 'sandbox'
+        | 'sandbox_grouping_strategy'
+        | 'sandbox_permission_level'
+      >
+    >(true);
+    assertType<
+      Equal<
+        keyof ACPAgentProfile,
+        | keyof GeneratedACPAgentProfile
+        | 'sandbox'
+        | 'sandbox_grouping_strategy'
+        | 'sandbox_permission_level'
+      >
+    >(true);
+    assertType<
+      Equal<
+        keyof AgentProfileDiagnostics,
+        keyof GeneratedAgentProfileDiagnostics | 'dangling_llm_profile_refs'
+      >
+    >(true);
+  });
+
+  it('keeps multi-LLM routes typed, optional and nullable on OpenHands profiles and save inputs', () => {
+    type ExpectedRoutes = { available_llm_profile_refs?: string[] | 'all' | null };
+    type OpenHandsSaveInput = Extract<AgentProfileSaveInput, { agent_kind: 'openhands' }>;
+    assertType<Equal<Pick<OpenHandsAgentProfile, 'available_llm_profile_refs'>, ExpectedRoutes>>(
+      true
+    );
+    assertType<Equal<Pick<OpenHandsSaveInput, 'available_llm_profile_refs'>, ExpectedRoutes>>(true);
+  });
+
+  it('keeps sandbox metadata typed, optional and nullable on profiles and save inputs', () => {
+    type ExpectedSandbox = { sandbox?: ProfileSandboxSettings | null };
+    assertType<Equal<ProfileSandboxSettings, { spec_id: string }>>(true);
+    assertType<Equal<Pick<OpenHandsAgentProfile, 'sandbox'>, ExpectedSandbox>>(true);
+    assertType<Equal<Pick<ACPAgentProfile, 'sandbox'>, ExpectedSandbox>>(true);
+    assertType<Equal<Pick<AgentProfileSaveInput, 'sandbox'>, ExpectedSandbox>>(true);
+  });
+
+  it('keeps the sandbox grouping strategy typed, optional and nullable on profiles and save inputs', () => {
+    type ExpectedStrategy = { sandbox_grouping_strategy?: string | null };
+    assertType<Equal<Pick<OpenHandsAgentProfile, 'sandbox_grouping_strategy'>, ExpectedStrategy>>(
+      true
+    );
+    assertType<Equal<Pick<ACPAgentProfile, 'sandbox_grouping_strategy'>, ExpectedStrategy>>(true);
+    assertType<Equal<Pick<AgentProfileSaveInput, 'sandbox_grouping_strategy'>, ExpectedStrategy>>(
+      true
+    );
+  });
+
+  it('keeps the sandbox permission level typed, optional and nullable on profiles and save inputs', () => {
+    type ExpectedLevel = { sandbox_permission_level?: string | null };
+    assertType<Equal<Pick<OpenHandsAgentProfile, 'sandbox_permission_level'>, ExpectedLevel>>(true);
+    assertType<Equal<Pick<ACPAgentProfile, 'sandbox_permission_level'>, ExpectedLevel>>(true);
+    assertType<Equal<Pick<AgentProfileSaveInput, 'sandbox_permission_level'>, ExpectedLevel>>(true);
   });
 
   it('preserves optional nullable ACP effort in profiles and save inputs', () => {

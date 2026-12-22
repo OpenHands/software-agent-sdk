@@ -15,17 +15,15 @@ from pydantic import SecretStr
 
 import openhands.agent_server.event_service as event_service_module
 from openhands.agent_server.api import add_domain_error_handler
-from openhands.agent_server.conversation_service import (
-    ConversationService,
-    CredentialBindingActivationRequired,
-)
+from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.credential_binding import (
     LocalVersionedCredentialBinding,
     router,
 )
-from openhands.agent_server.event_service import (
+from openhands.agent_server.event_service import EventService
+from openhands.agent_server.exceptions import (
+    CredentialBindingActivationRequired,
     CredentialBindingActivationTooLate,
-    EventService,
 )
 from openhands.agent_server.models import StartConversationRequest, StoredConversation
 from openhands.agent_server.persistence import (
@@ -415,6 +413,31 @@ async def test_direct_start_strips_reserved_conversation_secret(tmp_path) -> Non
         assert "CODEX_AUTH_JSON" not in event_service.stored.secrets
         assert "CODEX_AUTH_JSON" in event_service.credential_bindings
         assert not event_service.stored.required_runtime_credential_bindings
+
+
+@pytest.mark.asyncio
+async def test_local_codex_binding_is_restored_before_cold_admission(tmp_path) -> None:
+    stores = _server_stores(tmp_path / "settings")
+    stores.secrets.set_secret("CODEX_AUTH_JSON", "canonical")
+    conversations_dir = tmp_path / "conversations"
+    request = StartConversationRequest(
+        agent=ACPAgent(acp_command=["codex-acp"], acp_server="codex"),
+        workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
+    )
+
+    async with ConversationService(
+        conversations_dir=conversations_dir,
+        stores=stores,
+    ) as service:
+        info, _ = await service.start_conversation(request)
+
+    async with ConversationService(
+        conversations_dir=conversations_dir,
+        stores=stores,
+    ) as restarted:
+        event_service = await restarted.get_event_service(info.id)
+        assert event_service is not None
+        assert "CODEX_AUTH_JSON" in event_service.credential_bindings
 
 
 @pytest.mark.asyncio

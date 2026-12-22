@@ -20,9 +20,8 @@ from openhands.agent_server._secrets_exposure import (
 )
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import (
+    ConversationArchivedError,
     ConversationService,
-    InvalidParentConversation,
-    UnavailableAgentTool,
 )
 from openhands.agent_server.dependencies import (
     get_cipher,
@@ -31,11 +30,19 @@ from openhands.agent_server.dependencies import (
     get_llm_profile_store,
 )
 from openhands.agent_server.errors import error_responses
-from openhands.agent_server.event_service import CondensationUnavailable
+from openhands.agent_server.exceptions import (
+    CondensationUnavailable,
+    ConversationAlreadyRunning,
+    GoalAlreadyRunning,
+    InvalidParentConversation,
+    UnavailableAgentTool,
+)
 from openhands.agent_server.launch import launch_error
+from openhands.agent_server.message_sender import SenderError
 from openhands.agent_server.models import (
     INCLUDE_SKILLS_PARAM_TITLE,
     AddMCPServersRequest,
+    AddModelRouterRouteRequest,
     AgentResponseResult,
     AskAgentRequest,
     AskAgentResponse,
@@ -52,6 +59,8 @@ from openhands.agent_server.models import (
     StartConversationRequest,
     StartGoalRequest,
     Success,
+    UnloadConversationsRequest,
+    UnloadConversationsResponse,
     UpdateConversationRequest,
     UpdateSecretsRequest,
     trim_conversation_response_skills,
@@ -60,6 +69,7 @@ from openhands.agent_server.persistence import run_store
 from openhands.sdk import LLM
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import (
+    PROJECT_TAG_KEY,
     ConversationObservabilityMetadata,
     ConversationObservabilitySpanName,
     ConversationObservabilityTags,
@@ -73,6 +83,11 @@ from openhands.sdk.errors import (
     UpstreamTimeout,
 )
 from openhands.sdk.launch import AgentLaunchError, LaunchStoreError
+from openhands.sdk.llm import (
+    ModelRouterStatus,
+    ModelRouterUpdateRequest,
+    RouterLLM,
+)
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.marketplace.registry import (
     MarketplaceNotFoundError,
@@ -163,6 +178,19 @@ def _with_runtime_info(
     )
 
 
+async def _refuse_project_member(
+    service: ConversationService, tags: dict[str, str] | None
+) -> None:
+    """A client cannot start a project's conversation: only the project's
+    coordinator does. A ``project`` tag naming no project (or with Projects
+    off) is an ordinary tag."""
+    if tags and await service.projects.member_of(tags) is not None:
+        raise Unprocessable(
+            "A project's conversations are started by its coordinator; "
+            f"leave out the '{PROJECT_TAG_KEY}' tag"
+        )
+
+
 @conversation_catalog_router.get("/search", include_in_schema=False)
 @conversation_router.get("/search")
 async def search_conversations(
@@ -182,13 +210,16 @@ async def search_conversations(
         ConversationSortOrder,
         Query(title="Sort order for conversations"),
     ] = ConversationSortOrder.CREATED_AT_DESC,
+    archived: Annotated[
+        bool, Query(title="Return archived rather than active conversations")
+    ] = False,
     include_skills: Annotated[bool, Query(title=INCLUDE_SKILLS_PARAM_TITLE)] = False,
     conversation_service: ConversationService = Depends(get_conversation_service),
     registry: ConversationRegistry = Depends(get_conversation_registry),
 ) -> ConversationPage:
     """Search / List conversations"""
     page = await conversation_service.search_conversations(
-        page_id, limit, status, sort_order
+        page_id, limit, status, sort_order, archived
     )
     if not include_skills:
         # ``model_copy`` rather than in-place mutation so we never
@@ -215,10 +246,13 @@ async def count_conversations(
         ConversationExecutionStatus | None,
         Query(title="Optional filter by conversation execution status"),
     ] = None,
+    archived: Annotated[
+        bool, Query(title="Count archived rather than active conversations")
+    ] = False,
     conversation_service: ConversationService = Depends(get_conversation_service),
 ) -> int:
     """Count conversations matching the given filters"""
-    count = await conversation_service.count_conversations(status)
+    count = await conversation_service.count_conversations(status, archived)
     return count
 
 
@@ -262,6 +296,36 @@ async def reprovision_local_conversation_runtime(
     return await get_local_conversation_runtime(
         conversation_id, conversation_service, registry
     )
+
+
+@conversation_router.post("/{conversation_id}/archive")
+async def archive_conversation(
+    conversation_id: UUID,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+    registry: ConversationRegistry = Depends(get_conversation_registry),
+) -> ConversationInfo:
+    """Archive retained history and stop only its currently owned runtime."""
+    conversation = await conversation_service.set_conversation_archived(
+        conversation_id, archived=True
+    )
+    if conversation is None:
+        raise NotFound("Conversation not found")
+    return _with_runtime_info(registry, conversation)
+
+
+@conversation_router.post("/{conversation_id}/unarchive")
+async def unarchive_conversation(
+    conversation_id: UUID,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+    registry: ConversationRegistry = Depends(get_conversation_registry),
+) -> ConversationInfo:
+    """Restore catalog visibility without provisioning or starting execution."""
+    conversation = await conversation_service.set_conversation_archived(
+        conversation_id, archived=False
+    )
+    if conversation is None:
+        raise NotFound("Conversation not found")
+    return _with_runtime_info(registry, conversation)
 
 
 @conversation_router.get(
@@ -339,6 +403,7 @@ async def start_conversation(
     """Start a conversation in the local environment."""
     if request.conversation_runtime not in (None, "local"):
         raise Unprocessable("This server only runs local conversations")
+    await _refuse_project_member(conversation_service, request.tags)
     request = _request_with_observability_headers(
         request,
         span_name=x_openhands_observability_span_name,
@@ -348,16 +413,37 @@ async def start_conversation(
     )
     try:
         info, is_new = await conversation_service.start_conversation(request)
+    except ConversationArchivedError as e:
+        # Matches the Docker runtime, which rejects start/resume of an archived
+        # conversation with 409 rather than silently returning a stale record.
+        raise Conflict(str(e)) from e
     except (ProfileNotFound, AgentLaunchError, LaunchStoreError) as e:
         raise launch_error(e) from e
     except ClientToolRegistrationError as e:
         raise Unprocessable(str(e)) from e
-    except (InvalidParentConversation, UnavailableAgentTool) as e:
+    except (InvalidParentConversation, UnavailableAgentTool, SenderError) as e:
         raise Unprocessable(str(e)) from e
     response.status_code = status.HTTP_201_CREATED if is_new else status.HTTP_200_OK
     if not include_skills:
         info = trim_conversation_response_skills(info)
     return info
+
+
+@conversation_router.post("/unload")
+async def unload_conversations(
+    request: UnloadConversationsRequest,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> UnloadConversationsResponse:
+    """Close every loaded conversation and upload its trajectory journals.
+
+    Call this before stopping or pausing the server, while its session key is
+    still accepted: queued webhook events and journal rows are sent now.
+    Conversations load again on their next request.
+    """
+    unloaded, pending = await conversation_service.unload_conversations(
+        request.timeout_seconds
+    )
+    return UnloadConversationsResponse(unloaded=unloaded, trajectories_pending=pending)
 
 
 @conversation_router.post(
@@ -384,8 +470,8 @@ async def interrupt_conversation(
 ) -> Success:
     """Immediately interrupt a running conversation.
 
-    Unlike ``/pause``, which waits for the current LLM call to finish,
-    ``/interrupt`` cancels the in-flight request so the effect is instant.
+    Unlike ``/pause``, which lets the current step finish, ``/interrupt``
+    cancels the in-flight request so the effect is instant.
     The conversation transitions to *paused* and can be resumed later.
     """
     interrupted = await conversation_service.interrupt_conversation(conversation_id)
@@ -429,11 +515,11 @@ async def run_conversation(
 
     try:
         await event_service.run()
+    except ConversationAlreadyRunning:
+        raise Conflict(
+            "Conversation already running. Wait for completion or pause first."
+        )
     except ValueError as e:
-        if str(e) == "conversation_already_running":
-            raise Conflict(
-                "Conversation already running. Wait for completion or pause first."
-            )
         raise Invalid(str(e))
 
     return Success()
@@ -468,11 +554,10 @@ async def start_goal_in_conversation(
         await event_service.start_goal_loop(
             request.objective, max_iterations=request.max_iterations
         )
+    except (ConversationAlreadyRunning, GoalAlreadyRunning):
+        raise Conflict("Conversation run or goal loop already running.")
     except ValueError as e:
-        message = str(e)
-        if message in ("conversation_already_running", "goal_already_running"):
-            raise Conflict("Conversation run or goal loop already running.")
-        raise Invalid(message)
+        raise Invalid(str(e))
 
     return Success()
 
@@ -518,11 +603,10 @@ async def resume_goal_in_conversation(
 
     try:
         await event_service.resume_goal_loop()
+    except (ConversationAlreadyRunning, GoalAlreadyRunning):
+        raise Conflict("Conversation run or goal loop already running.")
     except ValueError as e:
-        message = str(e)
-        if message in ("conversation_already_running", "goal_already_running"):
-            raise Conflict("Conversation run or goal loop already running.")
-        raise Invalid(message)
+        raise Invalid(str(e))
 
     return Success()
 
@@ -675,14 +759,96 @@ async def switch_conversation_llm(
     # reference or missing credential surfaces as 422 before the working LLM
     # is replaced. Inline-key configs without a provider_connection_id are
     # byte-identical to the old path.
-    llm = await run_store(
-        llm_profile_store.resolve_provider_connection, llm, cipher=cipher
-    )
+    llm = await run_store(llm_profile_store.resolve_provider_connection, llm)
     try:
         conversation.switch_llm(llm)
     except ValueError as e:
         raise Invalid(str(e))
     return Success()
+
+
+def _model_router_status(llm: LLM) -> ModelRouterStatus:
+    if not isinstance(llm, RouterLLM):
+        return ModelRouterStatus(enabled=False)
+    return llm.status()
+
+
+@conversation_router.get(
+    "/{conversation_id}/model_router",
+    response_model=ModelRouterStatus,
+    responses=error_responses({NotFound: "Conversation not found"}),
+)
+async def get_conversation_model_router(
+    conversation_id: UUID,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> ModelRouterStatus:
+    """Return model-router state for the conversation's active LLM."""
+    event_service = await conversation_service.get_event_service(conversation_id)
+    if event_service is None:
+        raise NotFound()
+    return _model_router_status(event_service.get_conversation().agent.llm)
+
+
+@conversation_router.post(
+    "/{conversation_id}/model_router/routes",
+    response_model=ModelRouterStatus,
+    responses=error_responses(
+        {
+            Invalid: "Conversation cannot add this model router route",
+            NotFound: "Conversation or profile not found",
+        }
+    ),
+)
+async def add_conversation_model_router_route(
+    conversation_id: UUID,
+    route_request: AddModelRouterRouteRequest,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> ModelRouterStatus:
+    """Add a saved LLM profile as a conversation model-router route."""
+    event_service = await conversation_service.get_event_service(conversation_id)
+    if event_service is None:
+        raise NotFound()
+    route_name = route_request.route_name or route_request.profile_name
+    try:
+        await event_service.add_model_router_route(
+            route_request.profile_name,
+            route_name=route_name,
+            base_route_name=route_request.base_route_name,
+        )
+    except FileNotFoundError:
+        raise NotFound(f"Profile '{route_request.profile_name}' not found")
+    except ValueError as e:
+        raise Invalid(str(e))
+    return _model_router_status(event_service.get_conversation().agent.llm)
+
+
+@conversation_router.patch(
+    "/{conversation_id}/model_router",
+    response_model=ModelRouterStatus,
+    responses=error_responses(
+        {
+            Invalid: (
+                "Conversation is not backed by a model router or route name is invalid"
+            ),
+            NotFound: "Conversation not found",
+        }
+    ),
+)
+async def update_conversation_model_router(
+    conversation_id: UUID,
+    request: ModelRouterUpdateRequest,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> ModelRouterStatus:
+    """Update model-router selection for the conversation's active LLM."""
+    event_service = await conversation_service.get_event_service(conversation_id)
+    if event_service is None:
+        raise NotFound()
+    conversation = event_service.get_conversation()
+    try:
+        conversation.update_model_router_selection(request.selection)
+    except ValueError as e:
+        raise Invalid(str(e))
+    return _model_router_status(conversation.agent.llm)
 
 
 @conversation_router.post(
@@ -714,6 +880,41 @@ async def load_conversation_plugin(
         ValueError,
     ) as e:
         raise Invalid(str(e))
+    return Success()
+
+
+@conversation_router.post(
+    "/{conversation_id}/switch_reasoning_effort",
+    responses=error_responses(
+        {
+            Invalid: "Model does not support effort, or invalid effort",
+            NotFound: "Conversation not found",
+            UpstreamTimeout: "ACP server did not answer the switch in time",
+        }
+    ),
+)
+async def switch_conversation_reasoning_effort(
+    conversation_id: UUID,
+    effort: str | None = Body(default=None, embed=True),
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> Success:
+    """Switch reasoning effort for a native OpenHands or ACP conversation.
+
+    Use a value from the conversation's ``available_efforts`` when reported.
+    For native conversations, the change applies to the active model (or pinned
+    route) without modifying saved profiles. ``null`` clears the native override.
+    ACP requires a non-empty value: it updates the live session for subsequent
+    turns, or stores the value for session startup if the conversation has not run.
+    """
+    event_service = await conversation_service.get_event_service(conversation_id)
+    if event_service is None:
+        raise NotFound()
+    try:
+        await event_service.switch_reasoning_effort(effort)
+    except ValueError as e:
+        raise Invalid(str(e))
+    except TimeoutError as e:
+        raise UpstreamTimeout(str(e))
     return Success()
 
 
@@ -758,6 +959,7 @@ async def switch_conversation_acp_model(
 
 @conversation_router.post(
     "/{conversation_id}/switch_acp_effort",
+    deprecated=True,
     responses=error_responses(
         {
             Invalid: "Agent is not ACP, or the model doesn't offer it",
@@ -778,6 +980,9 @@ async def switch_conversation_acp_effort(
     created but not yet run, the value is persisted and applied when the first
     session starts (returns ``200`` either way). ``effort`` must be one of the
     conversation's ``available_efforts`` when the session reports them.
+
+    Deprecated since v1.69.0 and scheduled for removal in v1.74.0.
+    Use ``switch_reasoning_effort`` instead.
     """
     event_service = await conversation_service.get_event_service(conversation_id)
     if event_service is None:
@@ -801,9 +1006,17 @@ async def update_conversation(
 ) -> Success:
     """Update conversation metadata.
 
-    This endpoint allows updating conversation details like title.
+    This endpoint allows updating conversation details like title. ``tags``
+    replaces the whole set. With Projects on, a member of a project (its
+    ``project`` tag names an existing project) keeps the tags the server owns:
+    ``project``, ``turn``, ``ask``, ``resolved`` and ``resolvenote``. Resolve
+    or reopen it with the project routes ``.../resolve`` and ``.../reopen``.
+    Tags that would make a conversation a member answer 422: only a project's
+    coordinator starts its conversations.
     """
-    updated = await conversation_service.update_conversation(conversation_id, request)
+    updated = await conversation_service.projects.update_conversation_from_client(
+        conversation_id, request
+    )
     if not updated:
         raise NotFound()
     return Success()
@@ -873,6 +1086,7 @@ async def fork_conversation(
     Calling ``run`` on the fork resumes from the copied state, meaning
     the agent has full event memory of the source conversation.
     """
+    await _refuse_project_member(conversation_service, request.tags)
     try:
         info = await conversation_service.fork_conversation(
             conversation_id,
@@ -904,6 +1118,7 @@ async def fork_conversation(
         **error_responses(
             {
                 NotFound: "Parent conversation not found",
+                Conflict: "Parent is a project member, not its coordinator",
                 RateLimited: "Server conversation run capacity is full",
             }
         ),
@@ -919,8 +1134,10 @@ async def start_child_conversation(
 
     The child inherits the parent's configuration and workspace (optionally
     isolated in a git worktree), is linked via ``parent_conversation_id`` and
-    receives ``task`` as its first user message. This is the default launcher
-    behind the ``start_child_conversation`` tool.
+    receives ``task`` as its first user message. When the parent belongs to a
+    project, the child runs the project's worker agent profile, or the
+    user's active one, instead of a copy of the parent's agent. This is the
+    default launcher behind the ``start_child_conversation`` tool.
     """
     try:
         result = await conversation_service.start_child_conversation(

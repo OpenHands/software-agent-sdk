@@ -8,8 +8,13 @@ Usage: llm_calls.py MODE
                   bump, then raised; a length-capped empty reply and a
                   reasoning-only reply returned
   errors          provider errors mapped to the SDK's typed exceptions
+  long-prompt-wordings  each provider's "prompt too long" error text mapped
+                  to the SDK's exceptions
   timeouts        per-attempt timeout and async stream idle timeout; the
                   timeout retry budget and the final error's summary
+  zero-timeout    timeout=0 (completion, acompletion) and
+                  stream_idle_timeout=0 (streamed acompletion) against a reply
+                  that takes 0.5 s, next to timeout=None
   streaming       sync/async streaming callbacks, and stream without callback
   prompted        text replies parsed back into tool calls (non-native)
   cache-too-small a prompt-cache rejection retried without cache markers
@@ -20,7 +25,7 @@ Usage: llm_calls.py MODE
                   request when vision is inactive
   image-adapter-loss  an image the native DeepSeek adapter drops from the
                   request body
-  log-alias       log_completions_to_file and its deprecated alias
+  log-alias       log_completions_to_file and the removed log_completions key
   inline-image    http image URLs inlined as data: URLs
   serialization   dump, masking, round trip, model_copy, load_from_env
   features        model feature table and the chat options sent per model
@@ -274,6 +279,40 @@ elif mode == "errors":
     mapped["connection_refused"] = err
     out["mapped"] = mapped
 
+elif mode == "long-prompt-wordings":
+    # Each provider's "prompt too long" text, sent by an OpenAI-compatible
+    # endpoint; the SDK classifies on the text, so one wire format serves all.
+    cases = {
+        "openai": (
+            400,
+            "This model's maximum context length is 32768 tokens. However, your "
+            "messages resulted in 35000 tokens. Please reduce the length of the "
+            "messages.",
+        ),
+        "dashscope": (400, "Range of input length should be [1, 129024]"),
+        "zai_1261": (400, "Prompt exceeds max length"),
+        "zai_glm": (400, "tokens in request more than max tokens allowed"),
+        "deepinfra": (
+            400,
+            "Requested input length 600010 exceeds maximum input length 131071",
+        ),
+        "workers_ai": (
+            413,
+            "AiError: Ai: The estimated number of input and maximum output tokens "
+            "(900047) exceeded this model context window limit (32000).",
+        ),
+        "bedrock_nova": (
+            400,
+            "Input Tokens Exceeded: Number of input tokens exceeds maximum length.",
+        ),
+    }
+    mapped = {}
+    for name, (status, message) in cases.items():
+        with FakeProvider([{"status": status, "message": message}]) as s:
+            _, err, _ = attempt(lambda: chat_llm(s, num_retries=1).completion(MESSAGES))
+            mapped[name] = err
+    out["mapped"] = mapped
+
 elif mode == "timeouts":
     with FakeProvider(
         [{"delay": 3, "text": "late"}, {"delay": 3, "text": "late"}]
@@ -384,6 +423,46 @@ elif mode == "timeouts":
             ],
         }
         conversation.close()
+
+elif mode == "zero-timeout":
+    # A reply that takes 0.5 s (or a stream that pauses 0.5 s) under each
+    # setting; one attempt each so a failure shows at once.
+    def call(stream: bool, paths=("completion", "acompletion"), **kw) -> dict:
+        step = {"stall": 0.5} if stream else {"delay": 0.5}
+        result = {}
+        for path in paths:
+            with FakeProvider([{**step, "text": "slow ok"}]) as s:
+                llm = chat_llm(s, num_retries=1, stream=stream, **FAST, **kw)
+
+                async def ignore(chunk) -> None:
+                    pass
+
+                def run_sync():
+                    return llm.completion(MESSAGES)
+
+                def run_async():
+                    return asyncio.run(
+                        llm.acompletion(MESSAGES, on_token=ignore if stream else None)
+                    )
+
+                fn = run_sync if path == "completion" else run_async
+                r, err, text, secs = attempt_message(fn)
+                result[path] = {
+                    "text": text_of(r) if r else None,
+                    "error": err,
+                    "message": text,
+                    "seconds": secs,
+                    "requests": len(s.requests),
+                }
+        result["timeout"] = llm.timeout
+        result["stream_idle_timeout"] = llm.stream_idle_timeout
+        return result
+
+    out["none"] = call(False, timeout=None)
+    out["zero"] = call(False, timeout=0)
+    out["zero_idle"] = call(
+        True, paths=("acompletion",), timeout=None, stream_idle_timeout=0
+    )
 
 elif mode == "streaming":
     with FakeProvider([{"text": "plain reply"}]) as s:
@@ -701,39 +780,26 @@ elif mode == "image-adapter-loss":
             }
 
 elif mode == "log-alias":
-    import warnings
 
     def build(**kw):
-        """Construct an LLM; report its flags, warnings and any error."""
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            try:
-                llm = LLM(model="openai/gpt-4o-mini", api_key=KEY, usage_id="log", **kw)
-            except Exception as exc:
-                return {
-                    "error": type(exc).__name__,
-                    "is_value_error": isinstance(exc, ValueError),
-                    "message": str(exc)[:300],
-                }
+        """Construct an LLM; report its flag, dump and any error."""
+        try:
+            llm = LLM(model="openai/gpt-4o-mini", api_key=KEY, usage_id="log", **kw)
+        except Exception as exc:
+            return {"error": type(exc).__name__, "message": str(exc)[:300]}
         dumped = llm.model_dump(mode="json")
         return {
             "error": None,
             "to_file": llm.log_completions_to_file,
             "dump_to_file": dumped.get("log_completions_to_file"),
-            "dump_alias": dumped.get("log_completions"),
-            "warnings": [type(w.message).__name__ for w in caught],
-            "warning_text": next(
-                (str(w.message) for w in caught if "log_completions" in str(w.message)),
-                None,
-            ),
+            "dump_legacy": "log_completions" in dumped,
         }
 
     out |= {
         "default": build(),
         "new_name": build(log_completions_to_file=True),
-        "alias": build(log_completions=True),
-        "both_equal": build(log_completions=True, log_completions_to_file=True),
-        "conflict": build(log_completions=True, log_completions_to_file=False),
+        "legacy": build(log_completions=True),
+        "both_new_wins": build(log_completions=True, log_completions_to_file=False),
     }
 
 elif mode == "inline-image":
@@ -852,6 +918,10 @@ elif mode == "features":
         "deepseek/deepseek-chat",
         "deepseek/deepseek-v4.1-flash",
         "litellm_proxy/deepseek-v4.1-flash",
+        # The same family as published with hyphens by some providers (#7183).
+        "openai/deepseek-v4-1-flash-1017-uncensored",
+        "deepseek-v4-1-flash",
+        "openai/e2ee-deepseek-v4-1-flash-1017",
         "moonshot/kimi-k2-0711-preview",
     ]
     table = {}
@@ -864,6 +934,7 @@ elif mode == "features":
             "prompt_cache": f.supports_prompt_cache,
             "responses_api": f.supports_responses_api,
             "vision": f.supports_vision,
+            "vision_source": f.sources.get("supports_vision"),
             "inline_images": f.requires_inline_image_data,
             "force_string": f.force_string_serializer,
             "stop_words": f.supports_stop_words,

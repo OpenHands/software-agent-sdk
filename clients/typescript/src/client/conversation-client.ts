@@ -1,6 +1,13 @@
 import { HttpClient, HttpError } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import { getCachedAgentServerInfo } from './agent-server-compatibility';
-import { ConversationExecutionStatus, LLM, Success } from '../types/base';
+import {
+  ConversationExecutionStatus,
+  LLM,
+  ModelRouterSelection,
+  ModelRouterStatus,
+  Success,
+} from '../types/base';
 import type {
   AgentResponseResult,
   AskAgentResponse,
@@ -22,6 +29,12 @@ import type {
   UpdateSecretsRequest,
 } from '../models/conversation';
 import type { ConfirmationPolicyBase } from '../types/base';
+import {
+  applyConversationTagPatch,
+  assertConversationTagPatchApplied,
+  type ConversationTagPatch,
+  validateConversationTagPatch,
+} from './conversation-tags';
 import type { AskUserAnswerEvent, ReactionEmoji, ReactionEvent } from '../events/types';
 import type {
   AgentServerBatchEventsResponse,
@@ -31,6 +44,8 @@ import type {
 export interface ConversationClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
   timeout?: number;
 }
 
@@ -69,6 +84,8 @@ export class ConversationClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       timeout: options.timeout || 60000,
     });
   }
@@ -129,7 +146,7 @@ export class ConversationClient {
   }
 
   async countConversations(
-    options: { status?: ConversationExecutionStatus } = {}
+    options: { status?: ConversationExecutionStatus; archived?: boolean } = {}
   ): Promise<number> {
     const response = await this.client.get<number>('/api/conversations/count', {
       params: options as Record<string, unknown>,
@@ -169,6 +186,22 @@ export class ConversationClient {
   async reprovisionRuntime(conversationId: string): Promise<ConversationRuntimeInfo> {
     const response = await this.client.post<ConversationRuntimeInfo>(
       `/api/conversations/${conversationId}/runtime/reprovision`,
+      {}
+    );
+    return response.data;
+  }
+
+  async archiveConversation(conversationId: string): Promise<ConversationInfo> {
+    const response = await this.client.post<ConversationInfo>(
+      `/api/conversations/${conversationId}/archive`,
+      {}
+    );
+    return response.data;
+  }
+
+  async unarchiveConversation(conversationId: string): Promise<ConversationInfo> {
+    const response = await this.client.post<ConversationInfo>(
+      `/api/conversations/${conversationId}/unarchive`,
       {}
     );
     return response.data;
@@ -254,8 +287,7 @@ export class ConversationClient {
   /**
    * Put the user's emoji reaction on a message, or take it off with
    * `removed: true`. Without `targetEventId` it goes on the agent's latest
-   * message. Does not run the agent. The server answers 409 while the
-   * `conversation_reactions` feature is off.
+   * message. Does not run the agent.
    */
   async react(
     conversationId: string,
@@ -497,6 +529,61 @@ export class ConversationClient {
     await this.client.post<Success>(`/api/conversations/${conversationId}/switch_llm`, { llm });
   }
 
+  async getModelRouter(conversationId: string): Promise<ModelRouterStatus> {
+    const response = await this.client.get<ModelRouterStatus>(
+      `/api/conversations/${conversationId}/model_router`
+    );
+    return response.data;
+  }
+
+  async addModelRouterRoute(
+    conversationId: string,
+    profileName: string,
+    routeName?: string,
+    baseRouteName = 'default'
+  ): Promise<ModelRouterStatus> {
+    const response = await this.client.post<ModelRouterStatus>(
+      `/api/conversations/${conversationId}/model_router/routes`,
+      { profile_name: profileName, route_name: routeName, base_route_name: baseRouteName }
+    );
+    return response.data;
+  }
+
+  async updateModelRouter(
+    conversationId: string,
+    selection: ModelRouterSelection
+  ): Promise<ModelRouterStatus> {
+    const response = await this.client.patch<ModelRouterStatus>(
+      `/api/conversations/${conversationId}/model_router`,
+      { selection }
+    );
+    return response.data;
+  }
+
+  async switchModelRouter(conversationId: string, routeName: string): Promise<ModelRouterStatus> {
+    return this.updateModelRouter(conversationId, {
+      mode: 'manual',
+      manual_route_name: routeName,
+    });
+  }
+
+  async resumeAutoModelRouting(conversationId: string): Promise<ModelRouterStatus> {
+    return this.updateModelRouter(conversationId, { mode: 'auto' });
+  }
+
+  /**
+   * Switch reasoning effort for a native or ACP conversation. Pass null to
+   * clear a native override; ACP requires a non-empty effort value.
+   */
+  async switchReasoningEffort(conversationId: string, effort: string | null): Promise<void> {
+    await this.client.post<Success>(
+      `/api/conversations/${conversationId}/switch_reasoning_effort`,
+      {
+        effort,
+      }
+    );
+  }
+
   /**
    * Switch the model of an ACP conversation (the ACP analog of
    * {@link switchLLM}). On a live session the server calls the wrapper's
@@ -514,6 +601,7 @@ export class ConversationClient {
    * Switch the reasoning effort of an ACP conversation. Live for a started
    * conversation; persisted and applied at session start otherwise. 400 when
    * the current model doesn't offer `effort`.
+   * @deprecated Use {@link switchReasoningEffort} on Agent Server v1.69.0 or newer.
    */
   async switchAcpEffort(conversationId: string, effort: string): Promise<void> {
     await this.client.post<Success>(`/api/conversations/${conversationId}/switch_acp_effort`, {
@@ -536,6 +624,28 @@ export class ConversationClient {
   ): Promise<TConversation> {
     await this.client.patch<Success>(`/api/conversations/${conversationId}`, update);
     return this.getConversation<TConversation>(conversationId);
+  }
+
+  /**
+   * Set (string) or delete (`null`) some tags and resolve with the
+   * conversation as read back; other tags are kept. The server's `PATCH`
+   * replaces all tags, so this reads them, merges `patch` and writes the
+   * result. That is not atomic: another client's edit made in between is lost.
+   * Rejects with `ConversationTagsNotAppliedError` when the read-back does not
+   * show an edit, such as a server-owned Projects tag.
+   */
+  async updateConversationTags(
+    conversationId: string,
+    patch: ConversationTagPatch
+  ): Promise<ConversationInfo> {
+    validateConversationTagPatch(patch);
+    const current = await this.getConversation(conversationId);
+    if (Object.keys(patch).length === 0) return current;
+    const updated = await this.updateConversation(conversationId, {
+      tags: applyConversationTagPatch(current.tags ?? {}, patch),
+    });
+    assertConversationTagPatchApplied(patch, updated.tags ?? {});
+    return updated;
   }
 
   close(): void {

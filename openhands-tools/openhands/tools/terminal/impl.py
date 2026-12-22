@@ -54,10 +54,18 @@ _TMUX_POOL_RECOVERY_MESSAGE = (
 _TMUX_RECOVERABLE_ERROR_MARKERS = (
     "no server running",
     "server exited unexpectedly",
+    # The server is still alive but has no sessions left (the persistent shell
+    # exited and took the session with it before the server noticed). tmux
+    # cannot resolve the pane target, so it reports "no current target".
+    "no current target",
     "can't find session",
     "can't find pane",
     "could not find window_id",
     "could not find pane_id",
+    # tmux reports this when a command's target pane is already gone and
+    # the server has no current session/window/pane context to fall back
+    # to (e.g. a server that briefly outlives its last session).
+    "no current target",
 )
 
 logger = get_logger(__name__)
@@ -108,7 +116,9 @@ class TerminalExecutor(ToolExecutor[TerminalAction, TerminalObservation]):
         self._working_dir = working_dir
         self._username = username
         self._no_change_timeout_seconds = no_change_timeout_seconds
-        self._terminal_type = terminal_type
+        self._terminal_type: Literal["tmux", "subprocess", "powershell"] | None = (
+            terminal_type
+        )
         self._env = normalize_terminal_env(env)
         self._max_panes = max_panes
         self.full_output_save_dir: str | None = full_output_save_dir
@@ -433,7 +443,7 @@ class TerminalExecutor(ToolExecutor[TerminalAction, TerminalObservation]):
             work_dir=original_work_dir,
             username=original_username,
             no_change_timeout_seconds=original_no_change_timeout,
-            terminal_type=None,
+            terminal_type=self._terminal_type,
             shell_path=self.shell_path,
             env=self._env,
             max_observation_wait_seconds=self._max_observation_wait_seconds,
