@@ -1363,3 +1363,59 @@ def test_condensation_budget_and_hard_reset_retry_scale_from_condensation_text(
     assert captured_lengths[1] < captured_lengths[0]
     # 0.8 * ~2035 is ~1628, well above the 500-char display preview cap.
     assert captured_lengths[1] > 1200
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_hard_reset_retry_cap_ignores_preserved_system_prompt(
+    mock_llm: LLM, asynchronous: bool
+) -> None:
+    """Hard reset retry cap is sized from forgotten_events, not the preserved prompt."""
+    condenser = LLMSummarizingCondenser(
+        llm=mock_llm,
+        max_size=10,
+        keep_first=2,
+        hard_context_reset_context_scaling=0.8,
+    )
+
+    events: list[Event] = [
+        _system_prompt_event("S" * 2000),
+        *[message_event("u" * 160) for _ in range(40)],
+    ]
+    view = View.from_events(events)
+
+    ok_response = (
+        cast(Any, mock_llm).agenerate.return_value
+        if asynchronous
+        else cast(Any, mock_llm).generate.return_value
+    )
+    captured_lengths: list[int] = []
+
+    def bounded_generate(
+        *, messages: list[Message], store: bool = False
+    ) -> LLMResponse:
+        del store
+        first = messages[1].content[0]
+        assert isinstance(first, TextContent)
+        captured_lengths.append(len(first.text))
+        if len(first.text) > 7500:
+            raise RuntimeError("context length exceeded")
+        return ok_response
+
+    if asynchronous:
+        cast(Any, mock_llm).agenerate.side_effect = bounded_generate
+        result = await condenser.ahard_context_reset(view)
+    else:
+        cast(Any, mock_llm).generate.side_effect = bounded_generate
+        result = condenser.hard_context_reset(view)
+
+    assert isinstance(result, Condensation)
+    assert len(captured_lengths) == 2
+    assert captured_lengths[1] < captured_lengths[0]
+    assert _applied_messages(result, view)[0].role == "system"
+
+    # Empty forgotten_events slice returns None without invoking the summarizer.
+    only_system = View.from_events([_system_prompt_event("S" * 100)])
+    if asynchronous:
+        assert await condenser.ahard_context_reset(only_system) is None
+    else:
+        assert condenser.hard_context_reset(only_system) is None

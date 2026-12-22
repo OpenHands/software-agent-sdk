@@ -391,6 +391,8 @@ class LLMSummarizingCondenser(RollingCondenser):
         system_idx = _leading_system_prompt_index(view.events)
         preserve = (system_idx + 1) if system_idx is not None else 0
         forgotten_events = view.events[preserve:]
+        if not forgotten_events:
+            return None
         summary_offset = preserve
 
         max_event_str_length: int | None = None
@@ -408,7 +410,7 @@ class LLMSummarizingCondenser(RollingCondenser):
                 # event string length.
                 if max_event_str_length is None:
                     max_event_str_length = max(
-                        len(event.to_condensation_text()) for event in view.events
+                        len(event.to_condensation_text()) for event in forgotten_events
                     )
 
                 # Since the summarization failed, reduce the max_event_str_length by 20%
@@ -546,6 +548,8 @@ class LLMSummarizingCondenser(RollingCondenser):
         system_idx = _leading_system_prompt_index(view.events)
         preserve = (system_idx + 1) if system_idx is not None else 0
         forgotten_events = view.events[preserve:]
+        if not forgotten_events:
+            return None
         summary_offset = preserve
 
         max_event_str_length: int | None = None
@@ -561,7 +565,7 @@ class LLMSummarizingCondenser(RollingCondenser):
             except Exception as e:
                 if max_event_str_length is None:
                     max_event_str_length = max(
-                        len(ev.to_condensation_text()) for ev in view.events
+                        len(ev.to_condensation_text()) for ev in forgotten_events
                     )
                 assert max_event_str_length is not None
                 max_event_str_length = int(
