@@ -147,7 +147,10 @@ def test_profile_round_trip_preserves_fallback_strategy(
     profile_store.save("primary", llm)
 
     raw = json.loads((profile_store.base_dir / "primary.json").read_text())
-    assert raw["fallback_strategy"] == {"fallback_llms": ["backup", "local"]}
+    assert raw["fallback_strategy"] == {
+        "fallback_llms": ["backup", "local"],
+        "mode": "retry_primary",
+    }
 
     loaded = profile_store.load("primary")
     assert loaded.fallback_strategy is not None

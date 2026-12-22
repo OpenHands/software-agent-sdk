@@ -6218,7 +6218,10 @@ export type FailureKind =
  *
  * When the primary LLM fails with a retryable transient error (after retries),
  * this strategy tries alternate LLMs loaded from LLMProfileStore profiles.
- * Fallback is per-call: each new request starts with the primary model.
+ * By default fallback is per-call: each new request starts with the primary.
+ * With ``mode="sticky_session"`` the first successful fallback is pinned for
+ * the rest of the conversation/session owned by the caller's
+ * ``FallbackSessionState``.
  */
 export type FallbackStrategy = {
   /**
@@ -6227,6 +6230,12 @@ export type FallbackStrategy = {
    * Ordered list of LLM profile names to try on retryable transient failure.
    */
   fallback_llms: Array<string>;
+  /**
+   * Mode
+   *
+   * Fallback persistence policy. 'retry_primary' tries the primary on each call; 'sticky_session' pins the first successful fallback for the rest of the conversation/session.
+   */
+  mode?: 'retry_primary' | 'sticky_session';
   /**
    * Profile Store Dir
    *
@@ -9149,6 +9158,12 @@ export type LlmFallbackEvent = {
    * Parent event id in the conversation tree. None for the root, or for legacy events predating the tree (see EventLog's effective-parent rule). Events sharing a parent_id are sibling branches.
    */
   parent_id?: string | null;
+  /**
+   * Pinned For Session
+   *
+   * True when this successful fallback is pinned as the active model for the rest of the conversation session.
+   */
+  pinned_for_session?: boolean;
   /**
    * Primary Error Type
    *

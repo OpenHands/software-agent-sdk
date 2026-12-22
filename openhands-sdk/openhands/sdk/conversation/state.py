@@ -291,6 +291,15 @@ class ConversationState(OpenHandsModel):
         "up to 256 characters.",
     )
 
+    # Active sticky fallback profiles keyed by LLM usage id.
+    fallback_pins: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Fallback profile names pinned for the rest of this conversation, "
+            "keyed by LLM usage id."
+        ),
+    )
+
     # Agent-specific runtime state (simple dict for flexibility)
     agent_state: dict[str, Any] = Field(
         default_factory=dict,

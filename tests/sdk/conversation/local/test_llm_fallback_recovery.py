@@ -118,6 +118,55 @@ def test_conversation_continues_on_profile_fallback(mock_comp, tmp_path):
 
 
 @patch("openhands.sdk.llm.llm.litellm_completion")
+def test_conversation_sticky_fallback_pins_for_session(mock_comp, tmp_path):
+    """A successful sticky fallback is reused for subsequent turns."""
+    store = LLMProfileStore(base_dir=tmp_path / "profiles")
+    store.save("backup", _llm("gpt-4o-mini"), include_secrets=True)
+    store.save(
+        "primary",
+        _llm(
+            "gpt-4o",
+            fallback_strategy=FallbackStrategy(
+                fallback_llms=["backup"], mode="sticky_session"
+            ),
+        ),
+        include_secrets=True,
+    )
+    primary = store.load("primary")
+    attempts: list[str] = []
+
+    def side_effect(**kwargs):
+        model = kwargs["model"]
+        attempts.append(model)
+        if model == "gpt-4o":
+            raise APIConnectionError(
+                message="primary down", llm_provider="openai", model=model
+            )
+        return _response("fallback reply", model=model)
+
+    mock_comp.side_effect = side_effect
+    conversation = _make_conversation(tmp_path, primary)
+    try:
+        conversation.send_message("hello")
+        conversation.run()
+        conversation.send_message("again")
+        conversation.run()
+        events = list(conversation.state.events)
+        pins = dict(conversation.state.fallback_pins)
+    finally:
+        conversation.close()
+
+    assert attempts == ["gpt-4o", "gpt-4o-mini", "gpt-4o-mini"]
+    fallback_events = [event for event in events if isinstance(event, LLMFallbackEvent)]
+    assert len(fallback_events) == 1
+    assert fallback_events[0].outcome == "succeeded"
+    assert fallback_events[0].pinned_for_session is True
+    assert fallback_events[0].fallback_profile == "backup"
+    assert pins.get("test-llm") == "backup"
+    assert _assistant_texts(events).count("fallback reply") == 2
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
 def test_conversation_fallback_exhaustion_is_observable_and_retryable(
     mock_comp, tmp_path, caplog
 ):

@@ -17,6 +17,7 @@ from openhands.sdk.logger import get_logger
 
 
 if TYPE_CHECKING:
+    from openhands.sdk.llm.fallback_strategy import FallbackSessionState
     from openhands.sdk.llm.llm_profile_store import LLMProfileStore
     from openhands.sdk.llm.llm_session import LLMSession
     from openhands.sdk.llm.utils.litellm_provider import LLMProvider
@@ -61,6 +62,11 @@ class LLMCallContext:
     event_callback: Callable[[Any], None] | None = field(
         default=None, compare=False, repr=False
     )
+    # Conversation-owned sticky fallback pins, shared across LLM calls in this
+    # conversation so a successful fallback remains active for the session.
+    fallback_state: FallbackSessionState | None = field(
+        default=None, compare=False, repr=False
+    )
 
     root_session_id: str | None = None
     tags: tuple[tuple[str, str], ...] = field(default=(), repr=False)
@@ -91,6 +97,7 @@ class LLMCallContext:
             cipher=cipher if cipher is not None else self.cipher,
             profile_store=self.profile_store,
             event_callback=None,
+            fallback_state=None,
         )
 
 

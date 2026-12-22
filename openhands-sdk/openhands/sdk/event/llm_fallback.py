@@ -60,6 +60,13 @@ class LLMFallbackEvent(Event):
         default=None,
         description="Fallback exception class name, or primary error on exhaustion",
     )
+    pinned_for_session: bool = Field(
+        default=False,
+        description=(
+            "True when this successful fallback is pinned as the active model "
+            "for the rest of the conversation session."
+        ),
+    )
 
     @property
     def visualize(self) -> Text:
@@ -76,6 +83,8 @@ class LLMFallbackEvent(Event):
                 content.append(f" ({self.fallback_provider})")
         if self.fallback_profile:
             content.append(f"\nProfile: {self.fallback_profile}")
+        if self.pinned_for_session:
+            content.append("\nPinned for this session")
         if self.error_type:
             content.append(f"\nError: {self.error_type}")
         return content

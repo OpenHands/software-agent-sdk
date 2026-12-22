@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import threading
 import weakref
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from litellm.exceptions import (
     APIConnectionError,
@@ -90,12 +90,50 @@ _NON_FALLBACK_EXCEPTIONS: Final[tuple[type[Exception], ...]] = (
 )
 
 
+FallbackMode = Literal["retry_primary", "sticky_session"]
+
+
+class FallbackSessionState:
+    """Per-conversation fallback pins for sticky fallback sessions.
+
+    Shared by a conversation's LLM calls through ``LLMCallContext``. It is
+    mutable runtime state, so it must never live on a shared ``LLM`` or
+    ``FallbackStrategy`` instance.
+    """
+
+    def __init__(self, pins: Mapping[str, str] | None = None) -> None:
+        self._lock = threading.Lock()
+        self._pins: dict[str, str] = dict(pins or {})
+
+    def pinned_profile(self, usage_id: str) -> str | None:
+        with self._lock:
+            return self._pins.get(usage_id)
+
+    def pin(self, usage_id: str, profile_name: str) -> None:
+        with self._lock:
+            self._pins[usage_id] = profile_name
+
+    def clear(self, usage_id: str | None = None) -> None:
+        with self._lock:
+            if usage_id is None:
+                self._pins.clear()
+            else:
+                self._pins.pop(usage_id, None)
+
+    def snapshot(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._pins)
+
+
 class FallbackStrategy(BaseModel):
     """Encapsulates fallback behavior for LLM calls.
 
     When the primary LLM fails with a retryable transient error (after retries),
     this strategy tries alternate LLMs loaded from LLMProfileStore profiles.
-    Fallback is per-call: each new request starts with the primary model.
+    By default fallback is per-call: each new request starts with the primary.
+    With ``mode="sticky_session"`` the first successful fallback is pinned for
+    the rest of the conversation/session owned by the caller's
+    ``FallbackSessionState``.
     """
 
     fallback_llms: list[str] = Field(
@@ -108,6 +146,15 @@ class FallbackStrategy(BaseModel):
         description="Path to directory containing profiles. "
         "If not specified, uses the profile store the LLM was loaded from, "
         "or `.openhands/profiles`.",
+    )
+
+    mode: FallbackMode = Field(
+        default="retry_primary",
+        description=(
+            "Fallback persistence policy. 'retry_primary' tries the primary on "
+            "each call; 'sticky_session' pins the first successful fallback for "
+            "the rest of the conversation/session."
+        ),
     )
 
     # Private: lazily resolved LLM instances, per cipher they were decrypted
@@ -139,6 +186,39 @@ class FallbackStrategy(BaseModel):
             or is_transient_http_error(error)
         )
 
+    def prepare_fallback(self, fallback: LLM, primary: LLM | None = None) -> LLM:
+        """Build the fallback invocation copy for a primary call."""
+        prepared = fallback.model_copy(
+            update={
+                "usage_id": primary.usage_id
+                if primary is not None
+                else fallback.usage_id,
+                "fallback_strategy": None,
+            }
+        )
+        if primary is not None:
+            prepared._session = primary.session
+            prepared._registry_session = primary._registered_session()
+        return prepared
+
+    def fallback_for_profile(
+        self,
+        profile_name: str,
+        *,
+        cipher: Cipher | None = None,
+        profile_store: LLMProfileStore | None = None,
+    ) -> LLM | None:
+        """Resolve one named fallback profile (cached when already loaded)."""
+        if profile_name not in self.fallback_llms:
+            return None
+        for name, fallback in zip(
+            self.fallback_llms,
+            self._iter_fallbacks(cipher, profile_store=profile_store),
+        ):
+            if name == profile_name:
+                return fallback
+        return None
+
     def try_fallback(
         self,
         primary_model: str,
@@ -150,6 +230,8 @@ class FallbackStrategy(BaseModel):
         cipher: Cipher | None = None,
         profile_store: LLMProfileStore | None = None,
         on_event: Callable[[Any], None] | None = None,
+        session_state: FallbackSessionState | None = None,
+        start_index: int = 0,
     ) -> LLMResponse | None:
         """Try fallback models in the caller's role and session.
 
@@ -165,6 +247,10 @@ class FallbackStrategy(BaseModel):
                 when the strategy does not pin ``profile_store_dir``.
             on_event: Optional callback receiving ``LLMFallbackEvent`` objects
                 describing each attempt and final exhaustion.
+            session_state: Optional conversation-owned fallback pin state used
+                by ``sticky_session`` mode.
+            start_index: First fallback index to try. Used when continuing a
+                sticky fallback chain after the pinned profile fails.
 
         Returns:
             LLMResponse from the first successful fallback, or None if all fail.
@@ -179,6 +265,8 @@ class FallbackStrategy(BaseModel):
         for i, fb in enumerate(
             self._iter_fallbacks(cipher, profile_store=profile_store)
         ):
+            if i < start_index:
+                continue
             tried += 1
             remaining = total - i - 1
             fb_provider = fb._infer_litellm_provider()
@@ -197,20 +285,10 @@ class FallbackStrategy(BaseModel):
                 remaining,
             )
             try:
-                fallback = fb.model_copy(
-                    update={
-                        "usage_id": primary.usage_id
-                        if primary is not None
-                        else fb.usage_id,
-                        "fallback_strategy": None,
-                    }
-                )
+                fallback = self.prepare_fallback(fb, primary)
                 metrics_before = (
                     fallback.metrics.deep_copy() if primary is None else None
                 )
-                if primary is not None:
-                    fallback._session = primary.session
-                    fallback._registry_session = primary._registered_session()
                 result = call_fn(fallback)
                 if metrics_before is not None:
                     primary_metrics.merge(fallback.metrics.diff(metrics_before))
@@ -221,6 +299,14 @@ class FallbackStrategy(BaseModel):
                     fb.model,
                     fb_provider or "unknown",
                 )
+                pinned_for_session = False
+                if (
+                    self.mode == "sticky_session"
+                    and session_state is not None
+                    and profile_name
+                ):
+                    session_state.pin(usage_id, profile_name)
+                    pinned_for_session = True
                 _emit_fallback_event(
                     on_event,
                     usage_id=usage_id,
@@ -234,6 +320,7 @@ class FallbackStrategy(BaseModel):
                     outcome="succeeded",
                     primary_error_type=primary_error_type,
                     error_type=None,
+                    pinned_for_session=pinned_for_session,
                 )
                 return result
             except Exception as fb_error:
