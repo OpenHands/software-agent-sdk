@@ -21,7 +21,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -32,7 +31,6 @@ from openhands.sdk import LLM, Agent, Conversation, Message, TextContent
 from openhands.sdk.conversation import RemoteConversation
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.exceptions import ConversationRunError
-from openhands.sdk.conversation.impl import remote_conversation as remote_module
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -715,8 +713,9 @@ def _agent() -> Agent:
 
 
 @pytest.mark.parametrize("explicit_response", [False, True])
+@pytest.mark.timeout(30)
 def test_remote_run_returns_pending_actions_without_websocket(
-    server, scripted_llm, monkeypatch, explicit_response
+    server, scripted_llm, explicit_response
 ):
     workspace = RemoteWorkspace(
         host=server["host"], working_dir=str(server["workspace_path"])
@@ -728,26 +727,28 @@ def test_remote_run_returns_pending_actions_without_websocket(
         conversation.set_confirmation_policy(AlwaysConfirm())
         assert conversation._ws_client is not None
         conversation._ws_client.stop()
-        monkeypatch.setattr(
-            remote_module,
-            "time",
-            SimpleNamespace(monotonic=lambda: time.monotonic() * 20),
-        )
         conversation.send_message("Echo twice")
         try:
-            conversation.run(poll_interval=0.1, timeout=100)
+            conversation.run(timeout=10)
         except ConversationRunError as exc:
             state = conversation.state.refresh_from_server()
             pytest.fail(f"{exc}. Server status: {state['execution_status']}")
         events = conversation.state.events
         assert conversation.state.execution_status.value == "waiting_for_confirmation"
+        assert conversation.state.model_dump()["run_active"] is False
         assert [e.tool_call_id for e in events if isinstance(e, ActionEvent)] == [
             "first"
         ]
         assert not any(isinstance(event, ObservationEvent) for event in events)
 
-        conversation.run(poll_interval=0.1, timeout=100)
+        started = time.monotonic()
+        if explicit_response:
+            conversation.respond_to_confirmation(True)
+        else:
+            conversation.run(timeout=10)
+        assert time.monotonic() - started < 10
         assert conversation.state.execution_status.value == "waiting_for_confirmation"
+        assert conversation.state.model_dump()["run_active"] is False
         assert [e.tool_call_id for e in events if isinstance(e, ObservationEvent)] == [
             "first"
         ]
@@ -763,8 +764,9 @@ def test_remote_run_returns_pending_actions_without_websocket(
 
 
 @pytest.mark.parametrize("explicit_approval", [False, True])
+@pytest.mark.timeout(30)
 def test_approval_run_waits_past_previous_confirmation_snapshot(
-    server, scripted_llm, monkeypatch, explicit_approval
+    server, scripted_llm, explicit_approval
 ):
     workspace = RemoteWorkspace(
         host=server["host"], working_dir=str(server["workspace_path"])
@@ -796,19 +798,14 @@ def test_approval_run_waits_past_previous_confirmation_snapshot(
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         conversation.set_confirmation_policy(AlwaysConfirm())
-        monkeypatch.setattr(
-            remote_module,
-            "time",
-            SimpleNamespace(monotonic=lambda: time.monotonic() * 20),
-        )
         conversation.send_message("Echo slowly")
         try:
-            conversation.run(poll_interval=0.1, timeout=100)
+            conversation.run(poll_interval=0.1, timeout=10)
             assert snapshot_held.wait(timeout=5)
             if explicit_approval:
                 approval = pool.submit(conversation.respond_to_confirmation, True)
             else:
-                approval = pool.submit(conversation.run, poll_interval=0.1, timeout=200)
+                approval = pool.submit(conversation.run, poll_interval=0.1, timeout=10)
             assert TOOL_ENTERED.wait(timeout=5)
             assert conversation._run_armed.wait(timeout=5)
             deliver_snapshot.set()

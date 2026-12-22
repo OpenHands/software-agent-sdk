@@ -1857,6 +1857,41 @@ class TestRemoteConversation:
             expected += 10  # Final snapshot refresh.
         assert elapsed == expected
 
+    @pytest.mark.parametrize("run_active", [False, True, None])
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_remote_confirmation_wait_respects_server_activity(
+        self, mock_ws_client, run_active
+    ):
+        conversation_id = str(uuid.uuid4())
+        client = self.setup_mock_client(conversation_id)
+        conversation = RemoteConversation(agent=self.agent, workspace=self.workspace)
+        deliver = mock_ws_client.call_args.kwargs["callback"]
+        original_request = client.request.side_effect
+        elapsed = 0
+
+        def request(method, url, **kwargs):
+            nonlocal elapsed
+            response = original_request(method, url, **kwargs)
+            if method == "GET" and url == f"/api/conversations/{conversation_id}":
+                elapsed += 10
+                response.json.return_value.update(
+                    execution_status="waiting_for_confirmation",
+                    run_active=run_active if elapsed < 60 else False,
+                )
+                if run_active is True and elapsed == 10:
+                    deliver(self.full_state_event("waiting_for_confirmation"))
+            return response
+
+        client.request.side_effect = request
+        with patch.object(remote_module, "time", Mock(monotonic=lambda: elapsed)):
+            conversation.run(poll_interval=0.01, timeout=100)
+
+        expected = 60 if run_active is True else (40 if run_active is None else 10)
+        assert elapsed == expected
+        assert conversation.state.execution_status.value == "waiting_for_confirmation"
+
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
     )
@@ -1880,6 +1915,12 @@ class TestRemoteConversation:
             elif method == "GET" and url == f"/api/conversations/{conversation_id}":
                 if approval_started:
                     elapsed += 10
+                    if elapsed == 10:
+                        deliver(
+                            self.full_state_event(
+                                "waiting_for_confirmation", leaf_event_id=decision.id
+                            )
+                        )
                     if elapsed >= 60:
                         deliver(self.full_state_event("finished"))
                         return response
@@ -1901,14 +1942,20 @@ class TestRemoteConversation:
         assert conversation.state.execution_status.value == "finished"
 
     @pytest.mark.parametrize(
-        ("approval_running", "missing_wait_update"),
-        [(False, False), (True, False), (False, True)],
+        ("response_status", "approval_running", "missing_wait_update"),
+        [
+            (409, False, False),
+            (409, True, False),
+            (409, False, True),
+            (200, False, False),
+            (200, True, False),
+        ],
     )
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
     )
-    def test_remote_run_already_running_confirmation_fallback(
-        self, mock_ws_client, approval_running, missing_wait_update
+    def test_remote_legacy_confirmation_fallback(
+        self, mock_ws_client, response_status, approval_running, missing_wait_update
     ):
         conversation_id = str(uuid.uuid4())
         client = self.setup_mock_client(conversation_id)
@@ -1946,7 +1993,7 @@ class TestRemoteConversation:
             response = original_request(method, url, **kwargs)
             if method == "POST" and url.endswith("/run"):
                 run_started = True
-                response.status_code = 409
+                response.status_code = response_status
             elif method == "GET" and url == f"/api/conversations/{conversation_id}":
                 if run_started:
                     elapsed += 10

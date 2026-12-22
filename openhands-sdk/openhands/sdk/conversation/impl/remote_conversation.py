@@ -1498,30 +1498,11 @@ class RemoteConversation(BaseConversation):
         self._drain_terminal_status_queue()
         run_start_event_count = len(self._state.events)
         start_info = self._state.model_dump().copy() if blocking else {}
-        if blocking and (
-            body is not None
-            or start_info.get("execution_status")
-            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
-            or (start_info.get("confirmation_policy") or {}).get("kind")
-            not in (None, "NeverConfirm")
-        ):
-            try:
-                start_info = self._poll_conversation_info()
-            except httpx.HTTPError as exc:
-                self._handle_poll_exception(exc)
         started_waiting = (
             start_info.get("execution_status")
             == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
         )
         start_leaf_id = start_info.get("leaf_event_id")
-        wait_snapshot_seen = started_waiting and any(
-            isinstance(event, ConversationStateUpdateEvent)
-            and event.key == FULL_STATE_KEY
-            and event.value.get("execution_status")
-            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
-            and event.value.get("leaf_event_id") == start_leaf_id
-            for event in reversed(self._state.events)
-        )
 
         try:
             resp = _send_request(
@@ -1553,7 +1534,6 @@ class RemoteConversation(BaseConversation):
                     run_start_event_count,
                     started_waiting=started_waiting,
                     start_leaf_id=start_leaf_id,
-                    wait_snapshot_seen=wait_snapshot_seen,
                 )
             finally:
                 self._run_armed.clear()
@@ -1566,7 +1546,6 @@ class RemoteConversation(BaseConversation):
         *,
         started_waiting: bool,
         start_leaf_id: str | None,
-        wait_snapshot_seen: bool,
     ) -> None:
         """Wait for the conversation run to complete.
 
@@ -1577,8 +1556,8 @@ class RemoteConversation(BaseConversation):
 
         As a fallback, it also polls the server periodically. If the WebSocket
         is delayed or disconnected, polling still surfaces ERROR/STUCK promptly.
-        Sustained FINISHED or newly reached confirmation waits can also complete
-        the run when the post-run snapshot is missing.
+        A settled confirmation wait can complete from REST; older servers
+        without run activity information use the sustained-status fallback.
 
         Args:
             poll_interval: Time in seconds between status polls (fallback).
@@ -1666,6 +1645,13 @@ class RemoteConversation(BaseConversation):
                 self._handle_conversation_status(status, since)
 
                 waiting = status == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+                run_active = info.get("run_active")
+                if waiting and run_active is False:
+                    self._state._replace_snapshot(info)
+                    self._state.events.reconcile()
+                    return
+
+                legacy_wait = waiting and run_active is None
                 leaf_id = info.get("leaf_event_id")
                 new_wait = not started_waiting or (
                     start_leaf_id is not None
@@ -1673,8 +1659,8 @@ class RemoteConversation(BaseConversation):
                     and leaf_id != start_leaf_id
                 )
                 if (
-                    waiting
-                    and (new_wait or wait_snapshot_seen)
+                    legacy_wait
+                    and new_wait
                     and ws_status == status
                     and ws_leaf_id == leaf_id
                     and self._reconcile_confirmation_wait(leaf_id, from_ws=True)
@@ -1682,9 +1668,8 @@ class RemoteConversation(BaseConversation):
                     self._state._replace_snapshot(info)
                     return
 
-                # The previous WAITING snapshot can persist while an approval runs.
-                if (status and ConversationExecutionStatus(status).is_terminal()) or (
-                    waiting and (new_wait or start_leaf_id is None or leaf_id is None)
+                if status and (
+                    legacy_wait or ConversationExecutionStatus(status).is_terminal()
                 ):
                     now = time.monotonic()
                     terminal = (status, leaf_id if waiting else None)
@@ -1739,7 +1724,7 @@ class RemoteConversation(BaseConversation):
         saw_status = False
         for event in reversed(events):
             if event.id == leaf_id:
-                return from_ws or not isinstance(event, ConfirmationDecisionEvent)
+                return not isinstance(event, ConfirmationDecisionEvent)
             if (
                 not saw_status
                 and isinstance(event, ConversationStateUpdateEvent)
