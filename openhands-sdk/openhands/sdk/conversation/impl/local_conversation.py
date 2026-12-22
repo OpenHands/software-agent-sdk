@@ -3044,7 +3044,6 @@ class LocalConversation(BaseConversation):
                             break
                         if self._pause_requests != pause_requests_at_call:
                             break
-                        _require_confirmation_off(self._state)
 
                     # Handle stop hooks on FINISHED
                     if (

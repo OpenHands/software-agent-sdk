@@ -36,7 +36,6 @@ from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
 from openhands.sdk.event import (
     Event,
     HookExecutionEvent,
-    MessageEvent,
     ReactionEvent,
 )
 from openhands.sdk.event.ask_user import find_pending_ask_back
@@ -51,7 +50,7 @@ from openhands.sdk.trajectory.capture import bind_capture
 type _Evaluate = Callable[[GoalContext], _Decision]
 
 
-def _material_events(events: Iterable[Event]) -> Iterable[Event]:
+def _revision(events: Iterable[Event]) -> str | None:
     for event in events:
         if not isinstance(
             event,
@@ -63,22 +62,8 @@ def _material_events(events: Iterable[Event]) -> Iterable[Event]:
                 ConversationErrorEvent,
             ),
         ):
-            yield event
-
-
-def _revision(events: Iterable[Event]) -> str | None:
-    return next((e.id for e in _material_events(events)), None)
-
-
-def _only_new_messages(events: Iterable[Event], checked: str | None) -> bool:
-    appended = False
-    for event in _material_events(events):
-        if event.id == checked:
-            return appended
-        if not isinstance(event, MessageEvent) or event.source != "user":
-            return False
-        appended = True
-    return False
+            return event.id
+    return None
 
 
 def _ask(events: Iterable[Event]) -> GoalAsked | None:
@@ -116,7 +101,7 @@ def _run_local_goal(
 ) -> GoalResult:
     state = conversation.state
     message = objective
-    revision: tuple[str | None, int, Execution] | None = None
+    revision: tuple[str | None, int, int, Execution] | None = None
     iterations = 0
     for round in range(1, max_followups + 2):
         with state:
@@ -127,6 +112,7 @@ def _run_local_goal(
             if revision is not None and revision != (
                 _revision(state.walk_back()),
                 conversation._pause_requests,
+                conversation._navigation_count,
                 state.execution_status,
             ):
                 return GoalResult("interrupted", iterations, "new_input")
@@ -160,6 +146,7 @@ def _run_local_goal(
                 revision = (
                     _revision(state.walk_back()),
                     pauses,
+                    navigation,
                     state.execution_status,
                 )
             elif conversation._budget_exceeded_detail():
@@ -174,25 +161,8 @@ def _run_local_goal(
             decision = evaluate(GoalContext(conversation, reason, round, remaining))
         iterations += 1
         result = _resolve(decision, round, remaining)
-        with state:
-            _require_confirmation_off(state)
-            if conversation._pause_requests != pauses:
-                return GoalResult("interrupted", iterations, "paused")
-            if revision != (
-                _revision(state.walk_back()),
-                pauses,
-                state.execution_status,
-            ):
-                if (
-                    result is not None
-                    and result.status == "complete"
-                    and navigation == conversation._navigation_count
-                    and _only_new_messages(state.walk_back(), revision[0])
-                ):
-                    return result
-                return GoalResult("interrupted", iterations, "new_input")
-            if result is not None:
-                return result
+        if result is not None:
+            return result
         assert isinstance(decision, Continue)
         message = decision.feedback
     raise AssertionError("Goal exhausted its attempts without a decision")
@@ -269,29 +239,19 @@ def _run_remote_judge(
             raise RuntimeError(f"Goal interrupted: {status.value}")
         with bind_capture(conversation):
             step = controller.on_run_finished(events)
-        current = _require_confirmation_off(conversation.state)
-        if current and (
-            current["execution_status"] != status.value
-            or current.get("leaf_event_id") != (info or {}).get("leaf_event_id")
-        ):
-            updated = _settled_remote_branch(conversation, current)
-            checked = _revision(reversed(events))
-            if (
-                isinstance(step, GoalDone)
-                and step.outcome.status == "complete"
-                and current["execution_status"] in (Execution.IDLE, status)
-                and _only_new_messages(reversed(updated), checked)
-            ):
-                return step.outcome
-            if (
-                current["execution_status"] != status.value
-                or _revision(reversed(updated)) != checked
-            ):
-                raise RuntimeError("Goal interrupted: new_input")
         if isinstance(step, GoalDone):
             return step.outcome
         if isinstance(step, GoalAsked):
             return step
+        current = _require_confirmation_off(conversation.state)
+        if current and current["execution_status"] != status.value:
+            raise RuntimeError("Goal interrupted: new_input")
+        if current and current.get("leaf_event_id") != (info or {}).get(
+            "leaf_event_id"
+        ):
+            updated = _settled_remote_branch(conversation, current)
+            if _revision(reversed(updated)) != _revision(reversed(events)):
+                raise RuntimeError("Goal interrupted: new_input")
         if _remote_budget_exhausted(current):
             return GoalOutcome(
                 status="capped", iterations=controller.iteration, verdict=step.verdict

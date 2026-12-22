@@ -4607,9 +4607,12 @@ def test_runtime_added_mcp_tools_keep_their_names_after_server_restart(
     ] == [("docs_fetch", False), ("docs_fetch", False)]
 
 
-@pytest.mark.parametrize("done", [True, False])
+@pytest.mark.parametrize(
+    ("done", "limit", "expected"),
+    [(True, 2, "complete"), (False, 1, "capped"), (False, 2, "interrupted")],
+)
 def test_remote_judge_does_not_correct_over_new_input(
-    server_env, patched_llm, monkeypatch, done
+    server_env, patched_llm, monkeypatch, done, limit, expected
 ):
     from openhands.sdk.conversation.goal import GoalOutcome, controller
 
@@ -4636,11 +4639,11 @@ def test_remote_judge_does_not_correct_over_new_input(
             return audit(*args, **kwargs)
 
         monkeypatch.setattr(controller, "judge_goal", interject)
-        if done:
-            outcome = run_goal(conversation, "build x", judge)
-            assert isinstance(outcome, GoalOutcome) and outcome.status == "complete"
-        else:
+        if expected == "interrupted":
             with pytest.raises(RuntimeError, match="new_input"):
-                run_goal(conversation, "build x", judge)
+                run_goal(conversation, "build x", judge, max_iterations=limit)
+        else:
+            outcome = run_goal(conversation, "build x", judge, max_iterations=limit)
+            assert isinstance(outcome, GoalOutcome) and outcome.status == expected
         assert judge.call_count == 1
         assert conversation.state.execution_status.value == "idle"

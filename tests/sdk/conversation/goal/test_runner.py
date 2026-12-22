@@ -12,6 +12,7 @@ from openhands.sdk.conversation.goal import (
     Complete,
     Continue,
     GoalOutcome,
+    GoalResult,
     Stop,
     run_goal,
 )
@@ -20,6 +21,7 @@ from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.event import ActionEvent, HookExecutionEvent, MessageEvent
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.llm import Message, MessageToolCall, TextContent, content_to_str
+from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool.builtins.finish import FinishAction
 from tests.command_utils import python_command
@@ -248,44 +250,54 @@ def test_callable_followup_limit():
 
 
 @pytest.mark.parametrize(
-    "decision,status", [(Complete("ok"), "complete"), (Stop("review", "ok"), "stopped")]
+    "activity", ["message", "pause", "branch", "reaction", "confirmation"]
 )
-def test_callable_terminal_decision(decision, status):
-    conversation = _conversation("done")
-    result = run_goal(conversation, "build x", evaluate=lambda _: decision)
-    assert result.status == status
-    assert result.iterations == 1
-    assert result.value == "ok"
-
-
-@pytest.mark.parametrize("activity", ["message", "pause", "branch", "reaction"])
-@pytest.mark.parametrize("decision", [Complete(), Continue("fix this")])
-def test_new_activity_during_check(activity, decision):
-    conversation = _conversation("done")
+@pytest.mark.parametrize(
+    ("decision", "expected"),
+    [
+        (Complete("ok"), GoalResult("complete", 1, value="ok")),
+        (Stop("review", "evidence"), GoalResult("stopped", 1, "review", "evidence")),
+        (Continue("fix"), GoalResult("capped", 1, "followup_limit")),
+        (Continue("fix"), None),
+    ],
+)
+def test_new_activity_during_check(activity, decision, expected):
+    conversation = _conversation("done", "corrected")
     calls = []
 
     def evaluate(check):
         calls.append(check.round)
+        if check.round > 1:
+            return Complete()
         if activity == "message":
             conversation.send_message("new instruction")
         elif activity == "pause":
             conversation.pause()
         elif activity == "branch":
             conversation.navigate_to(conversation.state.active_branch()[0].id)
+        elif activity == "confirmation":
+            conversation.set_confirmation_policy(AlwaysConfirm())
         else:
             conversation.react("+1")
         return decision
 
-    result = run_goal(conversation, "build x", evaluate=evaluate, max_followups=0)
-    if activity == "message" and isinstance(decision, Complete):
-        assert result.status == "complete"
-    elif activity == "reaction":
-        assert result.status == (
-            "complete" if isinstance(decision, Complete) else "capped"
+    if expected is not None:
+        assert (
+            run_goal(conversation, "build x", evaluate=evaluate, max_followups=0)
+            == expected
         )
+    elif activity == "confirmation":
+        with pytest.raises(ValueError, match="Turn off confirmation"):
+            run_goal(conversation, "build x", evaluate=evaluate)
     else:
-        assert result.status == "interrupted"
-        assert result.reason == ("paused" if activity == "pause" else "new_input")
+        result = run_goal(conversation, "build x", evaluate=evaluate)
+        if activity == "reaction":
+            assert result == GoalResult("complete", 2)
+            assert calls == [1, 2]
+            return
+        assert result == GoalResult(
+            "interrupted", 1, "paused" if activity == "pause" else "new_input"
+        )
     assert calls == [1]
 
 
@@ -319,6 +331,32 @@ def test_final_step_finish_is_a_finished_boundary():
         conversation, "build x", evaluate=lambda check: Complete(check.stop_reason)
     )
     assert result.value == "finished"
+
+
+def test_goal_finishes_without_replaying_trailing_tools(tmp_path):
+    reply = _call("finish", message="done")
+    extra = _call("think", call_id="extra", thought="discard")
+    assert reply.tool_calls and extra.tool_calls
+    reply.tool_calls.extend(extra.tool_calls)
+    agent_llm = TestLLM.from_messages(
+        [reply, _call("finish", call_id="next", message="fixed")]
+    )
+    with closing(
+        Conversation(
+            agent=Agent(
+                llm=agent_llm,
+                tools=[],
+                include_default_tools=["FinishTool", "ThinkTool"],
+            ),
+            workspace=str(tmp_path),
+            visualizer=None,
+        )
+    ) as conversation:
+        outcome = run_goal(conversation, "build x", _text_llm(_NOT_DONE, _DONE))
+        assert isinstance(outcome, GoalOutcome)
+        assert outcome.status == "complete"
+        assert outcome.iterations == agent_llm.call_count == 2
+        assert conversation.state.waiting_actions() == []
 
 
 def _call(name, *, call_id="call", **arguments):
@@ -498,8 +536,11 @@ def test_navigation_during_goal_startup_abandons_attempt(monkeypatch):
         assert conversation.state.leaf_event_id == previous
 
 
-@pytest.mark.parametrize("done", [True, False])
-def test_judge_keeps_a_pass_but_never_corrects_over_new_input(monkeypatch, done):
+@pytest.mark.parametrize(
+    ("done", "limit", "expected"),
+    [(True, 2, "complete"), (False, 1, "capped"), (False, 2, "interrupted")],
+)
+def test_judge_does_not_correct_over_new_input(monkeypatch, done, limit, expected):
     from openhands.sdk.conversation.goal import controller
 
     judge = _text_llm(_DONE if done else _NOT_DONE)
@@ -511,12 +552,12 @@ def test_judge_keeps_a_pass_but_never_corrects_over_new_input(monkeypatch, done)
             return audit(*args, **kwargs)
 
         monkeypatch.setattr(controller, "judge_goal", interject)
-        if done:
-            outcome = run_goal(conversation, "build x", judge)
-            assert isinstance(outcome, GoalOutcome) and outcome.status == "complete"
-        else:
+        if expected == "interrupted":
             with pytest.raises(RuntimeError, match="new_input"):
-                run_goal(conversation, "build x", judge)
+                run_goal(conversation, "build x", judge, max_iterations=limit)
+        else:
+            outcome = run_goal(conversation, "build x", judge, max_iterations=limit)
+            assert isinstance(outcome, GoalOutcome) and outcome.status == expected
         assert judge.call_count == 1
         assert [
             content_to_str(e.llm_message.content)[0]

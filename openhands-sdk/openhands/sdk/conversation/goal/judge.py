@@ -119,9 +119,11 @@ def _parse_verdict(message: Message) -> GoalVerdict:
         )
 
     try:
-        raw_score = data["score"]
+        raw_score = data.get("score")
+        if raw_score is None:
+            raw_score = 0.0
         score = math.nan if isinstance(raw_score, bool) else float(raw_score)
-    except (KeyError, TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError):
         score = math.nan
     if not math.isfinite(score) or type(data.get("complete")) is not bool:
         return GoalVerdict(
