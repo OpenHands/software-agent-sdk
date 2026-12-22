@@ -331,6 +331,9 @@ export type {
   RequestOptions,
   HttpResponse,
   HttpValidationErrorItem,
+  CallOptions,
+  FetchLike,
+  TransportOptions,
 } from './client/http-client';
 export type { HooksClientOptions } from './client/hooks-client';
 export type { MCPClientOptions } from './client/mcp-client';
