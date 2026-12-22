@@ -1730,18 +1730,19 @@ class RemoteConversation(BaseConversation):
             return True
         events = self._state.events
         # A persisted status can lag the execution_status events during a step.
+        saw_status = False
         for event in reversed(events):
+            if event.id == leaf_id:
+                return from_ws or not isinstance(event, ConfirmationDecisionEvent)
             if (
-                isinstance(event, ConversationStateUpdateEvent)
+                not saw_status
+                and isinstance(event, ConversationStateUpdateEvent)
                 and event.key == "execution_status"
             ):
                 if event.value != ConversationExecutionStatus.WAITING_FOR_CONFIRMATION:
                     return False
-                break
-        if from_ws:
-            return True
-        leaf = next((event for event in reversed(events) if event.id == leaf_id), None)
-        return leaf is not None and not isinstance(leaf, ConfirmationDecisionEvent)
+                saw_status = True
+        return from_ws
 
     def _drain_terminal_status_queue(self) -> None:
         """Empty the WS terminal-status hint queue.

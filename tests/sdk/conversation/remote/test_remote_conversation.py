@@ -1841,26 +1841,39 @@ class TestRemoteConversation:
         assert elapsed == 60
         assert conversation.state.execution_status.value == "finished"
 
-    @pytest.mark.parametrize("approval_running", [False, True])
+    @pytest.mark.parametrize(
+        ("approval_running", "missing_wait_update"),
+        [(False, False), (True, False), (False, True)],
+    )
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
     )
-    def test_remote_run_already_running_with_stale_waiting_status(
-        self, mock_ws_client, approval_running
+    def test_remote_run_already_running_confirmation_fallback(
+        self, mock_ws_client, approval_running, missing_wait_update
     ):
         conversation_id = str(uuid.uuid4())
         client = self.setup_mock_client(conversation_id)
         conversation = RemoteConversation(agent=self.agent, workspace=self.workspace)
         deliver = mock_ws_client.call_args.kwargs["callback"]
+        prior_status = ConversationStateUpdateEvent(
+            key="execution_status", value="running"
+        )
         pending = MessageEvent(
             source="agent",
             llm_message=Message(
                 role="assistant", content=[TextContent(text="Pending")]
             ),
         )
-        state_update = ConversationStateUpdateEvent(
-            key="execution_status",
-            value="running" if approval_running else "waiting_for_confirmation",
+        state_update = (
+            prior_status
+            if missing_wait_update
+            else ConversationStateUpdateEvent(
+                key="execution_status",
+                value="running" if approval_running else "waiting_for_confirmation",
+            )
+        )
+        recorded_events = (
+            [state_update, pending] if missing_wait_update else [pending, state_update]
         )
         deliver(
             self.full_state_event("waiting_for_confirmation", leaf_event_id=pending.id)
@@ -1887,8 +1900,7 @@ class TestRemoteConversation:
                 )
             elif method == "GET" and url.endswith("/events/search"):
                 response.json.return_value["items"] = [
-                    pending.model_dump(mode="json"),
-                    state_update.model_dump(mode="json"),
+                    event.model_dump(mode="json") for event in recorded_events
                 ]
             return response
 
