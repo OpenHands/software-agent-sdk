@@ -5,7 +5,6 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from pydantic import Field, PrivateAttr, ValidationError, model_validator
@@ -91,6 +90,7 @@ from openhands.sdk.tool import (
     Action,
     Observation,
 )
+from openhands.sdk.utils.datetime import to_utc_timestamp, utc_now
 
 
 if TYPE_CHECKING:
@@ -498,10 +498,10 @@ class _ActionBatch:
         def _stamp[E: Event](event: E) -> E:
             nonlocal last_ts
             if conversation.state.events:
-                tail_ts = conversation.state.events[-1].timestamp
+                tail_ts = to_utc_timestamp(conversation.state.events[-1].timestamp)
                 if last_ts is None or tail_ts > last_ts:
                     last_ts = tail_ts
-            now = datetime.now().isoformat()
+            now = utc_now().isoformat()
             if last_ts is not None and now < last_ts:
                 now = last_ts
             last_ts = now

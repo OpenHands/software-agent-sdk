@@ -1,5 +1,6 @@
 """Unit tests for _ActionBatch."""
 
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -162,6 +163,7 @@ def test_emit_results_in_order():
     batch.emit(_make_conversation(), emitted.append)
     assert [e.id for e in emitted] == [o1.id, o2a.id, o2b.id]
     assert [e.timestamp for e in emitted] == sorted(e.timestamp for e in emitted)
+    assert all(datetime.fromisoformat(e.timestamp).tzinfo == UTC for e in emitted)
 
 
 def test_emit_blocked_produces_rejection():
@@ -181,6 +183,27 @@ def test_emit_blocked_produces_rejection():
     assert emitted[0].rejection_reason == "policy"
     assert emitted[1].id == o2.id
     assert emitted[0].timestamp <= emitted[1].timestamp
+    assert all(datetime.fromisoformat(e.timestamp).tzinfo == UTC for e in emitted)
+
+
+def test_emit_clamps_to_utc_normalized_tail():
+    naive_future_tail = datetime.now().replace(year=2099).isoformat()
+    expected_tail = (
+        datetime.fromisoformat(naive_future_tail).astimezone(UTC).isoformat()
+    )
+    conv = _make_conversation()
+    conv.state.events = [
+        _obs("tail", "0").model_copy(update={"timestamp": naive_future_tail})
+    ]
+    o1 = _obs("o1", "1")
+    batch = _ActionBatch(
+        action_events=[_ae("a", "1")],
+        has_finish=False,
+        results_by_id={"1": [o1]},
+    )
+    emitted: list[Any] = []
+    batch.emit(conv, emitted.append)
+    assert emitted[0].timestamp == expected_tail
 
 
 # ── finalize ──────────────────────────────────────────────────────
