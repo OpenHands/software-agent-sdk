@@ -5229,6 +5229,12 @@ export type ConversationInfo = {
    */
   persistence_dir?: string | null;
   /**
+   * Run Active
+   *
+   * Whether a run is being started or is still active, when known.
+   */
+  run_active?: boolean | null;
+  /**
    * Availability of the execution runtime. Catalog responses populate this when the hosting server manages runtime lifecycle.
    */
   runtime_info?: ConversationRuntimeInfo | null;
@@ -20671,6 +20677,12 @@ export type ConversationInfoWritable = {
    * Directory for persisting conversation state and events. If None, conversation will not be persisted.
    */
   persistence_dir?: string | null;
+  /**
+   * Run Active
+   *
+   * Whether a run is being started or is still active, when known.
+   */
+  run_active?: boolean | null;
   /**
    * Availability of the execution runtime. Catalog responses populate this when the hosting server manages runtime lifecycle.
    */
