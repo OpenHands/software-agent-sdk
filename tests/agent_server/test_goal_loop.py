@@ -788,6 +788,31 @@ def _persist_goal_status(service: EventService, **value) -> None:
 
 
 @pytest.mark.asyncio
+async def test_goal_reaction_during_judgment_does_not_repeat_work(
+    event_service, tmp_path
+):
+    await _start(event_service, tmp_path, "done")
+    judge = cast(
+        _GatedLLM,
+        _GatedLLM.from_messages(
+            [Message(role="assistant", content=[TextContent(text=_DONE)])],
+            usage_id="judge",
+        ),
+    )
+    try:
+        await event_service.start_goal_loop("build x", judge_llm=judge)
+        assert await asyncio.to_thread(judge._entered.wait, 5)
+        await asyncio.to_thread(event_service.get_conversation().react, "heart")
+        judge._gate.set()
+        await asyncio.wait_for(event_service._goal_loop_task, timeout=15)
+        assert _goal_status_updates(event_service)[-1]["status"] == "complete"
+        assert judge.call_count == 1
+    finally:
+        judge._gate.set()
+        await event_service.close()
+
+
+@pytest.mark.asyncio
 async def test_graceful_restart_marks_active_goal_interrupted(event_service, tmp_path):
     await _start(event_service, tmp_path, "did the work")
     judge = cast(
@@ -823,6 +848,20 @@ async def test_graceful_restart_marks_active_goal_interrupted(event_service, tmp
         assert last["objective"] == "build x"
         assert last["iteration"] == 0
         assert last["max_iterations"] == 5
+        replacement = TestLLM.from_messages(
+            [
+                Message(role="assistant", content=[TextContent(text=text)])
+                for text in ("verified", _DONE)
+            ],
+            model="replacement-model",
+            usage_id="agent",
+        )
+        restarted.get_conversation().switch_llm(replacement)
+        await restarted.resume_goal_loop()
+        assert restarted._goal_loop_task is not None
+        await asyncio.wait_for(restarted._goal_loop_task, timeout=15)
+        assert _goal_status_updates(restarted)[-1]["status"] == "complete"
+        assert replacement.call_count == 2
     finally:
         await restarted.close()
 
