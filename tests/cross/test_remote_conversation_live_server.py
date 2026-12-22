@@ -436,7 +436,10 @@ def test_pending_question_blocks_goal_resume_over_http(
 
 
 @pytest.mark.parametrize("driver", ["remote_sdk", "server"])
-def test_blocked_goal_correction(server_env, monkeypatch, driver):
+@pytest.mark.parametrize(
+    ("context", "initial"), [(False, False), (True, False), (True, True)]
+)
+def test_blocked_goal_prompt(server_env, monkeypatch, driver, context, initial):
     # A second audit would pass. It must wait for an actual second attempt.
     judge = TestLLM.from_messages(
         [
@@ -448,11 +451,17 @@ def test_blocked_goal_correction(server_env, monkeypatch, driver):
         ]
     )
 
+    agent_llm = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="attempt")])] * 2
+    )
+
     def complete(self, messages, tools=None, **kwargs):
         if messages[0].content[0] == TextContent(text=JUDGE_SYSTEM_PROMPT):
             return judge.completion(messages, tools, **kwargs)
+        if tools:
+            return agent_llm.completion(messages, tools, **kwargs)
         return TestLLM.from_messages(
-            [Message(role="assistant", content=[TextContent(text="attempt")])]
+            [Message(role="assistant", content=[TextContent(text="Title")])]
         ).completion(messages, tools, **kwargs)
 
     async def acomplete(self, messages, tools=None, **kwargs):
@@ -467,10 +476,19 @@ def test_blocked_goal_correction(server_env, monkeypatch, driver):
             if not event.value["active"]:
                 stops.put(event.value)
 
+    blocked = "Ship" if initial else "Outstanding: tests"
     command = python_command(
         "import json, sys; text = json.load(sys.stdin)['message']; "
-        "sys.exit(2 if 'Outstanding: tests' in text else 0)"
+        f"sys.exit(2 if {blocked!r} in text else 0)"
     )
+    hooks = [HookDefinition(command=command)]
+    if context:
+        hooks.insert(
+            0,
+            HookDefinition(
+                command=python_command('print(\'{"additionalContext": "note"}\')')
+            ),
+        )
     workspace = RemoteWorkspace(
         host=server_env["host"], working_dir=str(server_env["workspace_path"])
     )
@@ -483,11 +501,7 @@ def test_blocked_goal_correction(server_env, monkeypatch, driver):
                 workspace=workspace,
                 callbacks=[on_event],
                 visualizer=None,
-                hook_config=HookConfig(
-                    user_prompt_submit=[
-                        HookMatcher(hooks=[HookDefinition(command=command)])
-                    ]
-                ),
+                hook_config=HookConfig(user_prompt_submit=[HookMatcher(hooks=hooks)]),
             )
         ) as conversation,
         httpx.Client(base_url=server_env["host"], timeout=15) as client,
@@ -495,7 +509,7 @@ def test_blocked_goal_correction(server_env, monkeypatch, driver):
         if driver == "remote_sdk":
             with pytest.raises(RuntimeError, match="UserPromptSubmit"):
                 run_goal(conversation, "Ship", judge, max_iterations=2)
-            assert judge.call_count == 1
+            assert judge.call_count == agent_llm.call_count == (0 if initial else 1)
             return
 
         path = f"/api/conversations/{conversation.id}/goal"
@@ -503,12 +517,22 @@ def test_blocked_goal_correction(server_env, monkeypatch, driver):
             path, json={"objective": "Ship", "max_iterations": 2}
         ).raise_for_status()
         stop = stops.get(timeout=15)
-        assert (stop["status"], stop["iteration"]) == ("interrupted", 1)
-        assert judge.call_count == 1
+        assert stop["status"] == "interrupted"
+        assert (
+            stop["iteration"]
+            == judge.call_count
+            == agent_llm.call_count
+            == (0 if initial else 1)
+        )
         client.post(f"{path}/resume").raise_for_status()
         done = stops.get(timeout=15)
+        if initial:
+            assert done["status"] == "interrupted"
+            assert done["iteration"] == judge.call_count == agent_llm.call_count == 0
+            return
         assert (done["status"], done["iteration"]) == ("complete", 2)
         assert judge.call_count == 2
+        assert agent_llm.call_count == 2
 
 
 def test_recovery_provenance_served_over_http_and_websocket(server_env):

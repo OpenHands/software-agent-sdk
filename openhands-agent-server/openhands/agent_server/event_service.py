@@ -1057,6 +1057,10 @@ class EventService:
                 with state:
                     _require_confirmation_off(state)
                     send_message(message)
+                    if state.last_user_message_id in state.blocked_messages:
+                        raise GoalPromptBlocked(
+                            "UserPromptSubmit blocked the goal message"
+                        )
 
             await self.run_state_op(_send_goal_message)
         else:
@@ -2242,7 +2246,9 @@ class EventService:
 
         try:
             await _emit_status(active=True, status="running")
-            nudge = RESUME_PROMPT if resume else controller.start()
+            nudge = (
+                RESUME_PROMPT if resume and controller.iteration else controller.start()
+            )
             await self.send_message(_user(nudge), run=False, _from_goal_loop=True)
             while True:
                 try:
