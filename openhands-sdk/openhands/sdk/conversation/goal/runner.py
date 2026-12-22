@@ -205,6 +205,15 @@ def _remote_branch(conversation: BaseConversation, info: dict | None) -> list[Ev
     return list(reversed(branch))
 
 
+def _settled_remote_branch(
+    conversation: BaseConversation, info: dict | None
+) -> list[Event]:
+    events = _remote_branch(conversation, info)
+    if ConversationState.get_unmatched_actions(events):
+        raise ValueError("Resolve pending tool actions before running a goal.")
+    return events
+
+
 def _remote_budget_exhausted(info: dict | None) -> bool:
     if info is None or info.get("max_budget_per_run") is None:
         return False
@@ -216,7 +225,7 @@ def _run_remote_judge(
     conversation: BaseConversation, controller: GoalController
 ) -> GoalOutcome | GoalAsked:
     info = _require_confirmation_off(conversation.state)
-    if pending := _ask(reversed(_remote_branch(conversation, info))):
+    if pending := _ask(reversed(_settled_remote_branch(conversation, info))):
         return pending
     if _remote_budget_exhausted(info):
         raise RuntimeError("Goal interrupted: budget")
@@ -230,7 +239,7 @@ def _run_remote_judge(
             raise GoalPromptBlocked("UserPromptSubmit blocked the goal message")
         conversation.run()
         info = _require_confirmation_off(conversation.state)
-        events = _remote_branch(conversation, info)
+        events = _settled_remote_branch(conversation, info)
         status = (
             Execution(info["execution_status"])
             if info
@@ -245,9 +254,9 @@ def _run_remote_judge(
             raise RuntimeError("Goal interrupted: new_input")
         if (current or {}).get("leaf_event_id") != (info or {}).get(
             "leaf_event_id"
-        ) and _revision(reversed(_remote_branch(conversation, current))) != _revision(
-            reversed(events)
-        ):
+        ) and _revision(
+            reversed(_settled_remote_branch(conversation, current))
+        ) != _revision(reversed(events)):
             raise RuntimeError("Goal interrupted: new_input")
         if isinstance(step, GoalDone):
             return step.outcome

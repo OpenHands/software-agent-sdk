@@ -148,6 +148,8 @@ def test_judge_goal_sends_system_then_user():
     [
         '{"score": 1, "complete": "false"}',
         '{"score": 1}',
+        '{"complete": true}',
+        '{"score": true, "complete": true}',
         '{"score": "NaN", "complete": true}',
         '{"score": "invalid", "complete": true}',
     ],

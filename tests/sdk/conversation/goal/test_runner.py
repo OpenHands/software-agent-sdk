@@ -420,3 +420,50 @@ def test_remote_branch_preserves_parent_order_and_rejects_missing_parent():
     conversation.state.events._fetch_events.return_value = [root, leaf, abandoned]
     with pytest.raises(RuntimeError, match="incomplete remote branch"):
         _remote_branch(conversation, {"leaf_event_id": leaf.id})
+
+
+def test_remote_goal_refuses_unmatched_action_even_with_confirmation_off():
+    from unittest.mock import MagicMock
+
+    from openhands.sdk.conversation.impl.remote_conversation import (
+        RemoteConversation,
+        RemoteState,
+    )
+    from openhands.sdk.event import ActionEvent
+    from openhands.sdk.event.types import ROOT_PARENT_ID
+    from openhands.sdk.security.confirmation_policy import NeverConfirm
+    from openhands.tools.file_editor import FileEditorAction
+
+    action = ActionEvent(
+        thought=[],
+        action=FileEditorAction(
+            command="create", path="/tmp/report.txt", file_text="draft"
+        ),
+        tool_name=FileEditorTool.name,
+        tool_call_id="call",
+        tool_call=MessageToolCall(
+            id="call", name=FileEditorTool.name, arguments="{}", origin="completion"
+        ),
+        llm_response_id="response",
+        parent_id=ROOT_PARENT_ID,
+    )
+    leaf = MessageEvent(
+        source="agent",
+        llm_message=Message(role="assistant", content=[TextContent(text="done")]),
+        parent_id=action.id,
+    )
+    conversation = MagicMock(spec=RemoteConversation)
+    state = MagicMock(spec=RemoteState)
+    conversation.state = state
+    state.refresh_from_server.return_value = {
+        "confirmation_policy": NeverConfirm().model_dump(),
+        "execution_status": "finished",
+        "leaf_event_id": leaf.id,
+    }
+    state.events._fetch_events.return_value = [action, leaf]
+    judge = _text_llm(_DONE)
+    with pytest.raises(ValueError, match="Resolve pending tool actions"):
+        run_goal(conversation, "build x", judge)
+    conversation.send_message.assert_not_called()
+    conversation.run.assert_not_called()
+    assert judge.call_count == 0
