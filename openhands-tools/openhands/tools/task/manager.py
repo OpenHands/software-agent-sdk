@@ -33,7 +33,13 @@ from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.hooks.config import HookConfig
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import detached_delegate_context
-from openhands.sdk.security import ConfirmationPolicyBase
+from openhands.sdk.security import (
+    AlwaysConfirm,
+    ConfirmationPolicyBase,
+    ConfirmRisky,
+    NeverConfirm,
+    SecurityRisk,
+)
 from openhands.sdk.subagent.registry import AgentFactory, get_agent_factory
 from openhands.sdk.subagent.scope import (
     SubAgentScope,
@@ -533,7 +539,71 @@ class TaskManager:
                 self.parent_conversation.state.confirmation_policy
             )
         else:
-            conversation.set_confirmation_policy(confirmation_policy)
+            conversation.set_confirmation_policy(
+                self._merge_confirmation_policies(
+                    self.parent_conversation.state.confirmation_policy,
+                    confirmation_policy,
+                )
+            )
+
+    @staticmethod
+    def _merge_confirmation_policies(
+        parent_policy: ConfirmationPolicyBase,
+        definition_policy: ConfirmationPolicyBase,
+    ) -> ConfirmationPolicyBase:
+        """Keep a definition's confirmation requirements at least as strict."""
+        risks = (
+            SecurityRisk.UNKNOWN,
+            SecurityRisk.LOW,
+            SecurityRisk.MEDIUM,
+            SecurityRisk.HIGH,
+        )
+        parent_decisions = tuple(parent_policy.should_confirm(risk) for risk in risks)
+        definition_decisions = tuple(
+            definition_policy.should_confirm(risk) for risk in risks
+        )
+
+        # Preserve a policy instance whenever it already includes the other's
+        # requirements. This keeps inherited custom policies intact when a
+        # definition asks for a weaker or equivalent policy.
+        if all(
+            not definition or parent
+            for parent, definition in zip(
+                parent_decisions, definition_decisions, strict=True
+            )
+        ):
+            return parent_policy
+        if all(
+            not parent or definition
+            for parent, definition in zip(
+                parent_decisions, definition_decisions, strict=True
+            )
+        ):
+            return definition_policy
+
+        required_decisions = tuple(
+            parent or definition
+            for parent, definition in zip(
+                parent_decisions, definition_decisions, strict=True
+            )
+        )
+        candidates: list[ConfirmationPolicyBase] = [NeverConfirm(), AlwaysConfirm()]
+        candidates.extend(
+            ConfirmRisky(threshold=threshold, confirm_unknown=confirm_unknown)
+            for threshold in (SecurityRisk.LOW, SecurityRisk.MEDIUM, SecurityRisk.HIGH)
+            for confirm_unknown in (False, True)
+        )
+        for candidate in candidates:
+            if (
+                tuple(candidate.should_confirm(risk) for risk in risks)
+                == required_decisions
+            ):
+                return candidate
+
+        # Custom policies can express confirmation patterns outside the built-in
+        # threshold model. The built-in fallback preserves both policies'
+        # requirements when their union cannot be represented exactly.
+        return AlwaysConfirm()
 
     def _update_parent_metrics(self, parent: LocalConversation, task: Task) -> None:
         """

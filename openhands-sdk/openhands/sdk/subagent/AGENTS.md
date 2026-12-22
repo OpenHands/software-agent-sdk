@@ -133,7 +133,9 @@ Supported YAML frontmatter keys (see `AgentDefinition.load` in `schema.py`):
   created with `_mcp_config_from_parent=True` so it neither re-merges plugin
   servers nor re-expands `${VAR}`. Declared servers never affect eligibility.
 - `permission_mode` (optional): `always_confirm`, `never_confirm`, or `confirm_risky`;
-  omission inherits the parent confirmation policy
+  omission inherits the parent confirmation policy. An explicit mode may tighten the
+  parent policy, but the effective sub-agent policy must never be weaker for any
+  `SecurityRisk` level
 - `condenser` (optional): omission uses the default summarizing condenser; `none` or
   `false` disables condensation; a mapping configures a condenser
 

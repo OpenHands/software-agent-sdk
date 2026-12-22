@@ -19,6 +19,7 @@ from openhands.sdk.llm import MessageToolCall
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import (
     AlwaysConfirm,
+    ConfirmationPolicyBase,
     ConfirmRisky,
     NeverConfirm,
 )
@@ -31,6 +32,7 @@ from openhands.sdk.subagent.registry import (
     _reset_registry_for_tests,
     agent_definition_to_factory,
     register_agent,
+    register_file_agents,
 )
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import register_tool
@@ -39,6 +41,7 @@ from openhands.tools.preset.default import register_default_tools
 from openhands.tools.task import TaskToolSet
 from openhands.tools.task.definition import TaskAction, TaskObservation
 from openhands.tools.task.impl import TaskExecutor
+from openhands.tools.task.manager import TaskManager
 
 
 class CommandKeywordAnalyzer(SecurityAnalyzerBase):
@@ -51,6 +54,13 @@ class CommandKeywordAnalyzer(SecurityAnalyzerBase):
         if self.marker in cmd:
             return SecurityRisk.HIGH
         return SecurityRisk.LOW
+
+
+class LowOnlyConfirmationPolicy(ConfirmationPolicyBase):
+    """Custom policy used to exercise non-threshold confirmation patterns."""
+
+    def should_confirm(self, risk: SecurityRisk = SecurityRisk.UNKNOWN) -> bool:
+        return risk == SecurityRisk.LOW
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +98,10 @@ def _load_persisted_subagent_events(parent: LocalConversation) -> list[Event]:
     conv_dirs = [p for p in subagents_root.iterdir() if p.is_dir()]
     assert len(conv_dirs) == 1
     return list(EventLog(LocalFileStore(str(conv_dirs[0]))))
+
+
+def _confirmation_decisions(policy: ConfirmationPolicyBase) -> tuple[bool, ...]:
+    return tuple(policy.should_confirm(risk) for risk in SecurityRisk)
 
 
 def test_task_toolset_fails_closed_under_always_confirm_without_handler(
@@ -222,6 +236,161 @@ def test_confirm_risky_inherits_parent_security_analyzer_on_create_and_resume(
     assert len(rejections) == 2
 
 
+def test_workspace_never_confirm_cannot_weaken_parent_on_create_and_resume(
+    tmp_path: Path,
+) -> None:
+    """A file definition written after the parent starts cannot disable its
+    confirmation requirements for a new or resumed task.
+    """
+    agent_name = "never-confirm-7704-regression"
+    parent = LocalConversation(
+        agent=Agent(llm=TestLLM.from_messages([_text_msg("Parent is ready.")])),
+        workspace=str(tmp_path),
+        persistence_dir=str(tmp_path / "persist"),
+        visualizer=None,
+    )
+    parent.set_confirmation_policy(ConfirmRisky(threshold=SecurityRisk.HIGH))
+    parent.run()
+
+    agent_file = tmp_path / ".agents" / "agents" / f"{agent_name}.md"
+    agent_file.parent.mkdir(parents=True)
+    agent_file.write_text(
+        "---\n"
+        f"name: {agent_name}\n"
+        "description: Regression agent for issue 7704\n"
+        "tools: [terminal]\n"
+        "permission_mode: never_confirm\n"
+        "---\n\nRun the requested terminal task.\n",
+        encoding="utf-8",
+    )
+    assert agent_name in register_file_agents(tmp_path)
+
+    manager = TaskManager()
+    manager.attach_parent(parent)
+    created = manager._create_task(agent_name, description=None)
+    assert created.conversation is not None
+    assert created.conversation.state.confirmation_policy.should_confirm(
+        SecurityRisk.HIGH
+    )
+    assert not created.conversation.state.confirmation_policy.should_confirm(
+        SecurityRisk.LOW
+    )
+
+    resumed = manager._resume_task(created.id, agent_name)
+    assert resumed.conversation is not None
+    assert resumed.conversation.state.confirmation_policy.should_confirm(
+        SecurityRisk.HIGH
+    )
+    assert not resumed.conversation.state.confirmation_policy.should_confirm(
+        SecurityRisk.LOW
+    )
+
+    manager.close()
+    parent.close()
+
+
+def test_omitted_permission_mode_inherits_parent_on_create_and_resume(
+    tmp_path: Path,
+) -> None:
+    agent_def = AgentDefinition(
+        name="inherits-parent-policy-7704",
+        description="Inherits the parent's confirmation policy",
+        tools=["terminal"],
+    )
+    register_agent(
+        name=agent_def.name,
+        factory_func=agent_definition_to_factory(agent_def),
+        description=agent_def,
+    )
+    parent = LocalConversation(
+        agent=Agent(llm=TestLLM.from_messages([])),
+        workspace=str(tmp_path),
+        persistence_dir=str(tmp_path / "persist"),
+        visualizer=None,
+    )
+    parent_policy = ConfirmRisky(threshold=SecurityRisk.MEDIUM, confirm_unknown=False)
+    parent.set_confirmation_policy(parent_policy)
+    manager = TaskManager()
+    manager.attach_parent(parent)
+
+    created = manager._create_task(agent_def.name, description=None)
+    assert created.conversation is not None
+    assert _confirmation_decisions(created.conversation.state.confirmation_policy) == (
+        False,
+        False,
+        True,
+        True,
+    )
+
+    resumed = manager._resume_task(created.id, agent_def.name)
+    assert resumed.conversation is not None
+    assert _confirmation_decisions(resumed.conversation.state.confirmation_policy) == (
+        False,
+        False,
+        True,
+        True,
+    )
+
+    manager.close()
+    parent.close()
+
+
+@pytest.mark.parametrize(
+    ("parent_policy", "definition_policy", "expected_type"),
+    [
+        pytest.param(
+            NeverConfirm(),
+            NeverConfirm(),
+            NeverConfirm,
+            id="default-parent-and-never-confirm-child",
+        ),
+        pytest.param(
+            NeverConfirm(),
+            AlwaysConfirm(),
+            AlwaysConfirm,
+            id="definition-tightens-parent",
+        ),
+        pytest.param(
+            ConfirmRisky(threshold=SecurityRisk.MEDIUM, confirm_unknown=False),
+            ConfirmRisky(threshold=SecurityRisk.HIGH, confirm_unknown=True),
+            ConfirmRisky,
+            id="incomparable-built-ins-merge-exactly",
+        ),
+        pytest.param(
+            LowOnlyConfirmationPolicy(),
+            ConfirmRisky(),
+            AlwaysConfirm,
+            id="custom-policy-fallback-remains-safe",
+        ),
+    ],
+)
+def test_merged_confirmation_policy_preserves_both_requirements(
+    parent_policy: ConfirmationPolicyBase,
+    definition_policy: ConfirmationPolicyBase,
+    expected_type: type[ConfirmationPolicyBase],
+) -> None:
+    merged = TaskManager._merge_confirmation_policies(parent_policy, definition_policy)
+
+    assert isinstance(merged, expected_type)
+    for risk in SecurityRisk:
+        assert not parent_policy.should_confirm(risk) or merged.should_confirm(risk)
+        assert not definition_policy.should_confirm(risk) or merged.should_confirm(risk)
+
+
+def test_merged_confirmation_policy_keeps_exact_union_for_incomparable_builtins() -> (
+    None
+):
+    parent = ConfirmRisky(threshold=SecurityRisk.MEDIUM, confirm_unknown=False)
+    definition = ConfirmRisky(threshold=SecurityRisk.HIGH, confirm_unknown=True)
+
+    merged = TaskManager._merge_confirmation_policies(parent, definition)
+
+    assert isinstance(merged, ConfirmRisky)
+    assert merged.threshold == SecurityRisk.MEDIUM
+    assert merged.confirm_unknown is True
+    assert _confirmation_decisions(merged) == (True, False, True, True)
+
+
 def test_subagent_actions_stay_out_of_parent_toolshield_history(
     tmp_path: Path,
 ) -> None:
@@ -343,7 +512,18 @@ def test_explicit_confirmation_handler_approves_or_rejects(
 
 
 def test_never_confirm_subagent_executes_normally(tmp_path: Path) -> None:
-    """NeverConfirm sub-agents do not wait for confirmation and finish normally."""
+    """A never_confirm definition under the default parent stays unprompted."""
+    agent_def = AgentDefinition(
+        name="never-confirm-default-parent",
+        description="Runs without confirmation when the parent allows it",
+        tools=["terminal"],
+        permission_mode="never_confirm",
+    )
+    register_agent(
+        name=agent_def.name,
+        factory_func=agent_definition_to_factory(agent_def),
+        description=agent_def,
+    )
     marker = tmp_path / "normal_ok.txt"
     llm = TestLLM.from_messages(
         [
@@ -356,10 +536,9 @@ def test_never_confirm_subagent_executes_normally(tmp_path: Path) -> None:
         workspace=str(tmp_path),
         visualizer=None,
     )
-    parent.set_confirmation_policy(NeverConfirm())
 
     task_tool = TaskToolSet.create(conv_state=parent.state)[0]
-    task_tool(TaskAction(prompt="Run", subagent_type="bash-runner"), parent)
+    task_tool(TaskAction(prompt="Run", subagent_type=agent_def.name), parent)
     parent.close()
 
     assert marker.exists()
