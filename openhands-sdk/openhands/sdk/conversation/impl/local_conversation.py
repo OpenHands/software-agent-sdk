@@ -277,6 +277,9 @@ def _same_llm_config(a: LLM, b: LLM) -> bool:
     )
 
 
+_STATE_NOT_READ = "its saved state holds encrypted values this load could not read"
+
+
 def _looks_undecrypted(source: SecretSource) -> bool:
     """True for what a source saved under one key looks like when it is read
     back under another: a ``StaticSecret`` without its value, or a
@@ -412,14 +415,19 @@ class LocalConversation(BaseConversation):
                       'monologue', 'alternating_pattern'. Values are integers
                       representing the number of repetitions before triggering.
             secrets: Optional secrets to register at start, by name. They are
-                   saved with the state before the constructor returns. On a
-                   resume without an agent there are two exceptions, each with
-                   a warning. When the saved state holds values ``cipher``
-                   cannot decrypt, the secrets are kept in memory only, so
-                   that the saved state stays as it is. And a ``StaticSecret``
-                   without a value, or a ``LookupSecret`` whose secret header
-                   is cipher text, does not replace a secret the state
-                   already holds; ``update_secrets`` still does.
+                   saved with the state before the constructor returns, with
+                   the exception ``update_secrets`` describes. On a resume
+                   without an agent and with a ``cipher`` there is one more
+                   rule, for a ``StaticSecret`` without a value and a
+                   ``LookupSecret`` whose secret header is cipher text, which
+                   is what a copy read back under another key looks like.
+                   Such a source does not replace a secret the conversation
+                   holds, in its registry or on its saved agent
+                   (``update_secrets`` still does). Under a new name it is
+                   saved, unless the saved state holds nothing encrypted that
+                   could show the key is right: then it is kept in memory
+                   only. A warning names what was not saved. Other kinds of
+                   source are taken as given.
             cipher: Optional cipher for encrypting/decrypting secrets in persisted
                    state. If provided, secrets are encrypted when saving and
                    decrypted when loading. If not provided, secrets are redacted
@@ -750,11 +758,9 @@ class LocalConversation(BaseConversation):
         # Registering a secret saves the state. When this load could not read
         # what the saved state holds (another key, or none), that save would
         # write every such value as missing, and the right key would no longer
-        # bring it back. A resume that adopts the saved agent then keeps the
-        # secrets it is given in memory only, which is all a load did before
-        # secrets were saved at once. A caller who passes an agent has
-        # replaced the saved one already.
-        save_secrets = not (persisted_agent_adopted and self._state._loaded_undecrypted)
+        # bring it back. The secrets are then kept in memory only, which is
+        # all a load did before secrets were saved at once. See
+        # ``update_secrets``.
         if self.agent is not None and self.agent.agent_context is not None:
             ctx_secrets = self.agent.agent_context.secrets
             if ctx_secrets:
@@ -771,39 +777,57 @@ class LocalConversation(BaseConversation):
                         isinstance(existing, StaticSecret) and existing.value is None
                     ):
                         fill_secrets[name] = secret
-                if fill_secrets:
-                    self._register_start_secrets(fill_secrets, save=save_secrets)
+                if fill_secrets and self._state._loaded_undecrypted:
+                    # The next load fills these in again from the saved agent,
+                    # so they do not count as secrets only this process holds.
+                    self._register_in_memory(fill_secrets, _STATE_NOT_READ)
+                elif fill_secrets:
+                    self.update_secrets(fill_secrets)
 
         # Higher priority: request.secrets overwrites duplicate keys from above.
         # A server that keeps its own copy of the secrets passes it on every
         # load. Once that copy was read under another key, its sources no
         # longer hold their values. Such a source must not replace a secret
-        # the state still holds. Under a name the state lacks it replaces
-        # nothing, and a token of another system can look the same.
-        saved_sources = self._state.secret_registry.secret_sources
+        # the conversation holds, in its registry or, filled in just above,
+        # on its saved agent. Under a name it lacks the source replaces
+        # nothing, and a token of another system can look the same: it is
+        # saved when the saved state shows that the key is right, and kept in
+        # memory when the state holds nothing encrypted to show it.
+        held_sources = self._state.secret_registry.secret_sources
         secret_values: dict[str, SecretValue] = {}
-        kept_saved: list[str] = []
+        unproven: dict[str, SecretValue] = {}
+        kept_held: list[str] = []
         for name, secret in (secrets or {}).items():
-            if (
+            suspect = (
                 persisted_agent_adopted
-                and save_secrets
+                and not self._state._loaded_undecrypted
                 and cipher is not None
-                and name in saved_sources
                 and isinstance(secret, SecretSource)
                 and _looks_undecrypted(secret)
-            ):
-                kept_saved.append(name)
+            )
+            if suspect and name in held_sources:
+                kept_held.append(name)
+            elif suspect and self._state._loaded_without_tokens:
+                unproven[name] = secret
             else:
                 secret_values[name] = secret
-        if kept_saved:
+        if kept_held:
             logger.warning(
-                "Conversation %s keeps its saved secrets, because the ones "
+                "Conversation %s keeps the secrets it holds, because the ones "
                 "passed for them look undecrypted: %s",
                 self._state.id,
-                ", ".join(sorted(kept_saved)),
+                ", ".join(sorted(kept_held)),
             )
         if secret_values:
-            self._register_start_secrets(secret_values, save=save_secrets)
+            self.update_secrets(secret_values)
+        if unproven:
+            # After the call above, whose save would write these too.
+            self._register_in_memory(
+                unproven,
+                "they look undecrypted and its saved state cannot show whether "
+                "this key is the right one",
+            )
+            self._state._holds_unsaved_secrets = True
 
         self._trajectory = TrajectoryCapture.for_conversation(
             str(self._state.id),
@@ -4114,19 +4138,20 @@ class LocalConversation(BaseConversation):
         else:
             self.pause()
 
-    def _register_start_secrets(
-        self, secrets: Mapping[str, SecretValue], *, save: bool
-    ) -> None:
-        """Register the secrets a conversation is given at start. Without
-        ``save`` they are kept in memory only."""
-        if save:
-            self.update_secrets(secrets)
-            return
+    @property
+    def holds_unsaved_secrets(self) -> bool:
+        """Whether this conversation holds secrets in memory that the saved
+        state lacks, because registering them must not save a state this load
+        could not decrypt. Closing the conversation loses them. False again
+        once the state has been saved."""
+        return self._state._holds_unsaved_secrets
+
+    def _register_in_memory(self, secrets: Mapping[str, SecretValue], why: str) -> None:
+        """Register secrets without saving the state."""
         logger.warning(
-            "The saved state of conversation %s holds values this load could "
-            "not decrypt. The secrets given at start are kept in memory only, "
-            "so that the saved state stays as it is: %s",
+            "Conversation %s keeps these secrets in memory only, because %s: %s",
             self._state.id,
+            why,
             ", ".join(sorted(secrets)),
         )
         with self._state:
@@ -4143,11 +4168,22 @@ class LocalConversation(BaseConversation):
         The agent pulls secrets from the registry via get_dynamic_context() during
         init_state(), ensuring secret names and descriptions appear in the prompt.
 
+        The secrets are saved with the state before this returns. The one
+        exception is a conversation whose saved state still holds encrypted
+        values this load could not read (it was saved under another key, or
+        this process has none): saving would write those values as missing,
+        so the secrets are kept in memory, with a warning, until something
+        else saves the state. ``holds_unsaved_secrets`` is true meanwhile.
+
         Args:
             secrets: Dictionary mapping secret keys to values or no-arg callables.
                      SecretValue = str | Callable[[], str]. Callables are invoked lazily
                      when a command references the secret key.
         """
+        if self._state._loaded_undecrypted:
+            self._register_in_memory(secrets, _STATE_NOT_READ)
+            self._state._holds_unsaved_secrets = True
+            return
         with self._state:
             # The state saves itself when a field is assigned, not when one is
             # changed in place, so the registry is replaced by an updated copy.
