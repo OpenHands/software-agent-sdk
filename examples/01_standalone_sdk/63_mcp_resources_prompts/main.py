@@ -29,7 +29,7 @@ from openhands.sdk.mcp import (
 mcp_config: dict[str, MCPServer] = {
     "kanban": MCPServer(
         command=sys.executable,
-        args=[str(Path(__file__).parent / "server.py")],
+        args=[str(Path(__file__).parent / "kanban_server" / "server.py")],
     )
 }
 
