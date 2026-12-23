@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from openhands.sdk.conversation.goal.judge import GoalVerdict, judge_goal
 from openhands.sdk.conversation.goal.prompts import FOLLOWUP_PROMPT
 from openhands.sdk.event import Event
-from openhands.sdk.event.ask_user import find_pending_ask
+from openhands.sdk.event.user_input import find_pending_user_input
 from openhands.sdk.llm import LLM
 from openhands.sdk.logger import get_logger
 
@@ -124,9 +124,9 @@ class GoalController:
         abandoned audit is not a completed round. A run that ended on a
         question for the user returns :class:`GoalAsked` without judging.
         """
-        pending = find_pending_ask(events)
+        pending = find_pending_user_input(events)
         if pending is not None:
-            return GoalAsked(ask_id=pending.ask_id, question=pending.question)
+            return GoalAsked(ask_id=pending.request_id, question=pending.message)
         verdict = judge_goal(self.judge_llm, self.objective, events)
         self.iteration += 1
         logger.info(
