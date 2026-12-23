@@ -14,6 +14,7 @@ from openhands.sdk.conversation.request import (
 )
 from openhands.sdk.logger import get_logger
 from openhands.sdk.tool.tool import ToolExecutor
+from openhands.sdk.utils.internal_credential import internal_credential_headers
 from openhands.tools.child_conversation.definition import (
     StartChildConversationAction,
     StartChildConversationObservation,
@@ -37,14 +38,20 @@ SESSION_API_KEY_HEADER = "X-Session-API-Key"
 CHILD_LAUNCH_TIMEOUT_SECONDS = 300.0
 
 
+def internal_server_url() -> str:
+    """Base URL of the agent-server running this tool, without a trailing slash."""
+    return os.getenv(INTERNAL_SERVER_URL_ENV, DEFAULT_INTERNAL_SERVER_URL).rstrip("/")
+
+
 def default_launch_url(parent_conversation_id: UUID) -> str:
     """Child-launch endpoint of the agent-server running this tool."""
-    base = os.getenv(INTERNAL_SERVER_URL_ENV, DEFAULT_INTERNAL_SERVER_URL).rstrip("/")
-    return f"{base}/api/conversations/{parent_conversation_id}/children"
+    return (
+        f"{internal_server_url()}/api/conversations/{parent_conversation_id}/children"
+    )
 
 
 def session_api_key_headers() -> dict[str, str]:
-    """Auth header for the launcher, taken from the agent-server's own env.
+    """Auth header for a launcher other than this server, from the env.
 
     The key identifies this server to its launcher, as it does for the
     server's webhook subscribers. ``launch_url`` is chosen by whoever assembles
@@ -59,7 +66,19 @@ def session_api_key_headers() -> dict[str, str]:
     return {}
 
 
-def _response_detail(response: httpx.Response) -> str:
+def server_auth_headers(url: str) -> dict[str, str]:
+    """Auth header for a request to ``url``.
+
+    The in-memory internal credential is only ever sent to this server, never
+    to a custom launcher or server URL.
+    """
+    base = internal_server_url()
+    if url == base or url.startswith(f"{base}/"):
+        return internal_credential_headers()
+    return session_api_key_headers()
+
+
+def response_detail(response: httpx.Response) -> str:
     try:
         detail = response.json().get("detail")
     except (ValueError, AttributeError):
@@ -80,7 +99,7 @@ class StartChildConversationExecutor(
     contract (``StartChildConversationRequest`` in,
     ``StartChildConversationResponse`` out) and where to send it. By default it
     targets the agent-server that runs this tool, authenticated with that
-    server's own session API key from the environment.
+    server's in-memory internal credential.
     """
 
     def __init__(
@@ -113,14 +132,14 @@ class StartChildConversationExecutor(
                 timeout=self.timeout, transport=self._transport
             ) as client:
                 response = client.post(
-                    url, json=payload, headers=session_api_key_headers()
+                    url, json=payload, headers=server_auth_headers(url)
                 )
             response.raise_for_status()
             result = StartChildConversationResponse.model_validate(response.json())
         except httpx.HTTPStatusError as exc:
             return self._error(
                 "Child conversation launch failed "
-                f"({exc.response.status_code}): {_response_detail(exc.response)}"
+                f"({exc.response.status_code}): {response_detail(exc.response)}"
             )
         except httpx.TimeoutException:
             return self._error(

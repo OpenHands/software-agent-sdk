@@ -18,6 +18,26 @@ from openhands.sdk.workspace.models import CommandResult, FileOperationResult
 logger = get_logger(__name__)
 
 
+def _completion_callback_error(exc_val: BaseException) -> ConversationErrorEvent:
+    error = (
+        exc_val.conversation_error
+        if isinstance(exc_val, ConversationRunError)
+        else None
+    )
+    if error is not None:
+        return error
+    cause = (
+        exc_val.original_exception
+        if isinstance(exc_val, ConversationRunError)
+        else exc_val
+    )
+    return ConversationErrorEvent(
+        source="environment",
+        code=type(cause).__name__,
+        detail=str(cause),
+    )
+
+
 def _convert_path_to_str(v: str | Path) -> str:
     """Convert Path objects to string for working_dir."""
     if isinstance(v, Path):
@@ -119,23 +139,9 @@ class BaseWorkspace(DiscriminatedUnionMixin, ABC):
         if run_id:
             payload["run_id"] = run_id
         if exc_val is not None:
-            error = (
-                exc_val.conversation_error
-                if isinstance(exc_val, ConversationRunError)
-                else None
+            payload["error"] = _completion_callback_error(exc_val).model_dump(
+                mode="json"
             )
-            if error is None:
-                cause = (
-                    exc_val.original_exception
-                    if isinstance(exc_val, ConversationRunError)
-                    else exc_val
-                )
-                error = ConversationErrorEvent(
-                    source="environment",
-                    code=type(cause).__name__,
-                    detail=str(cause),
-                )
-            payload["error"] = error.model_dump(mode="json")
 
         # Include conversation_id if one was registered
         if self._conversation_id is not None:
