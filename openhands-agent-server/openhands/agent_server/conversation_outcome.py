@@ -1,36 +1,38 @@
-"""Record how a project conversation's turn ended, for the project board.
+"""Record how a conversation's turn ended: what it needs from the user.
 
 :class:`ConversationOutcomeSubscriber` acts on what a
-:class:`~openhands.agent_server.project_turns.TurnTracker` reads from a
-project member's events. When a run finishes it tags the conversation with
-how the agent's last message ended (``turn=asking`` or ``turn=finished``) and,
-when a turn leaves nothing for the user to do, marks it resolved
-(``resolved=auto``). Two signals can resolve a turn: the resolution judge
-(:mod:`openhands.sdk.conversation.resolution`), which asks whether anything is
-left for the user, and, only when no judge is available, a confident critic
-score. A turn that asked the user something is never resolved automatically.
-Only the judge says a reply waits on the user (or a question card, by
-construction); the end of that reply is saved, in one short line, as ``ask``.
-When the judge fails or times out, nobody has read the reply, so it waits on
-the user too, and is never resolved. The coordinator's turns are recorded
-but never judged or resolved: the coordinator is how the user steers the
-project, so it stays open. A new
-user message removes these tags, since the conversation is open again. It also
-tells the coordinator what it needs to hear: finished turns, stops on the
-user, the user's own messages and answers to cards. Across turns it keeps the
-pull requests a member opened (``prs``).
+:class:`~openhands.agent_server.conversation_turns.TurnTracker` reads from a
+conversation's events: a project member's, or any conversation's with the
+``inbox`` experimental feature on. When a run finishes it tags the
+conversation with how the agent's last message ended (``turn=asking`` or
+``turn=finished``) and, when a turn leaves nothing for the user to do, marks
+it resolved (``resolved=auto``). Two signals can resolve a turn: the
+resolution judge (:mod:`openhands.sdk.conversation.resolution`), which asks
+whether anything is left for the user, and, only when no judge is available,
+a confident critic score. A turn that asked the user something is never
+resolved automatically. Only the judge says a reply waits on the user (or a
+question card, by construction); the end of that reply is saved, in one
+short line, as ``ask``. When the judge fails or times out, nobody has read
+the reply, so it waits on the user too, and is never resolved. A project
+coordinator's turns are recorded but never judged or resolved: the
+coordinator is how the user steers the project, so it stays open. A new user
+message removes these tags, since the conversation is open again. In a
+project's member it also tells the coordinator what it needs to hear:
+finished turns, stops on the user, the user's own messages and answers to
+cards. Across turns it keeps the pull requests a member opened (``prs``).
 
-The board reads these tags from the conversation catalog, so listing a project
+The project board and the inbox read these tags from the conversation catalog
+(see :mod:`~openhands.agent_server.conversation_attention`), so listing them
 never loads conversation state or events.
 """
 
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal
+from typing import Any, Final
 from uuid import UUID
 
-from openhands.agent_server.project_turns import (
+from openhands.agent_server.conversation_turns import (
     CardAnswered,
     PullRequestsOpened,
     TurnEnded,
@@ -63,8 +65,6 @@ logger = get_logger(__name__)
 
 AUTO_RESOLVE_THRESHOLD: Final[float] = 0.9
 """Critic score at or above which a finished conversation is marked resolved."""
-
-ResolvedBy = Literal["user", "auto"]
 
 
 def merge_pull_requests(current: str | None, refs: list[str]) -> str:
@@ -121,11 +121,13 @@ that did not see the turn's first message (a server restart in between)."""
 
 IsMember = Callable[[], Awaitable[bool]]
 """Whether the conversation is a member of an existing project, with the
-``projects`` experimental feature on, right now.
+``projects`` experimental feature on, right now. Otherwise the coordinator
+hears nothing and no pull requests are recorded."""
 
-The subscriber is Projects' one hook into a conversation's events, so this is
-its one check: otherwise the board is left as it is (no outcome, judge or
-reopen) and the coordinator hears nothing."""
+KeepsAttention = Callable[[], Awaitable[bool]]
+"""Whether the server keeps this conversation's attention tags right now: it is
+a project's member, or the ``inbox`` experimental feature is on. Otherwise the
+tags are left as they are (no outcome, judge or reopen)."""
 
 IsCoordinator = Callable[[], Awaitable[bool]]
 """Whether the conversation is its project's coordinator right now."""
@@ -133,11 +135,12 @@ IsCoordinator = Callable[[], Awaitable[bool]]
 
 @dataclass
 class ConversationOutcomeSubscriber(Subscriber[Event]):
-    """Tag a project conversation with how its runs end, and tell its
+    """Tag a conversation with how its runs end, and tell a project member's
     coordinator.
 
-    ``tags`` returns the conversation's current tags; only conversations with a
-    ``project`` tag are changed. Tag writes run in background tasks, one after
+    ``tags`` returns the conversation's current tags. Without
+    ``keeps_attention``, only a project's member is tagged. Tag writes run in
+    background tasks, one after
     another in event order, so publishing is never slowed down; messages to the
     coordinator run on a second such chain.
     """
@@ -153,6 +156,7 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
     turn_sender_lookup: TurnSenderLookup | None = None
     judge: ResolutionJudge | None = None
     is_member: IsMember | None = None
+    keeps_attention: KeepsAttention | None = None
     is_coordinator: IsCoordinator | None = None
     tracker: TurnTracker = field(default_factory=TurnTracker)
     _tail: asyncio.Task | None = field(default=None, init=False)
@@ -167,7 +171,7 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
                 self._act(signal)
         except Exception:
             logger.warning(
-                "Project board update failed for conversation %s",
+                "Conversation outcome update failed for conversation %s",
                 self.conversation_id,
                 exc_info=True,
             )
@@ -177,6 +181,9 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
             self._turn_started(signal.by_user)
             return
         project = self.tags().get(PROJECT_TAG_KEY)
+        if isinstance(signal, TurnEnded):
+            self._enqueue(lambda: self._record(project, signal))
+            return
         if not project:
             return
         if isinstance(signal, CardAnswered):
@@ -200,8 +207,6 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
                 self._notify_stopped(project, signal, self.on_stopped)
         elif isinstance(signal, PullRequestsOpened):
             self._enqueue(lambda: self._add_pull_requests(signal.refs))
-        else:
-            self._enqueue(lambda: self._record(project, signal))
 
     def _turn_started(self, by_user: bool) -> None:
         # The user moved on: the last turn's verdict no longer matters, and
@@ -241,7 +246,7 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
                 await step()
             except Exception:
                 logger.warning(
-                    "Project board tag update failed for conversation %s",
+                    "Conversation outcome tag update failed for conversation %s",
                     self.conversation_id,
                     exc_info=True,
                 )
@@ -259,9 +264,14 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
     async def _member(self) -> bool:
         return self.is_member is None or await self.is_member()
 
+    async def _keeps_attention(self) -> bool:
+        if self.keeps_attention is not None:
+            return await self.keeps_attention()
+        return PROJECT_TAG_KEY in self.tags() and await self._member()
+
     async def _reopen(self, *, keep_question: bool) -> None:
-        # Only a project member's board state is the server's to clear.
-        if PROJECT_TAG_KEY not in self.tags() or not await self._member():
+        # Only a tracked conversation's attention tags are the server's to clear.
+        if not await self._keeps_attention():
             return
         keys = set(BOARD_TAG_KEYS)
         if keep_question and self._question_open():
@@ -279,8 +289,8 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
         tags = self.tags()
         return tags.get(TURN_TAG_KEY) == "asking" and RESOLVED_TAG_KEY not in tags
 
-    async def _record(self, project: str, ended: TurnEnded) -> None:
-        if not await self._member():
+    async def _record(self, project: str | None, ended: TurnEnded) -> None:
+        if not await self._keeps_attention():
             return
         turn, ask, text = ended.turn, ended.ask, ended.text
         if self._question_open():
@@ -326,6 +336,11 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
                         error,
                         exc_info=error,
                     )
+        if shown and not await self._keeps_attention():
+            # While the judge read the reply, the conversation stopped being
+            # tracked (the inbox was switched off, or it left its project):
+            # its tags are the client's again, so the verdict goes nowhere.
+            return
         shown_turn = (turn, ask)
         if judge_failed:
             # Nobody read the reply: it may hold a question, so the user
@@ -387,9 +402,9 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
         return self.is_coordinator is not None and await self.is_coordinator()
 
     def _notify_finished(
-        self, project: str, turn: TurnOutcome, ended: TurnEnded
+        self, project: str | None, turn: TurnOutcome, ended: TurnEnded
     ) -> None:
-        if self.on_finished is None:
+        if project is None or self.on_finished is None:
             return
         # Delivering to the coordinator can wait for its whole agent step;
         # keep it off the tag-write chain.

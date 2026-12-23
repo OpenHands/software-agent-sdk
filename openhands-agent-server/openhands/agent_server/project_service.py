@@ -2,11 +2,13 @@
 
 :class:`ProjectService` sits beside
 :class:`~openhands.agent_server.conversation_service.ConversationService` and
-holds what only Projects needs: starting a coordinator and its workers, the
-server-owned tags (membership and board state) and their per-conversation
-lock, resolving, the board that watches each member's events, and catching up
-on coordinator updates after a restart. It reaches conversations only through
-the conversation service's public methods.
+holds what only Projects needs: starting a coordinator and its workers,
+membership and the tags reserved to members, what a member's coordinator hears
+of its events (:meth:`ProjectService.relays`), and catching up on coordinator
+updates after a restart. The attention tags and the subscriber that keeps them
+belong to :class:`~openhands.agent_server.attention_service.AttentionService`.
+It reaches conversations only through the conversation service's public
+methods.
 """
 
 import asyncio
@@ -14,12 +16,10 @@ import functools
 from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
-from weakref import WeakValueDictionary
 
 from openhands.agent_server.event_service import EventService
-from openhands.agent_server.exceptions import ServiceInactive
 from openhands.agent_server.experimental_features import (
     ASK_USER,
     feature_enabled_now,
@@ -35,10 +35,6 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.persistence import PersistedSettings, ServerStores
 from openhands.agent_server.persistence.models import ProjectItem
-from openhands.agent_server.project_board import (
-    AGENT_RESOLVE_NOTE,
-    ConversationOutcomeSubscriber,
-)
 from openhands.agent_server.project_memory import MEMORY_INDEX, ProjectMemoryStore
 from openhands.agent_server.project_profiles import (
     ensure_project_profile,
@@ -49,7 +45,6 @@ from openhands.agent_server.project_prompts import (
     project_context,
 )
 from openhands.agent_server.project_wake import (
-    conversation_context,
     latest_turn_start,
     notify_coordinator,
     notify_coordinator_of_stop,
@@ -58,8 +53,7 @@ from openhands.agent_server.project_wake import (
     relay_user_message,
     relay_user_reaction,
 )
-from openhands.agent_server.resolution_judge import make_resolution_judge
-from openhands.sdk import LLM, Message, TextContent
+from openhands.sdk import Message, TextContent
 from openhands.sdk.agent.base import PROJECT_COORDINATOR_PROMPT, PROJECT_WORKER_PROMPT
 from openhands.sdk.conversation.message_request import SendMessageRequest
 from openhands.sdk.conversation.request import ConversationConfig
@@ -67,8 +61,6 @@ from openhands.sdk.conversation.types import (
     BOARD_TAG_KEYS,
     PROJECT_TAG_KEY,
     PULL_REQUESTS_TAG_KEY,
-    RESOLVE_NOTE_TAG_KEY,
-    RESOLVED_TAG_KEY,
     SYSTEM_SENDER,
 )
 from openhands.sdk.errors import Conflict, Unprocessable
@@ -123,20 +115,24 @@ and the pull requests a member opened.
 Only on a conversation whose ``project`` tag names an existing project, with
 Projects on (:meth:`ProjectService.member_of`). There a client's tag ``PATCH``
 keeps their current values (see :func:`_client_tags`), and the projects routes
-change them. On any other conversation they are ordinary client tags.
+change them. With the inbox on, the attention tags (``BOARD_TAG_KEYS``) are
+the server's on every conversation (see
+:meth:`~openhands.agent_server.attention_service.AttentionService.server_owned_tags`).
 """
 
 
-def _client_tags(current: Mapping[str, str], requested: Mapping[str, str]) -> dict:
+def _client_tags(
+    current: Mapping[str, str], requested: Mapping[str, str], owned: frozenset[str]
+) -> dict:
     """The tags a client's full-set ``PATCH`` leaves on a conversation.
 
-    The reserved keys keep their current values, so a client that read the
-    tags a moment ago cannot undo a board update made since, nor set board
-    state or membership. Resolving goes through the project's resolve and
+    The server-owned keys keep their current values, so a client that read the
+    tags a moment ago cannot undo an update the server made since, nor set
+    attention state or membership. Resolving goes through the resolve and
     reopen routes.
     """
-    tags = {k: v for k, v in requested.items() if k not in RESERVED_TAG_KEYS}
-    for key in RESERVED_TAG_KEYS:
+    tags = {k: v for k, v in requested.items() if k not in owned}
+    for key in owned:
         if key in current:
             tags[key] = current[key]
     return tags
@@ -151,14 +147,6 @@ async def _logged_turn_sender(event_service: EventService) -> str | None:
     """
     start = await latest_turn_start(event_service)
     return start.sender if start is not None else None
-
-
-def _agent_llm(event_service: EventService) -> LLM | None:
-    try:
-        conversation = event_service.get_conversation()
-    except ServiceInactive:
-        return None
-    return getattr(conversation.agent, "llm", None)
 
 
 def _coordinator_profile_id(stores: ServerStores) -> UUID | None:
@@ -244,14 +232,6 @@ class ProjectService:
     """Projects on top of a :class:`ConversationService`."""
 
     conversations: "ConversationService"
-    # Per conversation: serializes the read-merge-write of its tags.
-    _tag_locks: WeakValueDictionary[UUID, asyncio.Lock] = field(
-        default_factory=WeakValueDictionary, init=False
-    )
-    # The live conversations whose events the board watches.
-    _watched: WeakValueDictionary[UUID, EventService] = field(
-        default_factory=WeakValueDictionary, init=False
-    )
     # Work started in the background; kept so it is not garbage collected,
     # and cancelled on close.
     _background: set[asyncio.Task] = field(default_factory=set, init=False)
@@ -315,51 +295,32 @@ class ProjectService:
 
     # The board
 
-    async def watch(self, event_service: EventService) -> None:
-        """Let the project board follow a member's events.
-
-        Called when a member's conversation goes live, and when a live
-        conversation joins a project. A conversation that never joins one
-        carries no Projects machinery. Watching the same live conversation
-        twice changes nothing.
-        """
-        conversation_id = event_service.stored.id
-        if self._watched.get(conversation_id) is event_service:
-            return
-        if await self.member_of(event_service.stored.tags) is None:
-            return
-        self._watched[conversation_id] = event_service
+    def relays(self, event_service: EventService) -> dict[str, Any]:
+        """What the conversation's outcome subscriber tells a member's
+        coordinator, as its keyword arguments. Each relay checks, when it
+        runs, that the conversation is still a member."""
         service = self.conversations
-        board = ConversationOutcomeSubscriber(
-            conversation_id=conversation_id,
-            tags=lambda: event_service.stored.tags,
-            set_tag=self.set_conversation_tag,
-            on_finished=functools.partial(notify_coordinator, service, conversation_id),
-            on_user_message=functools.partial(
+        conversation_id = event_service.stored.id
+        return {
+            "on_finished": functools.partial(
+                notify_coordinator, service, conversation_id
+            ),
+            "on_user_message": functools.partial(
                 relay_user_message, service, conversation_id
             ),
-            on_user_reaction=functools.partial(
+            "on_user_reaction": functools.partial(
                 relay_user_reaction, service, conversation_id
             ),
-            on_stopped=functools.partial(
+            "on_stopped": functools.partial(
                 notify_coordinator_of_stop, service, conversation_id
             ),
-            on_user_answer=functools.partial(pass_on_answer, service, conversation_id),
-            turn_sender_lookup=functools.partial(_logged_turn_sender, event_service),
-            is_member=functools.partial(self._is_member, event_service),
-            is_coordinator=functools.partial(self._is_coordinator, event_service),
-            judge=make_resolution_judge(
-                functools.partial(_agent_llm, event_service),
-                lambda: self.stores,
-                functools.partial(conversation_context, event_service),
-                lambda: event_service._conversation,
+            "on_user_answer": functools.partial(
+                pass_on_answer, service, conversation_id
             ),
-        )
-        try:
-            await event_service.subscribe_internal(board)
-        except BaseException:
-            self._watched.pop(conversation_id, None)
-            raise
+            "turn_sender_lookup": functools.partial(_logged_turn_sender, event_service),
+            "is_member": functools.partial(self._is_member, event_service),
+            "is_coordinator": functools.partial(self._is_coordinator, event_service),
+        }
 
     async def _is_member(self, event_service: EventService) -> bool:
         return await self.member_of(event_service.stored.tags) is not None
@@ -373,71 +334,9 @@ class ProjectService:
 
     # Tags
 
-    def _tag_lock(self, conversation_id: UUID) -> asyncio.Lock:
-        lock = self._tag_locks.get(conversation_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._tag_locks[conversation_id] = lock
-        return lock
-
-    async def set_conversation_tag(
-        self,
-        conversation_id: UUID,
-        key: str,
-        value: str | None,
-        *,
-        expected: str | None = None,
-        only_if_absent: bool = False,
-    ) -> dict[str, str] | None:
-        """Set or remove one tag, keeping the conversation's other tags.
-
-        ``UpdateConversationRequest.tags`` replaces the whole set, so callers
-        that change a single tag would otherwise race each other. Changes made
-        here are serialized; a concurrent ``PATCH`` of the full set still
-        replaces it. Setting ``project`` starts the board on the conversation.
-
-        Args:
-            conversation_id: The conversation to change.
-            key: The tag key.
-            value: The new value, or ``None`` to remove the tag.
-            expected: When given, change the tag only if it currently holds
-                this value.
-            only_if_absent: Change nothing when the tag is already set.
-
-        Returns:
-            The conversation's tags after the change, or ``None`` when the
-            conversation does not exist.
-
-        Raises:
-            ValueError: If ``expected`` is given and does not match.
-        """
-        async with self._tag_lock(conversation_id):
-            event_service = await self.conversations.get_event_service(conversation_id)
-            if event_service is None:
-                return None
-            tags = dict(event_service.stored.tags)
-            if expected is not None and tags.get(key) != expected:
-                raise ValueError(f"Tag '{key}' does not hold the expected value")
-            if only_if_absent and key in tags:
-                return tags
-            if value is None:
-                if key not in tags:
-                    return tags
-                del tags[key]
-            else:
-                if tags.get(key) == value:
-                    return tags
-                tags[key] = value
-            await self.conversations.update_conversation(
-                conversation_id, UpdateConversationRequest(tags=tags)
-            )
-            if key == PROJECT_TAG_KEY and value is not None:
-                await self.watch(event_service)
-            return dict(event_service.stored.tags)
-
     async def release_members(self, project_hex: str) -> None:
-        """Remove a deleted project's tags from its conversations: the
-        ``project`` tag and the board's state. Their other tags stay."""
+        """Remove a deleted project's tags from its conversations (see
+        :meth:`release_member`). Their other tags stay."""
         members = await self.conversations.list_tagged_conversations(
             PROJECT_TAG_KEY, project_hex
         )
@@ -446,23 +345,28 @@ class ProjectService:
 
     async def release_member(self, conversation_id: UUID, project_hex: str) -> bool:
         """Take a conversation out of project ``project_hex``: remove the
-        ``project`` tag and the board's state, so no stale chip stays. Its
-        other tags stay.
+        ``project`` tag and its pull requests, so no stale chip stays. The
+        attention tags go too, unless the inbox is on: then the server keeps
+        them on every conversation, and the user's resolve stays. Its other
+        tags stay.
 
         Returns:
             Whether the conversation was a member of that project.
         """
-        async with self._tag_lock(conversation_id):
+        async with self.conversations.attention.tag_lock(conversation_id):
             event_service = await self.conversations.get_event_service(conversation_id)
             if event_service is None:
                 return False
             tags = event_service.stored.tags
             if tags.get(PROJECT_TAG_KEY) != project_hex:
                 return False
+            dropped = RESERVED_TAG_KEYS
+            if await self.conversations.attention.inbox_enabled():
+                dropped = RESERVED_TAG_KEYS - BOARD_TAG_KEYS
             await self.conversations.update_conversation(
                 conversation_id,
                 UpdateConversationRequest(
-                    tags={k: v for k, v in tags.items() if k not in RESERVED_TAG_KEYS}
+                    tags={k: v for k, v in tags.items() if k not in dropped}
                 ),
             )
             return True
@@ -472,11 +376,10 @@ class ProjectService:
     ) -> bool:
         """``update_conversation`` for a client's ``PATCH``.
 
-        On a project's member, its tags are merged under the conversation's
-        tag lock, so the server-owned keys (:data:`RESERVED_TAG_KEYS`) keep
-        their values; see :func:`_client_tags`. No other conversation joins a
-        project this way: only its coordinator starts a project's
-        conversations.
+        The tags are merged under the conversation's tag lock, so the keys the
+        server owns (:meth:`AttentionService.server_owned_tags`) keep their
+        values; see :func:`_client_tags`. No conversation joins a project this
+        way: only its coordinator starts a project's conversations.
 
         Raises:
             Unprocessable: If the tags would make the conversation a member.
@@ -485,59 +388,24 @@ class ProjectService:
             return await self.conversations.update_conversation(
                 conversation_id, request
             )
-        async with self._tag_lock(conversation_id):
+        async with self.conversations.attention.tag_lock(conversation_id):
             event_service = await self.conversations.get_event_service(conversation_id)
             if event_service is None:
                 return False
             current = event_service.stored.tags
-            if await self.member_of(current) is not None:
-                tags = _client_tags(current, request.tags)
-            elif await self.member_of(request.tags) is not None:
+            if (
+                await self.member_of(current) is None
+                and await self.member_of(request.tags) is not None
+            ):
                 raise Unprocessable(
                     "A conversation joins a project only when the project's "
                     "coordinator starts it"
                 )
-            else:
-                tags = dict(request.tags)
+            owned = await self.conversations.attention.server_owned_tags(current)
+            tags = _client_tags(current, request.tags, owned)
             return await self.conversations.update_conversation(
                 conversation_id, request.model_copy(update={"tags": tags})
             )
-
-    async def set_resolved(
-        self,
-        conversation_id: UUID,
-        resolved: bool,
-        *,
-        by: Literal["user", "agent"] = "user",
-    ) -> dict[str, str] | None:
-        """Resolve a conversation, or reopen it.
-
-        The user's resolve (``by="user"``) sets ``resolved=user``; the
-        conversation's own agent (``by="agent"``) sets ``resolved=auto`` with
-        the note :data:`AGENT_RESOLVE_NOTE`, unless the user already resolved
-        it. Otherwise the auto-resolve note goes. Returns the tags after the
-        change, or ``None`` when the conversation does not exist.
-        """
-        async with self._tag_lock(conversation_id):
-            event_service = await self.conversations.get_event_service(conversation_id)
-            if event_service is None:
-                return None
-            current = dict(event_service.stored.tags)
-            if resolved and by == "agent" and current.get(RESOLVED_TAG_KEY) == "user":
-                return current
-            tags = dict(current)
-            tags.pop(RESOLVE_NOTE_TAG_KEY, None)
-            tags.pop(RESOLVED_TAG_KEY, None)
-            if resolved and by == "agent":
-                tags[RESOLVED_TAG_KEY] = "auto"
-                tags[RESOLVE_NOTE_TAG_KEY] = AGENT_RESOLVE_NOTE
-            elif resolved:
-                tags[RESOLVED_TAG_KEY] = "user"
-            if tags != current:
-                await self.conversations.update_conversation(
-                    conversation_id, UpdateConversationRequest(tags=tags)
-                )
-            return dict(event_service.stored.tags)
 
     def resolve_for_agent(self, conversation_id: UUID) -> None:
         """Resolve a conversation for its own agent, without waiting.
@@ -551,7 +419,9 @@ class ProjectService:
 
         async def resolve() -> None:
             try:
-                await self.set_resolved(conversation_id, True, by="agent")
+                await self.conversations.attention.set_resolved(
+                    conversation_id, True, by="agent"
+                )
             except Exception:
                 logger.warning(
                     "Agent resolve failed for conversation %s",

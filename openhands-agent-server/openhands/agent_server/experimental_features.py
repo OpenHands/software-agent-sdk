@@ -109,6 +109,18 @@ PROJECTS = ExperimentalFeatureDefinition(
     ),
 )
 
+INBOX = ExperimentalFeatureDefinition(
+    key="inbox",
+    label="Inbox",
+    description=(
+        "Groups your conversations by what they need from you: Needs you, "
+        "Working, Idle and Resolved. After each turn, the resolution judge "
+        "model reads the agent's last reply to tell whether it waits on you or "
+        "is done: one extra model call per turn. Applies to conversations "
+        "that run after you turn it on."
+    ),
+)
+
 # Read by clients only: the agent server gives this feature no tools or routes.
 MARKETPLACE = ExperimentalFeatureDefinition(
     key="marketplace",
@@ -126,6 +138,7 @@ EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
     FACTORIES,
     FACTORY_DASHBOARDS,
     PROJECTS,
+    INBOX,
     MARKETPLACE,
 ]
 

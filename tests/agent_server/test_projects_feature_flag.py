@@ -7,13 +7,13 @@ from fastapi.testclient import TestClient
 
 from openhands.agent_server.api import create_app
 from openhands.agent_server.config import Config
+from openhands.agent_server.conversation_outcome import ConversationOutcomeSubscriber
 from openhands.agent_server.experimental_features import (
     feature_enabled_now,
     find_experimental_feature,
     is_enabled,
 )
 from openhands.agent_server.persistence import PersistedSettings, ServerStores
-from openhands.agent_server.project_board import ConversationOutcomeSubscriber
 from openhands.sdk import Message, TextContent
 from openhands.sdk.event import MessageEvent
 
