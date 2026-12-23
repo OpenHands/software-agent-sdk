@@ -24,11 +24,13 @@ from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.user_input import find_pending_user_input
 from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
+from openhands.sdk.security.confirmation_policy import AlwaysConfirm, NeverConfirm
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Tool
 from openhands.sdk.user_input import UserInputAnswer
 from openhands.sdk.workspace import LocalWorkspace
 from openhands.tools.ask_user import AskUserTool
+from tests.sdk.conversation.confirmation_batch import think_batch_message
 from tests.tools.ask_user.test_ask_user import QUESTION
 
 
@@ -140,6 +142,157 @@ async def _start(service: EventService, tmp_path, *agent_turns: str) -> None:
 
 _DONE = '{"score": 1.0, "complete": true, "missing": ""}'
 _NOT_DONE = '{"score": 0.2, "complete": false, "missing": "tests"}'
+
+
+@pytest.mark.asyncio
+async def test_goal_requires_confirmation_off_for_start_and_resume(
+    event_service, tmp_path
+):
+    assert isinstance(event_service.agent, Agent)
+    event_service.agent.include_default_tools.append("ThinkTool")
+    await _start(event_service, tmp_path)
+    conversation = event_service.get_conversation()
+    conversation.switch_llm(
+        TestLLM.from_messages([think_batch_message()], usage_id="confirmation-agent")
+    )
+    judge = _scripted(_DONE, usage_id="judge")
+    try:
+        with conversation._state:
+            conversation._state.goal = {
+                "active": False,
+                "status": "interrupted",
+                "iteration": 0,
+                "max_iterations": 5,
+                "objective": "build x",
+                "verdict": None,
+            }
+        await event_service.set_confirmation_policy(AlwaysConfirm())
+        with pytest.raises(ValueError, match="Turn off confirmation"):
+            await event_service.start_goal_loop("build x", judge_llm=judge)
+        with pytest.raises(ValueError, match="Turn off confirmation"):
+            await event_service.resume_goal_loop(judge_llm=judge)
+
+        await event_service.send_message(
+            Message(role="user", content=[TextContent(text="Ordinary prompt")]),
+            run=True,
+        )
+        assert await event_service.wait_for_run_completion(timeout=10) == (
+            ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        )
+        pending = conversation._state.waiting_actions()
+        assert len(pending) == 2
+        await event_service.set_confirmation_policy(NeverConfirm())
+        before = list(conversation.state.events)
+        with pytest.raises(ValueError, match="Resolve pending tool approvals"):
+            await event_service.start_goal_loop("build x", judge_llm=judge)
+        with pytest.raises(ValueError, match="Resolve pending tool approvals"):
+            await event_service.resume_goal_loop(judge_llm=judge)
+        assert list(conversation.state.events) == before
+        assert conversation._state.waiting_actions() == pending
+        assert judge.call_count == 0
+        assert event_service._goal_loop_task is None
+
+        with conversation._state:
+            conversation._state.transition(ConversationExecutionStatus.PAUSED, "test")
+            conversation._on_event(
+                MessageEvent(
+                    source="agent",
+                    llm_message=Message(
+                        role="assistant", content=[TextContent(text="Later")]
+                    ),
+                ),
+            )
+            assert conversation._state.waiting_actions() == []
+        before = list(conversation.state.events)
+        with pytest.raises(ValueError, match="Resolve pending tool calls"):
+            await event_service.start_goal_loop("build x", judge_llm=judge)
+        with pytest.raises(ValueError, match="Resolve pending tool calls"):
+            await event_service.resume_goal_loop(judge_llm=judge)
+        assert list(conversation.state.events) == before
+        assert judge.call_count == 0
+    finally:
+        await event_service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("verdict", "limit", "expected"),
+    [(_DONE, 2, "complete"), (_NOT_DONE, 1, "capped"), (_NOT_DONE, 2, "interrupted")],
+)
+async def test_confirmation_during_judge_blocks_only_followups(
+    event_service, tmp_path, verdict, limit, expected
+):
+    await _start(event_service, tmp_path, "done")
+    judge = cast(
+        _GatedLLM,
+        _GatedLLM.from_messages(
+            [Message(role="assistant", content=[TextContent(text=verdict)])],
+            usage_id="judge",
+        ),
+    )
+    try:
+        await event_service.start_goal_loop(
+            "build x", judge_llm=judge, max_iterations=limit
+        )
+        task = event_service._goal_loop_task
+        assert await asyncio.to_thread(judge._entered.wait, 5)
+        await event_service.set_confirmation_policy(AlwaysConfirm())
+        judge._gate.set()
+        await asyncio.wait_for(task, timeout=15)
+        assert _goal_status_updates(event_service)[-1]["status"] == expected
+        outcome = event_service._goal_loop_outcome
+        if expected == "interrupted":
+            assert outcome is None
+        else:
+            assert outcome is not None and outcome.status == expected
+        messages = [
+            e
+            for e in event_service.get_conversation().state.events
+            if isinstance(e, MessageEvent) and e.source == "user"
+        ]
+        assert len(messages) == 1
+        assert judge.call_count == 1
+    finally:
+        judge._gate.set()
+        await event_service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("verdict", "expected"), [(_DONE, "complete"), (_NOT_DONE, "capped")]
+)
+async def test_stop_does_not_overwrite_a_terminal_judgment(
+    event_service, tmp_path, monkeypatch, verdict, expected
+):
+    await _start(event_service, tmp_path, "done")
+    saved = asyncio.Event()
+    release = asyncio.Event()
+    run_state_op = event_service.run_state_op
+
+    async def hold_terminal_update(fn, *args):
+        result = await run_state_op(fn, *args)
+        if asyncio.current_task() is event_service._goal_loop_task:
+            updates = _goal_status_updates(event_service)
+            if updates and updates[-1]["status"] == expected:
+                saved.set()
+                await release.wait()
+        return result
+
+    monkeypatch.setattr(event_service, "run_state_op", hold_terminal_update)
+    try:
+        await event_service.start_goal_loop(
+            "build x", judge_llm=_scripted(verdict, usage_id="judge"), max_iterations=1
+        )
+        task = event_service._goal_loop_task
+        await asyncio.wait_for(saved.wait(), 5)
+        await event_service.stop_goal_loop(wait=False)
+        release.set()
+        await asyncio.wait_for(task, 5)
+        assert _goal_status_updates(event_service)[-1]["status"] == expected
+        assert event_service._goal_loop_outcome.status == expected
+    finally:
+        release.set()
+        await event_service.close()
 
 
 @pytest.mark.asyncio
@@ -294,11 +447,13 @@ async def test_user_message_stops_running_goal_loop(event_service, tmp_path):
     # being processed.
     await _start(event_service, tmp_path, "noop")
     try:
-        event_service._goal_loop_task = asyncio.create_task(asyncio.sleep(30))
+        task = asyncio.create_task(asyncio.sleep(30))
+        event_service._goal_loop_task = task
         await event_service.send_message(
             Message(role="user", content=[TextContent(text="hello")]), run=False
         )
-        assert event_service._goal_loop_task.done()
+        assert task.cancelled()
+        assert event_service._goal_loop_task is None
     finally:
         await event_service.close()
 
@@ -702,6 +857,79 @@ def _persist_goal_status(service: EventService, **value) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", [_DONE, _NOT_DONE])
+@pytest.mark.parametrize("activity", ["navigate", "pause", "interrupt", "reaction"])
+async def test_goal_activity_during_judgment(
+    event_service, tmp_path, activity, verdict
+):
+    await _start(event_service, tmp_path, "done", "revised")
+    judge = cast(
+        _GatedLLM,
+        _GatedLLM.from_messages(
+            [
+                Message(role="assistant", content=[TextContent(text=text)])
+                for text in (verdict, _DONE)
+            ],
+            usage_id="judge",
+        ),
+    )
+    try:
+        await event_service.start_goal_loop("build x", judge_llm=judge)
+        task = event_service._goal_loop_task
+        assert await asyncio.to_thread(judge._entered.wait, 5)
+        conversation = event_service.get_conversation()
+        if activity == "navigate":
+            await event_service.navigate_to(conversation.state.active_branch()[0].id)
+        elif activity == "pause":
+            await event_service.pause()
+        elif activity == "interrupt":
+            await event_service.interrupt()
+        else:
+            await asyncio.to_thread(conversation.react, "heart")
+        judge._gate.set()
+        await asyncio.wait_for(asyncio.wait({task}), timeout=15)
+        status = _goal_status_updates(event_service)[-1]["status"]
+        if activity == "reaction":
+            assert status == "complete"
+            assert judge.call_count == (1 if verdict == _DONE else 2)
+        else:
+            assert status == "interrupted"
+            assert event_service._goal_loop_outcome is None
+            assert judge.call_count <= 1
+            assert (
+                len(
+                    [
+                        e
+                        for e in conversation.state.events
+                        if isinstance(e, MessageEvent) and e.source == "user"
+                    ]
+                )
+                == 1
+            )
+    finally:
+        judge._gate.set()
+        await event_service.close()
+
+
+@pytest.mark.asyncio
+async def test_goal_cancelled_before_first_tick_returns_capacity(
+    event_service, tmp_path
+):
+    await _start(event_service, tmp_path, "done")
+    event_service._run_semaphore = asyncio.Semaphore(1)
+    try:
+        await event_service.start_goal_loop(
+            "build x", judge_llm=_scripted(_DONE, usage_id="judge")
+        )
+        await event_service.stop_goal_loop()
+        assert event_service._goal_loop_task is None
+        assert event_service._run_session_pins == 0
+        assert not event_service._run_semaphore.locked()
+    finally:
+        await event_service.close()
+
+
+@pytest.mark.asyncio
 async def test_graceful_restart_marks_active_goal_interrupted(event_service, tmp_path):
     await _start(event_service, tmp_path, "did the work")
     judge = cast(
@@ -737,6 +965,20 @@ async def test_graceful_restart_marks_active_goal_interrupted(event_service, tmp
         assert last["objective"] == "build x"
         assert last["iteration"] == 0
         assert last["max_iterations"] == 5
+        replacement = TestLLM.from_messages(
+            [
+                Message(role="assistant", content=[TextContent(text=text)])
+                for text in ("verified", _DONE)
+            ],
+            model="replacement-model",
+            usage_id="agent",
+        )
+        restarted.get_conversation().switch_llm(replacement)
+        await restarted.resume_goal_loop()
+        assert restarted._goal_loop_task is not None
+        await asyncio.wait_for(restarted._goal_loop_task, timeout=15)
+        assert _goal_status_updates(restarted)[-1]["status"] == "complete"
+        assert replacement.call_count == 2
     finally:
         await restarted.close()
 
