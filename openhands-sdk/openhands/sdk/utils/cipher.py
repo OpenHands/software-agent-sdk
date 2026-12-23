@@ -33,12 +33,16 @@ def has_fernet_layout(value: str) -> bool:
 
     Stricter than the prefix: a plain value that only starts like a token is
     not one. A token of another system does pass, whatever key it is under.
+    So does a token with a stray character outside the base64 alphabet in
+    it, because the cipher skips such characters and still reads it.
     """
     if not value.startswith(FERNET_TOKEN_PREFIX):
         return False
     try:
-        raw = urlsafe_b64decode(value)
-    except ValueError:  # not base64, or not ASCII at all
+        # Decode the bytes the cipher decodes, not the text: decoding the
+        # text refuses a character outside ASCII that the cipher skips.
+        raw = urlsafe_b64decode(value.encode())
+    except ValueError:  # not base64, or a lone surrogate
         return False
     return len(raw) >= 73 and (len(raw) - 57) % 16 == 0
 

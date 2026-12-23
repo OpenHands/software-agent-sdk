@@ -1207,6 +1207,30 @@ def test_secret_added_after_a_load_that_cannot_decrypt_leaves_the_saved_state_al
     assert registry.get_secrets_as_env_vars("$SAVED") == {"SAVED": "saved-value"}
 
 
+@pytest.mark.parametrize("reader_key", ["another-key", None], ids=["other-key", "none"])
+def test_token_with_a_stray_character_is_still_an_encrypted_value(
+    tmp_path, agent_with_key, reopen, reader_key, saved
+):
+    """The cipher skips a character outside the base64 alphabet and reads the
+    token around it. A state whose only token got such a character, by a hand
+    edit, is therefore still one that another key cannot read and must not
+    save."""
+    conversation_id = saved("right-key", agent_with_key)
+    base_state = _saved_state_file(tmp_path)
+    token = json.loads(base_state.read_text())["agent"]["llm"]["api_key"]
+    assert base_state.read_text().count(token) == 1
+    altered = token[:40] + "\u00e9" + token[40:]
+    base_state.write_text(base_state.read_text().replace(token, altered))
+    edited = base_state.read_bytes()
+
+    resumed = reopen(reader_key, conversation_id)
+    resumed.update_secrets({"POSTED": "posted-value"})
+    resumed.close()
+
+    _assert_not_written(base_state, edited)
+    assert _agent_key(reopen("right-key", conversation_id)) == "agent-key"
+
+
 def test_secret_added_to_a_state_whose_only_token_is_one_of_another_system(
     tmp_path, agent_without_key, reopen, saved
 ):
