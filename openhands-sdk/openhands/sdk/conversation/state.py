@@ -308,6 +308,19 @@ class ConversationState(OpenHandsModel):
         "See https://docs.openhands.dev/sdk/guides/convo-persistence#how-state-persistence-works",
     )
 
+    # Latest /goal loop status, kept on the state so it is never searched for
+    # in the event log (which can hold tens of thousands of events).
+    goal: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Latest status of this conversation's /goal loop, as a GoalStatus "
+            "payload (active, status, iteration, max_iterations, objective, "
+            "verdict). ``None`` if no goal loop has run, or for conversations "
+            "saved before this field existed. Each change is also published as "
+            "a ConversationStateUpdateEvent with key 'goal'."
+        ),
+    )
+
     # Hook configuration for the conversation
     hook_config: HookConfig | None = Field(
         default=None,

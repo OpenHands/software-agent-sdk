@@ -7,6 +7,8 @@ from openhands.sdk.conversation.goal import (
     GoalController,
     GoalDone,
 )
+from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
+from openhands.sdk.event import HookExecutionEvent, MessageEvent
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.testing import TestLLM
 
@@ -22,6 +24,24 @@ def test_start_returns_objective():
     controller = GoalController("build x", _judge("{}"))
     assert controller.start() == "build x"
     assert controller.iteration == 0
+
+
+def test_a_hook_for_another_message_does_not_interrupt_the_goal():
+    prompt = MessageEvent(
+        source="user",
+        sender=GOAL_LOOP_SENDER,
+        llm_message=Message(role="user", content=[TextContent(text="build x")]),
+    )
+    veto = HookExecutionEvent(
+        hook_event_type="UserPromptSubmit",
+        hook_command="guard",
+        success=False,
+        blocked=True,
+        exit_code=2,
+        message_id="another-message",
+    )
+    controller = GoalController("build x", _judge('{"score": 1, "complete": true}'))
+    assert isinstance(controller.on_run_finished([veto, prompt]), GoalDone)
 
 
 def test_continue_when_incomplete():

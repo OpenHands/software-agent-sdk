@@ -16,7 +16,7 @@ ACP model discovery is a separate pre-conversation request: a throwaway
 session reports the real adapter's models, while a local launch failure
 returns a structured error. Neither creates a persisted conversation.
 
-Source: `openhands-agent-server/openhands/agent_server/llm_router.py`, `openhands-agent-server/openhands/agent_server/provider_connections_router.py`, `openhands-agent-server/openhands/agent_server/acp_router.py`, `openhands-sdk/openhands/sdk/agent/acp_model_discovery.py`, `openhands-sdk/openhands/sdk/settings/acp_providers.py`, `openhands-sdk/openhands/sdk/llm/provider_connection_store.py`, `openhands-sdk/openhands/sdk/llm/utils/unverified_models.py`, `openhands-sdk/openhands/sdk/llm/utils/verified_models.py`, `clients/typescript/src/client/llm-client.ts`, `clients/typescript/src/client/acp-client.ts`
+Source: `openhands-agent-server/openhands/agent_server/llm_router.py`, `openhands-agent-server/openhands/agent_server/provider_connections_router.py`, `openhands-agent-server/openhands/agent_server/acp_router.py`, `openhands-sdk/openhands/sdk/agent/acp_model_discovery.py`, `openhands-sdk/openhands/sdk/settings/acp_providers.py`, `openhands-sdk/openhands/sdk/llm/provider_connection_store.py`, `openhands-sdk/openhands/sdk/llm/utils/unverified_models.py`, `openhands-sdk/openhands/sdk/llm/utils/verified_models.py`, `clients/typescript/src/client/llm-client.ts`, `clients/typescript/src/client/acp-client.ts`, `openhands-sdk/openhands/sdk/settings/acp_install_catalog.py`
 
 Needs: `llm`, `node`, `network`
 
@@ -30,7 +30,7 @@ Routes: `GET /api/llm/providers`, `GET /api/llm/models`,
 
 - `F23.acp-discovery-errors`: `POST /api/acp/models` requires a session key, validates `agent_settings`, and reports a missing local executable as HTTP 200 with `error.code: ACPSpawnError`, no models and no new conversation; `refresh: true` reports the same failure; `ACPClient.discoverModels` exposes the same structured errors and rejects unauthorized calls.
 - `F23.acp-discovery-antigravity`: `acp_server: antigravity` (Google Antigravity) is an accepted provider whose default command is the native `agy acp`, not an `npx` package: without `agy` on the server's `PATH`, discovery answers 200 with `error.code: ACPSpawnError` naming `agy`, and an unknown `acp_server` is 422 listing the accepted providers, `antigravity` among them.
-- `F23.acp-discovery-live`: the real Claude Code ACP adapter reports its default and offered models through REST and TypeScript `ACPClient.discoverModels`; a repeated request and `refresh: true` return the same catalog without persisting any conversation or probe directory.
+- `F23.acp-discovery-live`: the real Claude Code ACP adapter reports its name and version, its default and offered models, and its current and offered effort levels (`current_effort`, `available_efforts`, and `efforts_by_model` per listed model) through REST and TypeScript `ACPClient.discoverModels`; a repeated request and `refresh: true` return the same catalog without persisting any conversation or probe directory.
 - `F23.auth-required`: all seven routes answer 401 `{"detail": "Unauthorized"}` without a valid `X-Session-API-Key`, and nothing is created.
 - `F23.providers`: `GET /api/llm/providers` returns LiteLLM's provider names, sorted and unique, including `deepseek`, `openai` and `anthropic`.
 - `F23.models`: `GET /api/llm/models` returns every LiteLLM model, sorted and unique, with no `bedrock`-prefixed id, including `deepseek/deepseek-flash`.
@@ -792,6 +792,8 @@ Preconditions:
     | control-agent-server api POST /api/acp/models --stdin --timeout 180 --expect 200 \
       --check error missing --check agent_name exists --check current_model_id exists --check supports_runtime_model_switch eq true \
       --check available_models contains '"model_id": "sonnet"' --check available_models contains '"model_id": "haiku"' \
+      --check agent_name eq @agentclientprotocol/claude-agent-acp --check agent_version exists --check current_effort eq default \
+      --check available_efforts contains '"value": "max"' --check efforts_by_model.sonnet contains '"value": "high"' --check efforts_by_model.haiku contains '"value": "high"' \
       --raw-out "$F23/acp-models.json" --save F23.acp-discovery-live/rest
   test -f clients/typescript/dist/clients.js || (cd clients/typescript && npm ci && npm run build)
   cat > "$F23/ts_acp_live.mjs" <<'JS'
@@ -830,13 +832,21 @@ Preconditions:
   control-agent-server api GET /api/conversations/count --check . eq "$ACP_COUNT"
   control-agent-server state ls 'server/workspace/conversations/.acp-model-discovery-*' --expect-count 0
   ```
-  REST reports the real adapter's model catalog. The TypeScript consumer
+  REST reports the real adapter's name, version, model catalog and effort
+  levels. With claude-agent-acp every listed model offers `default`, `low`,
+  `medium`, `high`, `xhigh` and `max`, and a fresh session reads `default`.
+  The TypeScript consumer
   receives the same response on a repeated request and the same default
   and offered models after an explicit refresh. The conversation count
   stays unchanged and discovery removes its temporary probe directory.
 
 ## Gotchas
 
+- Agent Canvas builds the Claude Code command from the pinned
+  `@openhands/typescript-client`'s `ACP_PROVIDERS`, so it starts the adapter
+  version this checkout pins only after it moves to a release with that pin;
+  until then its picker lists the older adapter's models
+  ([OpenHands/OpenHands#21023](https://github.com/OpenHands/OpenHands/issues/21023)).
 - Agent Canvas does not offer `antigravity` yet: its ACP preset list has
   its own five providers, and a profile with `acp_server: antigravity` opens
   there as Custom with an empty command
