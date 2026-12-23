@@ -5,10 +5,11 @@ description: Implement or review a bounded local OpenHands SDK run_goal evaluato
 
 # Implement an application completion check
 
-Start with the artifact or evidence the host can trust. Decide which question the
-evaluator can answer. A solver may only need to attempt a task. A verifier may
-need to pass independent behavioral checks. The same event can establish the first
-and say nothing about the second.
+Decide what completion means for this application. In a benchmark rollout the
+only goal may be to give the agent a chance to work when it stops early. A
+workspace observation and an explicit finish can establish that the agent tried.
+The benchmark grades the result separately. For an artifact-producing task,
+inspect the actual output against the requested contract.
 
 ## Pick the boundary
 
@@ -66,9 +67,9 @@ iteration limit. Check the actual evidence even on the last allowed attempt.
   routing it. Let unexpected checker exceptions propagate.
 - `Continue(feedback)` needs nonempty, safe guidance. Name the failing item,
   show the observed discrepancy, and suggest an action available to this agent.
-  For example, “Storage is missing. Classify it as local or external and resend
-  the full JSON object.” Keep private examples, expected answers and raw logs
-  out of the correction.
+  For example, “You described a plan. Inspect the workspace, then use Finish
+  to report the result or a concrete blocker.” Keep private examples, expected
+  answers and raw logs out of the correction.
 - For repeated failures, compare evidence of progress and the failure reason
   before spending another follow-up. Enforce model usage and time limits separately.
   Two follow-ups permit at most three evaluations. Tool calls and provider retries
@@ -78,20 +79,31 @@ Accept only `result.status == "complete"` as success. Handle `stopped`, `capped`
 and `interrupted` explicitly. Preserve a terminal decision for the work assessed.
 Let the SDK suppress stale corrections after a pause, new input or branch change.
 
+## Guard against an early stop
+
+Use the [rollout example](../../../examples/01_standalone_sdk/64_goal_rollout.py)
+when the task calls for workspace interaction and an explicit Finish. Create a
+fresh guard for each task. For tasks that can be answered directly, a tool
+requirement can encourage pointless actions.
+
+| What the agent did | How the example responds |
+| --- | --- |
+| Called Finish before using the workspace | Ask for an attempt in the same conversation. Stop if the agent repeats the omission. |
+| Inspected the workspace, then stopped with a text reply | Retain the observation and request Finish. An earlier Finish has expired. |
+| Called Finish after the inspection | Accept the rollout, even when no files changed. Leave correctness to the benchmark. |
+
+Choose evidence appropriate to the available tools. Planning alone or an
+invalid tool call is weak evidence. A command that ran and reported failing
+tests can still demonstrate an attempt. Avoid revealing private grades, asking
+for a particular answer, or forcing a diff.
+
 ## Exercise the contract
 
-Run [three scripted examples](../../../examples/01_standalone_sdk/64_goal_evaluators.py)
-from a configured SDK checkout. Use the local cost map to avoid a network lookup.
+Run the example in a configured SDK checkout with the local cost map.
 
 ```sh
-LITELLM_LOCAL_MODEL_COST_MAP=True .venv/bin/python examples/01_standalone_sdk/64_goal_evaluators.py
+LITELLM_LOCAL_MODEL_COST_MAP=True .venv/bin/python examples/01_standalone_sdk/64_goal_rollout.py
 ```
-
-| Example | Evidence to inspect | Regression to try |
-| --- | --- | --- |
-| Solver | A successful read and Finish | Finish without inspecting the workspace |
-| Services | Coverage and allowed labels in the latest answer | A correct answer in history and a missing field now |
-| Verifier | An independent control set | A rule that accepts the reference but rejects a valid alternative |
 
 Use `TestLLM.from_messages` with real tools for reproducible checks. Seed an old
 turn with `conversation.send_message(...)` and `conversation.run()` before
@@ -99,9 +111,7 @@ starting the goal. Inspect messages with `sender == "goal"` to see which prompts
 were sent, and compare `llm.call_count` with the expected model calls. Include a
 first-attempt success, a correctable failure, an irrecoverable blocker, and a
 failure at the follow-up limit. Verify what the next attempt receives and that
-a terminal decision causes no extra model call. For a verifier, distinguish
-a measured failure from missing evidence or a broken runner. The latter cannot
-justify grading a candidate.
+a terminal decision causes no extra model call.
 
 For a file-based check see [the artifact example](../../../examples/01_standalone_sdk/63_goal_completion_check.py).
 Run `uv run pytest tests/sdk/conversation/goal` when changing the SDK contract.
