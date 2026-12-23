@@ -37,6 +37,7 @@ Examples: `examples/01_standalone_sdk/40_acp_agent_example.py`
 - `S21.masking`: secret values are masked in relayed message and thought chunks, tool-call fields and terminal output, fork text and the persisted turn; a masking failure fails safe. Unit: `tests/sdk/agent/test_acp_agent.py::TestACPBridgeMasking`, `::TestMaskJsonValue`, `::TestACPStepMasksPersistedTurn`. Example: none. Real-LLM: none.
 - `S21.tracing`: with observability on, each turn emits an `LLM` span whose output is the assistant message and child TOOL spans with output and the ACP call id, all marked ACP with the server name; the prompt is capped and masked (dropped if masking fails); tracing is inert when disabled and a broken backend never breaks the turn. Unit: `tests/sdk/agent/test_acp_tracing.py`. Example: none. Real-LLM: none.
 - `S21.cleanup`: on POSIX the server starts in its own process group, and `close()` (also through `Conversation.close()`) terminates that whole group, so helper processes the server started do not outlive it; it waits a bounded time before killing, closes the executor, is idempotent and error-tolerant, and an atexit hook (weak, not retaining the agent) cleans up forgotten agents. Unit: `tests/sdk/agent/test_acp_agent.py::TestACPAgentCleanup`, `::TestACPProcessGroupShutdown`, `::TestFilterJsonrpcLines`. Example: `examples/01_standalone_sdk/40_acp_agent_example.py` (calls `agent.close()`). Real-LLM: none.
+- `S21.close-mid-prompt`: `agent.close()` called from another thread while `Conversation.run()` is inside a turn (prompt in flight, or waiting out a retry back-off) ends that turn at once, with no further attempt and no rest of the back-off. The step raises `ACPAgentClosedError` (`openhands.sdk.agent.acp_agent`, a `RuntimeError`), `run()` raises `ConversationRunError` caused by it, the status is `error`, and the conversation holds one `ConversationErrorEvent` with code `ACPAgentClosed`. Unit: `tests/sdk/agent/test_acp_agent.py::TestACPPromptRetry` (`test_close_during_*`, `test_*_reports_closed_agent*`). Example: none. Real-LLM: none.
 - `S21.live-turn`: a full conversation against a real ACP server (text turn, image turn, `ask_agent`) produces a reply and a non-zero cost. Unit: **none (untested)**. Example: `examples/01_standalone_sdk/40_acp_agent_example.py`. Real-LLM: none (only the example on the `test-examples` label).
 
 ## How to get to it (agent POV)
@@ -251,6 +252,19 @@ Preconditions:
     --check program_survived eq true
   ```
   The server runs as the leader of its own process group, not the program's, and its helper child is in that group. Closing the agent (or only the conversation) signals the whole group, so neither the server nor its helper is left running, and the program itself is not signalled.
+- **Close the agent while a turn runs (`S21.close-mid-prompt`, `S21.cleanup`).** `programs/S21/acp_close_mid_prompt.py`: `run()` runs on a thread and the main thread calls `agent.close()`. Two cases, reported as `hang` and `backoff`: a `[hang]` prompt, whose `session/prompt` never answers, closed 1.5 s after the server journals the prompt; and a `[flaky]` prompt, whose first attempt fails with `-32603`, closed 1.5 s into the SDK's 5 s retry back-off.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S21/acp_close_mid_prompt --timeout 300 \
+    --check hang.prompts_sent eq 1 --check hang.run_returned eq true --check hang.seconds_after_close lt 2 \
+    --check hang.raised.0.type eq ConversationRunError --check hang.raised.1.type eq ACPAgentClosedError \
+    --check hang.raised.1.is_runtime_error eq true --check hang.status eq error \
+    --check hang.error_codes eq '["ACPAgentClosed"]' \
+    --check backoff.prompts_sent eq 1 --check backoff.run_returned eq true --check backoff.seconds_after_close lt 2 \
+    --check backoff.raised.1.type eq ACPAgentClosedError --check backoff.status eq error \
+    --check backoff.error_codes eq '["ACPAgentClosed"]'
+  ```
+  In both cases `run()` returns within a fraction of a second of `close()`, the prompt was sent once (the back-off is not slept out and no retry is sent), `run()` raises `ConversationRunError` caused by `ACPAgentClosedError`, the status is `error`, and the one error event has code `ACPAgentClosed`.
 - **A Codex binary with file credentials (`S21.file-secrets`, `S21.auth-selection`, `S21.model-selection`, `S21.secrets-env`).** The server is launched by path as `<run>/bin/codex-acp`, the form a pinned install takes. It reports `codex-acp` and offers the auth methods `chat-gpt` and `api-key`. `acp_model="gpt-5.5/high"` (the legacy `<model>/<effort>` form), and `CODEX_HOME` points at an ambient directory. There are two runs:
   - `CODEX_API_KEY` only, no isolation.
   - A ChatGPT `CODEX_AUTH_JSON` plus `CODEX_API_KEY` and a Gemini `GOOGLE_APPLICATION_CREDENTIALS_JSON`, with `acp_isolate_data_dir=True`.
@@ -366,7 +380,7 @@ Preconditions:
     --check probes.claude-code.current_in_models eq true --check probes.codex.current_in_models eq true \
     --check probes.gemini-cli.current_in_models eq true --check probes.pi.current_in_models eq true
   ```
-  Antigravity is not probed: its `agy` binary is installed by the user (none here) and needs a Google sign-in. Here all six `npx` providers passed in about 90 s: claude-agent-acp 0.99.1, codex-acp 2.2.2, gemini-cli 0.46.0, Kimi Code CLI 0.38.0, OpenCode 1.18.23 and pi-acp 0.0.33 (the versions the install catalog pins).
+  Antigravity is not probed: its `agy` binary is installed by the user (none here) and needs a Google sign-in. Here all six `npx` providers passed in about 90 s: claude-agent-acp 0.119.2, codex-acp 2.2.2, gemini-cli 0.46.0, Kimi Code CLI 0.38.0, OpenCode 1.18.23 and pi-acp 0.0.33 (the versions the install catalog pins).
 - **Example 40 with Claude Code (`S21.live-turn`, `S21.step`, `S21.ask-agent`, `S21.usage-cost`), blocked: needs `ANTHROPIC_API_KEY` (optionally `ANTHROPIC_BASE_URL` for a LiteLLM proxy), plus `npx` and network for the image URL.** Run it from the repo root. The agent lists the `openhands-sdk/openhands/sdk/agent/` files, describes the python.org image and answers the `ask_agent` question. The example prints `EXAMPLE_COST` twice, then `Done!`.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
