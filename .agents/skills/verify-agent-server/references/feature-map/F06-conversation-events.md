@@ -65,7 +65,7 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.send-sender-errors`: a `sender_conversation_id` naming an unknown conversation (422 `Sender conversation not found`), the receiving conversation itself (422 `A conversation cannot message itself`) or a non-UUID (422 at `sender_conversation_id`) is refused and nothing is appended.
 
 - `F06.send-message-id`: `POST .../events` with a sender-chosen `message_id` (a UUID) saves the `MessageEvent` under that id. Sent again with the same `message_id`, also after a restart, it answers 200 and saves nothing, whatever its content; without the field, the same body sent twice is saved twice. A non-UUID is a 422 at `message_id`.
-- `F06.send-message-id-run`: sent again with `run: true`, a message whose first try was saved but refused a run slot (429) starts the run, also while the conversation is paused; a pause or interrupt in between wins and nothing runs. Once a run has handled it, sending it again starts none, even when a later message was saved with `run: false`. After a server restart only an idle conversation starts the run; a paused one stays paused until `POST .../run`.
+- `F06.send-message-id-run`: sent again with `run: true`, a message whose first try was saved but refused a run slot (429) starts the run if the conversation is idle and the message is the latest event the agent reads. Once a run has handled it, sending it again starts none, even when a later message was saved with `run: false`. A paused conversation stays paused until `POST .../run`.
 
 - `F06.send-during-tool-call`: `POST .../events` to a conversation whose agent is inside a long tool call answers at once, before the tool call ends; the message is held in memory and saved to the log when the step ends (after its observations) or the run stops.
 
@@ -815,21 +815,20 @@ Preconditions:
 
 - **A refused message sent again (`F06.send-message-id-run`).** `HOLD` runs
   again and takes the only run slot, so two real-model conversations are
-  refused their run: `AGAIN` is paused before the first try, `STOPPED` after
-  it. The interrupt then frees the slot.
+  refused their run, and `STOPPED` is then paused. The interrupt frees the
+  slot.
 
   Requires: `F06.send-while-running`
   ```sh
   AGAIN=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
   STOPPED=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
-  control-agent-server api POST "/api/conversations/$AGAIN/pause" --expect 200
   control-agent-server api POST "/api/conversations/$HOLD/run" --expect 200
   AGAIN_MID=$(python3 -c 'import uuid; print(uuid.uuid4())')
   AGAIN_BODY="{\"content\":[{\"type\":\"text\",\"text\":\"QA_F06_AGAIN: reply with one short word and use no tools.\"}],\"run\":true,\"message_id\":\"$AGAIN_MID\"}"
   for _ in 1 2; do
     control-agent-server api POST "/api/conversations/$AGAIN/events" --json "$AGAIN_BODY" --expect 429
   done
-  control-agent-server api GET "/api/conversations/$AGAIN" --check execution_status eq paused
+  control-agent-server api GET "/api/conversations/$AGAIN" --check execution_status eq idle
   control-agent-server api POST "/api/conversations/$STOPPED/events" --json "$AGAIN_BODY" --expect 429
   control-agent-server api POST "/api/conversations/$STOPPED/pause" --expect 200
   control-agent-server api POST "/api/conversations/$HOLD/interrupt" --expect 200
@@ -850,13 +849,15 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$STOPPED" --check execution_status eq paused
   control-agent-server api GET "/api/conversations/$STOPPED/events/search" --query kind=MessageEvent \
     --check items len-eq 1 --check items.0.id eq "$AGAIN_MID" --save F06.send-message-id-run/stopped
+  control-agent-server api POST "/api/conversations/$STOPPED/run" --expect 200
+  control-agent-server conversation wait "$STOPPED" --until finished --timeout 120
   ```
   Both refused tries on `AGAIN` answer 429 and leave one saved message. With
-  the slot free, the same request starts the run, although the conversation
-  was paused. Once that run has finished, the request starts none, even with
-  a later `run: false` message waiting: ten seconds on, the log holds the
-  message, one answer and the later message. `STOPPED` was paused after its
-  refusal, so the same request answers 200 and it stays paused, unanswered.
+  the slot free, the same request starts the run. Once that run has
+  finished, the request starts none, even with a later `run: false` message
+  waiting: ten seconds on, the log holds the message, one answer and the later
+  message. `STOPPED` is paused, so the same request answers 200 and it stays
+  paused, unanswered, until `POST /run`.
 
 - **Streamed deltas are transient (`F06.ws-streaming-deltas`).** A real
   streamed reply sends token deltas live, while REST history and a later
