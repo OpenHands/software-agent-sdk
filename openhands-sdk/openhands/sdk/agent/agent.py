@@ -30,6 +30,7 @@ from openhands.sdk.agent.utils import (
     parse_tool_call_arguments,
     prepare_llm_messages,
 )
+from openhands.sdk.context.condenser import AgentResetCondenser
 from openhands.sdk.context.prompts.presets import PromptPreset, create_registry
 from openhands.sdk.conversation import (
     CancellationToken,
@@ -799,6 +800,51 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         preset = self._prompt_preset or PromptPreset.DEFAULT
         return create_registry(preset).build(ctx).dynamic
 
+    def _emit_context_warning(
+        self, state: ConversationState, on_event: ConversationCallbackType
+    ) -> bool:
+        """Record an advisory context warning, if one is due for this request."""
+        if not isinstance(self.condenser, AgentResetCondenser):
+            return False
+        warning = self.condenser.context_warning(state.view, self.llm)
+        if warning is None:
+            return False
+        on_event(warning)
+        return True
+
+    def _track_request_input(
+        self, state: ConversationState, on_event: ConversationCallbackType
+    ) -> ConversationCallbackType:
+        """Mark this step's response with user input its request did not see.
+
+        The state lock is released while the model generates, so a message can
+        be logged before the response that never saw it. An agent reset keeps
+        such input. Only the events logged during this step are read.
+        """
+        if not isinstance(self.condenser, AgentResetCondenser):
+            return on_event
+
+        request_end = len(state.events)
+        unseen: tuple[EventID, ...] | None = None
+
+        def record_response(event: Event) -> None:
+            nonlocal unseen
+            if isinstance(event, (MessageEvent, ActionEvent)) and (
+                event.source == "agent"
+            ):
+                # Every action of a response came from the same request.
+                if unseen is None:
+                    unseen = tuple(
+                        e.id
+                        for e in state.events[request_end:]
+                        if isinstance(e, MessageEvent) and e.source == "user"
+                    )
+                if unseen:
+                    event = event.model_copy(update={"unseen_user_message_ids": unseen})
+            on_event(event)
+
+        return record_response
+
     @staticmethod
     def _mark_conversation_finished(state: ConversationState) -> None:
         state.transition(ConversationExecutionStatus.FINISHED, "agent finished")
@@ -959,6 +1005,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             return
 
         _messages = _messages_or_condensation
+        if self._emit_context_warning(state, on_event):
+            _messages = prepare_llm_messages(state.view, llm=self.llm)
 
         if _should_handle_non_multimodal_image_input(self.llm, _messages):
             if VISION_INSPECT_TOOL_NAME in self.tools_map:
@@ -995,6 +1043,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             f"{json.dumps([m.model_dump() for m in _messages[1:]], indent=2)}"
         )
 
+        on_event = self._track_request_input(state, on_event)
         try:
             llm_response = self.llm.generate(
                 messages=_messages,
@@ -1180,6 +1229,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             return
 
         _messages = _messages_or_condensation
+        if self._emit_context_warning(state, on_event):
+            _messages = prepare_llm_messages(state.view, llm=self.llm)
 
         if _should_handle_non_multimodal_image_input(self.llm, _messages):
             if VISION_INSPECT_TOOL_NAME in self.tools_map:
@@ -1216,6 +1267,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             f"{json.dumps([m.model_dump() for m in _messages[1:]], indent=2)}"
         )
 
+        on_event = self._track_request_input(state, on_event)
         try:
             # Release the state lock for just the network wait so send_message()
             # and state snapshots aren't blocked for the whole response. No-op

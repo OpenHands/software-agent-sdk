@@ -4,6 +4,7 @@ from openhands.sdk.event.condenser import (
     Condensation,
     CondensationRequest,
     CondensationSummaryEvent,
+    ContextWarningEvent,
 )
 from openhands.sdk.event.confirmation import (
     ConfirmationDecision,
@@ -65,6 +66,7 @@ __all__ = [
     "CondensationSummaryEvent",
     "ConfirmationDecision",
     "ConfirmationDecisionEvent",
+    "ContextWarningEvent",
     "ConversationStateUpdateEvent",
     "HookExecutionEvent",
     "LLMCompletionLogEvent",

@@ -72,6 +72,14 @@ class ActionEvent(LLMConvertibleEvent):
             ", while `action` does not."
         ),
     )
+    unseen_user_message_ids: tuple[EventID, ...] = Field(
+        default=(),
+        exclude_if=lambda ids: not ids,
+        description=(
+            "IDs of user messages logged after this response's request was "
+            "prepared, so the model did not see them. Agent reset keeps them."
+        ),
+    )
     llm_response_id: EventID = Field(
         description="Response ID returned by the LLM adapter. Providers may reuse IDs."
     )

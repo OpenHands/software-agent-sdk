@@ -9,7 +9,7 @@ from pydantic import SecretStr
 from openhands.sdk import LLM, LocalConversation
 from openhands.sdk.agent import Agent
 from openhands.sdk.agent.acp_agent import ACPAgent
-from openhands.sdk.context.condenser import LLMSummarizingCondenser
+from openhands.sdk.context.condenser import AgentResetCondenser, LLMSummarizingCondenser
 from openhands.sdk.context.view import View
 from openhands.sdk.conversation.persistence_const import BASE_STATE
 from openhands.sdk.conversation.state import (
@@ -570,6 +570,36 @@ def test_switch_reasoning_effort_rejects_models_without_effort(empty_profile_sto
 
     with pytest.raises(ValueError, match="does not support"):
         conv.switch_reasoning_effort("low")
+
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_switch_llm_updates_only_matching_emergency_summarizer(tmp_path, independent):
+    initial = LLM(model="litellm_proxy/old", api_key=SecretStr("old-test-key"))
+    fallback = initial.model_copy(update={"usage_id": "condenser"})
+    if independent:
+        fallback = fallback.model_copy(update={"api_key": SecretStr("other-test-key")})
+    reset = AgentResetCondenser(
+        warning_thresholds=(0.7,),
+        hard_condenser=LLMSummarizingCondenser(llm=fallback, keep_first=2),
+    )
+    new = LLM(model="litellm_proxy/new", api_key=SecretStr("new-test-key"))
+    conv = LocalConversation(
+        agent=Agent(llm=initial, condenser=reset, tools=[]), workspace=tmp_path
+    )
+    try:
+        conv.switch_llm(new)
+        switched = conv.state.agent.condenser
+        assert isinstance(switched, AgentResetCondenser)
+        assert switched.warning_thresholds == (0.7,)
+        assert switched.hard_condenser is not None
+        assert switched.hard_condenser.keep_first == 2
+        summary = switched.hard_condenser.llm
+        expected = fallback if independent else new
+        assert summary.model == expected.model
+        assert summary.api_key == expected.api_key
+        assert summary.usage_id == "condenser"
+    finally:
+        conv.close()
 
 
 def test_switch_llm_refreshes_llm_condenser_credentials(
