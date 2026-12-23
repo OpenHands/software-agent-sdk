@@ -23,12 +23,12 @@ from tests.agent_server.stress.scripts import (
     start_conversation_with_test_llm,
     text_message,
 )
-from tests.sdk.conversation.local.test_send_message_during_step import (
+from tests.sdk.conversation.step_hold_tool import (
     GATE,
     SEND_BUDGET_SECS,
     TOOL_TIMEOUT_SECS,
-    _StepHoldTool,
-    _tool_call_message,
+    StepHoldTool,
+    step_hold_call,
 )
 
 
@@ -183,8 +183,8 @@ async def test_resend_during_a_running_step_returns_at_once(
     conversation_service, tmp_path
 ):
     """The step holds the state lock, which the resend must not wait for."""
-    llm = TestLLM.from_messages([_tool_call_message(), text_message("answered")])
-    tools = [Tool(name=_StepHoldTool.name)]
+    llm = TestLLM.from_messages([step_hold_call(), text_message("answered")])
+    tools = [Tool(name=StepHoldTool.name)]
     event_service = await _start(conversation_service, tmp_path, llm, tools)
     message_id = uuid4()
     GATE.started.clear()

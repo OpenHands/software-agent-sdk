@@ -290,9 +290,11 @@ async def send_message(
     conversations (422 otherwise).
 
     With ``message_id``, the request can be sent again after a lost or failed
-    response: the message is saved once, under that id. If the first try saved
-    it but could not start the run, sending it again with ``run`` starts it. A
-    paused conversation stays paused: call its /run endpoint.
+    response: the message is saved once, under that id. Sending it again with
+    ``run`` starts a run only while the conversation is idle and the message is
+    still the latest one the agent would read; otherwise it answers 200 without
+    starting one. If the message still waits for a run then, as in a paused
+    conversation or with a later message saved after it, call the /run endpoint.
     """
     content = list(request.content)
     sender: str | None = None

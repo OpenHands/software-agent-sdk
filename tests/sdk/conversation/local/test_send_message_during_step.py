@@ -3,8 +3,7 @@
 import asyncio
 import threading
 import time
-from collections.abc import Sequence
-from typing import Any, ClassVar
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -21,71 +20,16 @@ from openhands.sdk.event import (
     MessageEvent,
     ObservationEvent,
 )
-from openhands.sdk.llm import Message, MessageToolCall, TextContent
+from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.testing import TestLLM
-from openhands.sdk.tool import (
-    Action,
-    Observation,
-    Tool,
-    ToolDefinition,
-    ToolExecutor,
-    register_tool,
+from openhands.sdk.tool import Tool
+from tests.sdk.conversation.step_hold_tool import (
+    GATE,
+    SEND_BUDGET_SECS,
+    TOOL_TIMEOUT_SECS,
+    StepHoldTool,
+    step_hold_call,
 )
-
-
-# Longer than the assertions below, so a blocked send_message fails them
-# instead of hanging the suite.
-TOOL_TIMEOUT_SECS = 5.0
-SEND_BUDGET_SECS = 2.0
-
-
-class _Gate:
-    def __init__(self) -> None:
-        self.started = threading.Event()
-        self.release = threading.Event()
-
-    def block(self) -> None:
-        self.started.set()
-        self.release.wait(TOOL_TIMEOUT_SECS)
-
-
-GATE = _Gate()
-
-
-class _StepHoldAction(Action):
-    pass
-
-
-class _StepHoldObservation(Observation):
-    @property
-    def to_llm_content(self) -> Sequence[TextContent]:
-        return [TextContent(text="unblocked")]
-
-
-class _StepHoldExecutor(ToolExecutor[_StepHoldAction, _StepHoldObservation]):
-    def __call__(
-        self, action: _StepHoldAction, conversation=None
-    ) -> _StepHoldObservation:
-        GATE.block()
-        return _StepHoldObservation()
-
-
-class _StepHoldTool(ToolDefinition[_StepHoldAction, _StepHoldObservation]):
-    name: ClassVar[str] = "block_until_released"
-
-    @classmethod
-    def create(cls, conv_state=None, **params) -> Sequence["_StepHoldTool"]:
-        return [
-            cls(
-                description="Blocks until the test releases it",
-                action_type=_StepHoldAction,
-                observation_type=_StepHoldObservation,
-                executor=_StepHoldExecutor(),
-            )
-        ]
-
-
-register_tool(_StepHoldTool.name, _StepHoldTool)
 
 
 class _GatedLLM(TestLLM):
@@ -94,21 +38,6 @@ class _GatedLLM(TestLLM):
     def completion(self, messages, tools=None, **kwargs: Any):  # type: ignore[override]
         GATE.block()
         raise RuntimeError("boom")
-
-
-def _tool_call_message() -> Message:
-    return Message(
-        role="assistant",
-        content=[TextContent(text="")],
-        tool_calls=[
-            MessageToolCall(
-                id="call_1",
-                name=_StepHoldTool.name,
-                arguments="{}",
-                origin="completion",
-            )
-        ],
-    )
 
 
 def _text(text: str) -> Message:
@@ -124,7 +53,7 @@ def _fresh_gate():
 
 
 def _conversation(tmp_path, llm: TestLLM) -> LocalConversation:
-    agent = Agent(llm=llm, tools=[Tool(name=_StepHoldTool.name)])
+    agent = Agent(llm=llm, tools=[Tool(name=StepHoldTool.name)])
     conversation = Conversation(agent=agent, workspace=str(tmp_path), visualizer=None)
     assert isinstance(conversation, LocalConversation)
     return conversation
@@ -165,7 +94,7 @@ def _run_in_thread(conversation: LocalConversation) -> tuple[threading.Thread, l
 
 
 def test_message_sent_twice_during_a_step_is_saved_once(tmp_path):
-    llm = TestLLM.from_messages([_tool_call_message(), _text("answered")])
+    llm = TestLLM.from_messages([step_hold_call(), _text("answered")])
     conversation = _conversation(tmp_path, llm)
     conversation.send_message("start")
     runner, errors = _run_in_thread(conversation)
@@ -183,7 +112,7 @@ def test_message_sent_twice_during_a_step_is_saved_once(tmp_path):
 
 
 def test_run_send_message_does_not_wait_for_tool(tmp_path):
-    llm = TestLLM.from_messages([_tool_call_message(), _text("answered")])
+    llm = TestLLM.from_messages([step_hold_call(), _text("answered")])
     conversation = _conversation(tmp_path, llm)
     conversation.send_message("start")
     runner, errors = _run_in_thread(conversation)
@@ -209,7 +138,7 @@ def test_run_send_message_does_not_wait_for_tool(tmp_path):
 
 @pytest.mark.asyncio
 async def test_arun_send_message_does_not_wait_for_tool(tmp_path):
-    llm = TestLLM.from_messages([_tool_call_message(), _text("answered")])
+    llm = TestLLM.from_messages([step_hold_call(), _text("answered")])
     conversation = _conversation(tmp_path, llm)
     conversation.send_message("start")
 
@@ -234,7 +163,7 @@ async def test_arun_send_message_does_not_wait_for_tool(tmp_path):
 
 
 def test_run_queued_messages_keep_their_order(tmp_path):
-    llm = TestLLM.from_messages([_tool_call_message(), _text("answered")])
+    llm = TestLLM.from_messages([step_hold_call(), _text("answered")])
     conversation = _conversation(tmp_path, llm)
     conversation.send_message("start")
     runner, _ = _run_in_thread(conversation)
@@ -276,7 +205,7 @@ def test_run_message_queued_during_failing_step_is_saved(tmp_path):
 async def test_arun_message_queued_before_interrupt_follows_the_cancelled_call(
     tmp_path,
 ):
-    llm = TestLLM.from_messages([_tool_call_message(), _text("unused")])
+    llm = TestLLM.from_messages([step_hold_call(), _text("unused")])
     conversation = _conversation(tmp_path, llm)
     conversation.send_message("start")
 
