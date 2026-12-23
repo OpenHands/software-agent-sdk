@@ -71,8 +71,8 @@
       "tracking": "https://github.com/OpenHands/software-agent-sdk/pull/6602"
     },
     {
-      "endpoints": ["POST /api/conversations/{}/ask_user/answer"],
-      "reason": "Client-ahead API for decision cards (ask_user), added with the Agent Server endpoint in the same PR.",
+      "endpoints": ["POST /api/conversations/{}/user_input/{}/answer"],
+      "reason": "Client-ahead API for answering requests for user input (decision cards), added with the Agent Server endpoint in the same PR.",
       "owner": "OpenHands SDK maintainers",
       "tracking": "https://github.com/OpenHands/software-agent-sdk/issues/5570"
     },

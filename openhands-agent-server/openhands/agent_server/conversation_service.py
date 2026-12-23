@@ -1315,11 +1315,18 @@ class ConversationService:
         conversation_id: UUID,
         children_index: dict[UUID, list[UUID]] | None,
     ) -> ConversationInfo | None:
-        if self._event_services is None:
+        event_services = self._event_services
+        if event_services is None:
             raise ServiceInactive()
+        event_service = event_services.get(conversation_id)
+        # A run can start or finish while its persisted snapshot is being read.
+        active_before = (
+            event_service.is_run_active()
+            if event_service is not None and event_service.is_open()
+            else None
+        )
         record = self._conversation_records.get(conversation_id)
         if record is None:
-            event_service = self._event_services.get(conversation_id)
             if event_service is None:
                 return None
             state = await event_service.get_state()
@@ -1328,11 +1335,32 @@ class ConversationService:
                 execution_status=state.execution_status,
             )
             self._conversation_records[conversation_id] = record
-            return _compose_conversation_info(
+            info = _compose_conversation_info(
                 event_service.stored, state, self._children_of(conversation_id)
             )
-        item = await self._catalog_item(conversation_id, record, children_index)
-        return item if isinstance(item, ConversationInfo) else None
+        else:
+            item = await self._catalog_item(conversation_id, record, children_index)
+            if not isinstance(item, ConversationInfo):
+                return None
+            info = item
+
+        current_service = event_services.get(conversation_id)
+        active_after = (
+            current_service.is_run_active()
+            if current_service is not None and current_service.is_open()
+            else None
+        )
+        if active_before is True or active_after is True:
+            run_active = True
+        elif (
+            current_service is event_service
+            and active_before is False
+            and active_after is False
+        ):
+            run_active = False
+        else:
+            run_active = None
+        return info.model_copy(update={"run_active": run_active})
 
     async def _catalog_item(
         self,
@@ -1995,6 +2023,7 @@ class ConversationService:
             gateway_run=gateway_run,
             initial_message=first_message,
             initial_sender=initial_sender,
+            initial_message_id=initial_message.message_id if initial_message else None,
             reuse_request=request,
             max_budget_per_run=request.max_budget_per_run,
         )
@@ -2007,6 +2036,7 @@ class ConversationService:
         run_slot: RunSlot,
         initial_message: Message | None,
         initial_sender: str | None = None,
+        initial_message_id: UUID | None = None,
         reuse_request: StartConversationRequest | None = None,
         max_budget_per_run: float | None = None,
         gateway_run: bool = False,
@@ -2048,7 +2078,10 @@ class ConversationService:
         try:
             if initial_message is not None:
                 await event_service.send_message(
-                    initial_message, False, sender=initial_sender
+                    initial_message,
+                    False,
+                    sender=initial_sender,
+                    message_id=initial_message_id,
                 )
                 await event_service.run(run_slot=run_slot)
 

@@ -17,7 +17,7 @@ recipe runs a real program on the built package (`clients/typescript/dist`)
 through `control-agent-server exec` and checks the server's own view through
 the REST API, the WebSocket or the disk afterwards.
 
-Source: `clients/typescript/src/`, `clients/typescript/README.md`, `clients/typescript/scripts/endpoint-audit.mjs`, `clients/typescript/scripts/generate-agent-server-api.mjs`, `clients/typescript/endpoint-audit.config.json`, `clients/typescript/package.json`
+Source: `clients/typescript/src/`, `clients/typescript/README.md`, `clients/typescript/scripts/endpoint-audit.mjs`, `clients/typescript/scripts/generate-agent-server-api.mjs`, `clients/typescript/endpoint-audit.config.json`, `clients/typescript/package.json`, `clients/typescript/package-lock.json`
 
 Needs: `llm`, `node`, `uvx`, `git`, `tmux`, `network`
 
