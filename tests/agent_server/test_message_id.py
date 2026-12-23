@@ -206,3 +206,30 @@ async def test_resend_after_a_restart_runs_the_latest_unanswered_message(
 
     assert status == ConversationExecutionStatus.FINISHED
     assert [source for source, _ in _messages(event_service)] == ["user", "agent"]
+
+
+async def test_resend_after_a_restart_leaves_a_paused_conversation_paused(
+    conversation_service, tmp_path
+):
+    """The log can't tell whether the pause came before or after the message."""
+    llm = TestLLM.from_messages([text_message("answered")])
+    event_service = await _start(conversation_service, tmp_path, llm)
+    await event_service.pause()
+    event_service._run_semaphore = asyncio.Semaphore(1)
+    message_id = uuid4()
+
+    with await RunSlot.acquire(event_service._run_semaphore):
+        with pytest.raises(ConversationRunLimitExceeded):
+            await event_service.send_message(
+                _user("hi"), run=True, message_id=message_id
+            )
+    event_service._unstarted_run_ids.clear()  # what a restart forgets
+
+    await event_service.send_message(_user("hi"), run=True, message_id=message_id)
+    assert event_service._run_task is None
+    assert llm.call_count == 0
+
+    await event_service.run()
+    status = await event_service.wait_for_run_completion(timeout=10)
+    assert status == ConversationExecutionStatus.FINISHED
+    assert [source for source, _ in _messages(event_service)] == ["user", "agent"]

@@ -1171,7 +1171,9 @@ class EventService:
         stopped since. After a server restart that memory is gone, so it is also
         true when the message is the latest event the agent would read in an idle
         conversation: then no run has seen it and nobody stopped it. State
-        updates after it don't count; the walk back is bounded.
+        updates after it don't count; the walk back is bounded. A paused
+        conversation stays paused then: pausing it again leaves no event, so the
+        log can't tell a stop before the message from one after it.
         """
         if message_id in self._unstarted_run_ids:
             return True
