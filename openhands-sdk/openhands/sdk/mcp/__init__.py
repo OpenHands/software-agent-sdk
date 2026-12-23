@@ -15,6 +15,7 @@ from openhands.sdk.mcp.config import (
 from openhands.sdk.mcp.exceptions import (
     MCPCapabilityNotSupportedError,
     MCPError,
+    MCPServerStartError,
     MCPTimeoutError,
 )
 from openhands.sdk.mcp.resources_prompts import (
@@ -88,6 +89,7 @@ __all__ = [
     "list_mcp_prompts",
     "render_mcp_prompt",
     "MCPError",
+    "MCPServerStartError",
     "MCPTimeoutError",
     "MCPCapabilityNotSupportedError",
 ]

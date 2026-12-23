@@ -19,6 +19,19 @@ class MCPTimeoutError(MCPError):
         super().__init__(message)
 
 
+class MCPServerStartError(MCPError):
+    """Exception raised when an MCP server added at runtime fails to start.
+
+    ``server_name`` names the server; the original error is the ``__cause__``.
+    """
+
+    server_name: str
+
+    def __init__(self, server_name: str, message: str):
+        self.server_name = server_name
+        super().__init__(message)
+
+
 class MCPCapabilityNotSupportedError(MCPError):
     """Exception raised when a server does not implement a requested capability.
 

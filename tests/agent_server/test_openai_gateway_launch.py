@@ -55,7 +55,7 @@ def _launch(config: Config, request: StartConversationRequest) -> ResolvedLaunch
     settings = stores.settings.load() or PersistedSettings()
     source = launch_source(
         request,
-        lambda: server_launch_stores(settings, stores, config.cipher),
+        lambda: server_launch_stores(settings, stores, config.cipher, ()),
         config.cipher,
     )
     assert isinstance(source, ResolvedLaunch)

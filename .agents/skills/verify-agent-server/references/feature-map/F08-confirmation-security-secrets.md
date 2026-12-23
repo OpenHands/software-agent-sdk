@@ -11,7 +11,7 @@ name gets it as an environment variable, its value is masked as
 `<secret-hidden>` in observations and in what the model sees, and it is
 encrypted at rest. Start-time `confirmation_policy`, `security_analyzer` and
 `secrets` fields of `POST /api/conversations` belong to the lifecycle family;
-`POST .../run` (how the Python SDK accepts) belongs to the run family.
+`POST .../run` (which the Python SDK's `run()` uses to accept without recording a decision) belongs to the run family.
 
 Source: `openhands-agent-server/openhands/agent_server/conversation_router.py`, `openhands-agent-server/openhands/agent_server/event_router.py`, `openhands-agent-server/openhands/agent_server/event_service.py`, `openhands-agent-server/openhands/agent_server/models.py`, `openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py`, `openhands-sdk/openhands/sdk/conversation/secret_registry.py`, `openhands-sdk/openhands/sdk/conversation/state.py`, `openhands-sdk/openhands/sdk/security/`, `openhands-sdk/openhands/sdk/secret/secrets.py`, `openhands-agent-server/openhands/agent_server/local_secret_resolver.py`, `openhands-sdk/openhands/sdk/agent/agent.py`, `openhands-tools/openhands/tools/terminal/impl.py`
 
@@ -27,23 +27,31 @@ Routes: `POST /api/conversations/{conversation_id}/events/respond_to_confirmatio
 - `F08.policy-set`: `POST .../confirmation_policy` switches between `AlwaysConfirm`, `ConfirmRisky` (with `threshold` and `confirm_unknown`) and `NeverConfirm`; GET, `base_state.json` and a `confirmation_policy` state update on the events socket reflect each change at once.
 - `F08.policy-errors`: an unknown policy kind, a `threshold` of `UNKNOWN` or an unknown level, and a missing or empty `policy` are 422; an unknown conversation is 404; no key is 401; the stored policy is unchanged.
 - `F08.always-confirm-wait`: after a runtime switch to `AlwaysConfirm`, the agent's next terminal action parks the conversation in `waiting_for_confirmation` (pushed on the socket) with the `ActionEvent` recorded, no observation, and the command not run.
-- `F08.confirm-accept`: `accept: true` runs the pending command (observation and file on disk) and the run continues to `finished`.
-- `F08.confirm-reject`: `accept: false` records one `UserRejectObservation` with the given reason (REST and socket) and returns to `idle` without running the command; a second reject is a no-op, and a later accept only resumes the agent.
+- `F08.confirm-accept`: `accept: true` records one `ConfirmationDecisionEvent` (source `user`, `decision` `approved`, `action_ids` the ids of the pending `ActionEvent`s) ahead of the command's observation, runs the pending command (observation and file on disk), and the run continues to `finished`; the model's next request has no message for the decision, and an accept with nothing pending records none. Same promise: `S13.confirm-decision-approve`.
+- `F08.confirm-reject`: `accept: false` records one `ConfirmationDecisionEvent` with `decision` `rejected` naming the pending action, followed by one `UserRejectObservation` with the given reason (both on REST and the socket), and returns to `idle` without running the command; the reason reaches the model only in the tool result; a second reject is a no-op, and a later accept only resumes the agent; neither records a decision. Same promise: `S13.confirm-decision-reject`.
 - `F08.confirm-errors`: a missing or non-boolean `accept` and a malformed id are 422; an unknown conversation is 404; no key is 401.
-- `F08.confirm-capacity`: with the server's run capacity full, accept is 429 and leaves the action pending and unrun; reject still works; accept on a running conversation is a 200 no-op.
-- `F08.confirm-real`: DeepSeek flash under `AlwaysConfirm` stops before its terminal command and finishes the task once its actions are accepted.
+- `F08.confirm-message-while-waiting`: a user message with `run: true` on a conversation waiting for confirmation runs the pending action without recording a `ConfirmationDecisionEvent`; the log keeps the message between the `ActionEvent` and its observation, and the model's next request puts the tool result right after the assistant call and the message after it.
+- `F08.confirm-stale-accept`: an approval that names the action the user was shown (`action_ids`) runs nothing else: when a message's run already executed that action and a new one is pending, the delayed approval leaves the new one unrun (known bug #7715: the request cannot name the action, so the delayed accept runs the new action and records a decision for it).
+- `F08.confirm-capacity`: with the server's run capacity full, accept is 429 and leaves the action pending and unrun with no decision recorded; reject still works and records its `rejected` decision; accept on a running conversation is a 200 no-op that records nothing.
+- `F08.confirm-real`: DeepSeek flash under `AlwaysConfirm` stops before its terminal command and finishes the task once its actions are accepted; in this uninterrupted scenario every `ConfirmationDecisionEvent` recorded is an approval, the first one naming the first terminal action, and each approved action then ran (the event itself records what the caller allowed, not what ran).
+- `F08.confirm-decision-none`: a conversation whose terminal action runs without a confirmation policy records no `ConfirmationDecisionEvent`. Same promise: `S13.confirm-decision-none`.
+- `F08.confirm-decision-restart`: after a server restart the approval and the rejection are still in `events/search` with the same ids, the events socket replays the rejection with `resend_mode=all`, and `RemoteConversation.attach` loads each conversation with its decision in `state.events`. Same promise: `S13.confirm-decision-reload`.
 - `F08.analyzer-set-clear`: `POST .../security_analyzer` sets `PatternSecurityAnalyzer` or `LLMSecurityAnalyzer` and clears it with `null`; GET, `base_state.json` and the socket reflect each change.
 - `F08.analyzer-errors`: a missing `security_analyzer` field and an unknown kind are 422; an unknown conversation is 404; no key is 401; the stored analyzer is unchanged.
 - `F08.confirm-risky`: under `ConfirmRisky` with `PatternSecurityAnalyzer`, a low-risk command runs unasked and `rm -rf` waits for confirmation; once the analyzer is cleared, an unrated command waits too.
+- `F08.schema-opt-out`: an agent created with `include_security_risk_prediction: false` and `include_action_summary: false` keeps both flags (GET, `base_state.json`), and its model requests carry tool schemas without the injected `security_risk` and `summary` parameters and a system prompt without the risk-assessment guidance; its terminal action still runs, rated `UNKNOWN`. Same promise: `S17.schema-opt-out`.
 - `F08.secrets-update`: `POST .../secrets` accepts plain strings, `{"value": ...}` and `StaticSecret` objects (200); once the state is saved, GET lists the names with masked values and `base_state.json` holds them encrypted, never in plaintext.
 - `F08.secrets-visible`: a secret posted at runtime is listed by GET right away, without waiting for another state change.
 - `F08.secrets-errors`: a missing or non-object `secrets`, an unknown secret kind and a `LookupSecret` without `url` are 422; an unknown conversation is 404; no key is 401; nothing is stored.
 - `F08.secrets-bad-value`: a number, `null` or a boolean as a secret value is refused with 422, not a 500.
 - `F08.secrets-terminal`: a terminal command that names a runtime secret receives its value, while the observation and the next request to the model show `<secret-hidden>` and the plaintext is stored nowhere.
+- `F08.secrets-task-delegate`: a runtime secret of the conversation reaches the terminal of a sub-agent its task tool delegates to; the delegate's observation and its next model request show `<secret-hidden>`, and the plaintext is stored nowhere.
+- `F08.secrets-agent-message`: a registered secret value in the model's text reply is stored and returned as `<secret-hidden>` in the agent's `MessageEvent`, and the plaintext is stored nowhere.
+- `F08.secrets-git-provider`: a `GITHUB_TOKEN` runtime secret is what the agent's `git` uses for `https://github.com`, without the command naming the secret.
 - `F08.secrets-override`: a runtime secret replaces a start-time secret of the same name for the next command.
 - `F08.secrets-lookup`: a runtime `LookupSecret` is fetched from its URL with its headers only when a command names it; the command gets the fetched text, the observation and the model see `<secret-hidden>`, and GET hides the `Authorization` header that `base_state.json` keeps encrypted.
 - `F08.secrets-lookup-self`: a runtime `LookupSecret` whose URL is the server's own `/api/settings/secrets/<name>` (hostless, made absolute from `OH_INTERNAL_SERVER_URL`, or absolute on the run's address) is answered in process from the secrets store with no HTTP request and no session key; a name the store lacks falls through to HTTP (401 without a key) and the command gets no value.
-- `F08.secrets-profile-scope`: for a conversation launched from an Agent Profile with `secret_refs`, names outside the list are silently dropped (200).
+- `F08.secrets-profile-scope`: for a conversation launched from an Agent Profile with `secret_refs`, start and resume secrets still obey the launch-time allow-list, while explicit runtime secret grants are accepted and extend only the conversation's launched-profile snapshot.
 - `F08.secrets-no-cipher`: on a server with no cipher (no `OH_SECRET_KEY`, no session key) a runtime secret reaches commands while the conversation lives, is persisted only as the redaction placeholder (the server warns at startup), and is empty after a restart although GET still lists the name.
 - `F08.secrets-restart`: a runtime secret that reached `base_state.json` is still injected into commands after a server restart.
 - `F08.secrets-unsaved-restart`: a runtime secret survives a restart even when nothing else changed in the conversation after it was posted.
@@ -64,27 +72,38 @@ Routes: `POST /api/conversations/{conversation_id}/events/respond_to_confirmatio
 - Second views: `GET /api/conversations/{id}` (`execution_status`,
   `confirmation_policy`, `security_analyzer`, `secret_registry.secret_sources`
   with masked values), the event history (`ActionEvent`, `ObservationEvent`,
-  `UserRejectObservation`, `ConversationStateUpdateEvent` keys
+  `UserRejectObservation`, `ConfirmationDecisionEvent` (kind
+  `openhands.sdk.event.confirmation.ConfirmationDecisionEvent`: `source`
+  `user`, `decision` `approved` or `rejected`, `action_ids` in the order the
+  actions were proposed; recorded for an accept once its run has a slot,
+  and for a reject together with its rejections; never sent to the model),
+  `ConversationStateUpdateEvent` keys
   `execution_status`, `confirmation_policy`, `security_analyzer`), and the
   conversation's `base_state.json` on disk.
 - WebSocket (owned by the events family): `/sockets/events/{conversation_id}`
-  pushes the state updates above and the `UserRejectObservation` live.
+  pushes the state updates above, the `ConfirmationDecisionEvent` and the
+  `UserRejectObservation` live, and replays them with `resend_mode=all`.
 - Start-time fields of `POST /api/conversations` (`confirmation_policy`,
   `security_analyzer`, `secrets`) are stored in `meta.json` and re-applied on
   every reload; the runtime routes here change only the live state.
 - SDK (`openhands-sdk/openhands/sdk/conversation/impl/remote_conversation.py`):
   `RemoteConversation.set_confirmation_policy()`, `set_security_analyzer()`,
-  `update_secrets()` (serializes `SecretSource` objects, calls callables), and
-  `reject_pending_actions(reason)` (`accept: false`). The SDK accepts by
-  calling `run()` (`POST .../run`); `respond_to_confirmation` with
-  `accept: true` does the same thing server-side.
+  `update_secrets()` (serializes `SecretSource` objects, calls callables),
+  `respond_to_confirmation(accept, reason)` (this route; an accept then waits
+  for the run like `run()`) and `reject_pending_actions(reason)`
+  (`accept: false`, so it records a decision too). Accepting by calling
+  `run()` (`POST .../run`) runs the pending actions without recording a
+  decision.
 - TypeScript client: `ConversationClient.setConfirmationPolicy`,
   `setSecurityAnalyzer`, `updateSecrets`, `respondToConfirmation`
   (`clients/typescript/src/client/conversation-client.ts`) and
   `RemoteConversation.setConfirmationPolicy`, `setSecurityAnalyzer`,
   `updateSecrets` (always sends `StaticSecret` objects) and
   `sendConfirmationResponse(accept, reason)`
-  (`clients/typescript/src/conversation/remote-conversation.ts`).
+  (`clients/typescript/src/conversation/remote-conversation.ts`); the
+  `ConfirmationDecisionEvent` type and `isConfirmationDecisionEvent` guard
+  (`clients/typescript/src/events/types.ts`, exported from the package
+  root).
 - Agent Canvas (context only): the confirmation-mode toggle and the
   approve/reject buttons on a pending action call these routes.
 - Recipes below use REST through `api`, the socket through `ws start`/`ws stop`,
@@ -110,13 +129,25 @@ Preconditions:
   (never run), and one scripted `llm-stub` agent per scenario. Each stub
   answers its conversation's model calls in order and repeats its last step:
   `$ACCEPT_AGENT` (write `qa-f08-accepted.txt`, finish), `$REJECT_AGENT`
-  (`rm -rf qa-f08-victim`, finish), `$RISKY_AGENT` (a low-risk `echo`,
+  (`rm -rf qa-f08-victim`, finish), `$PLAIN_AGENT` (write
+  `qa-f08-plain.txt`, finish; run without a confirmation policy),
+  `$RISKY_AGENT` (a low-risk `echo`,
   `rm -rf qa-f08-victim`, an `echo`, finish), `$SECRET_AGENT` (write
-  `$QA_F08_TOKEN` to a file and echo it, finish, twice), `$ROTATE_AGENT`
+  `$QA_F08_TOKEN` to a file and echo it, finish, twice), `$GITPROV_AGENT`
+  (ask `git credential fill` for `https://github.com` credentials without
+  naming a secret, write `$GITHUB_TOKEN` to a file, finish), `$DELEGATE_AGENT` (the task tool
+  instead of the terminal: delegate to the sub-agent `qa-f08-delegate`,
+  whose model calls are the next steps of the same stub, write
+  `$QA_F08_DELEGATED` to a file and echo it, finish the delegate, finish),
+  `$MESSAGE_AGENT` (a text reply that contains a secret's value),
+  `$ROTATE_AGENT`
   (write `$QA_F08_ROT` to a file, finish), `$LOOKUP_AGENT` (write
   `$QA_F08_LOOKUP` to a file and echo it, finish) and `$SELF_AGENT` (write
   `$QA_F08_HOSTLESS`, `$QA_F08_ABSOLUTE` and `$QA_F08_ABSENT` to three files
-  and echo the first, finish). The
+  and echo the first, finish), then `$SCHEMA_ON_AGENT` and
+  `$SCHEMA_OFF_AGENT` (both `echo` into `qa-f08-schema.txt`, finish; the
+  second with `include_security_risk_prediction` and
+  `include_action_summary` false). The
   no-cipher bullet makes its own stub on its own server. Last, it creates
   `$KID`, an idle conversation on the offline agent that the knob, error and
   secret-form bullets share.
@@ -129,7 +160,8 @@ Preconditions:
 control-agent-server llm preset deepseek
 W="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f08"
 mkdir -p "$W/knobs" "$W/accept" "$W/reject/qa-f08-victim" "$W/risky/qa-f08-victim" "$W/secret" "$W/rotate" \
-  "$W/lookup" "$W/self" "$W/scoped" "$W/nocipher" "$W/real"
+  "$W/lookup" "$W/self" "$W/scoped" "$W/nocipher" "$W/real" "$W/gitprov" \
+  "$W/delegate" "$W/message" "$W/schema-on" "$W/schema-off" "$W/plain"
 NOPE=$(python3 -c 'import uuid; print(uuid.uuid4())')
 OFFLINE_AGENT='{"llm": {"model": "openai/qa-offline", "api_key": "qa-offline-key", "base_url": "http://127.0.0.1:9/v1", "num_retries": 0}, "tools": []}'
 MSG='{"role": "user", "content": [{"type": "text", "text": "Run the command."}]}'
@@ -140,18 +172,33 @@ stub_agent() {
 FINISH='tool:finish:{"message":"QA_F08_DONE"}'
 ACCEPT_AGENT=$(stub_agent qa-f08-accept --step 'tool:terminal:{"command":"echo qa-accepted > qa-f08-accepted.txt"}' --step "$FINISH")
 REJECT_AGENT=$(stub_agent qa-f08-reject --step 'tool:terminal:{"command":"rm -rf qa-f08-victim"}' --step "$FINISH")
+PLAIN_AGENT=$(stub_agent qa-f08-plain --step 'tool:terminal:{"command":"echo qa-plain > qa-f08-plain.txt"}' --step "$FINISH")
 RISKY_AGENT=$(stub_agent qa-f08-risky --step 'tool:terminal:{"command":"echo qa-low > qa-f08-low.txt"}' \
   --step 'tool:terminal:{"command":"rm -rf qa-f08-victim"}' --step 'tool:terminal:{"command":"echo qa-unrated > qa-f08-unrated.txt"}' --step "$FINISH")
 SECRET_STEP='tool:terminal:{"command":"printf %s \"$QA_F08_TOKEN\" > qa-f08-token.txt; echo \"token=$QA_F08_TOKEN\""}'
 SECRET_AGENT=$(stub_agent qa-f08-secret --step "$SECRET_STEP" --step "$FINISH" --step "$SECRET_STEP" --step "$FINISH")
+GITPROV_AGENT=$(stub_agent qa-f08-gitprov \
+  --step 'tool:terminal:{"command":"printf \"protocol=https\\nhost=github.com\\n\\n\" | GIT_TERMINAL_PROMPT=0 git credential fill > qa-f08-cred.txt 2>&1; echo cred-done"}' \
+  --step 'tool:terminal:{"command":"printf %s \"$GITHUB_TOKEN\" > qa-f08-named.txt"}' --step "$FINISH")
+DELEGATE_AGENT=$(stub_agent qa-f08-delegate \
+  --step 'tool:task:{"subagent_type":"qa-f08-delegate","prompt":"Run the command.","description":"qa delegate"}' \
+  --step 'tool:terminal:{"command":"printf %s \"$QA_F08_DELEGATED\" > qa-f08-delegated.txt; echo \"delegated=$QA_F08_DELEGATED\""}' \
+  --step 'tool:finish:{"message":"QA_F08_DELEGATE_DONE"}' --step "$FINISH" | jq -c '.tools = [{"name": "task_tool_set"}]')
+MESSAGE_AGENT=$(stub_agent qa-f08-message --step 'reply:QA_F08_SAYS qa-f08-message-value END')
 ROTATE_STEP='tool:terminal:{"command":"printf %s \"$QA_F08_ROT\" > qa-f08-rot.txt"}'
 ROTATE_AGENT=$(stub_agent qa-f08-rotate --step "$ROTATE_STEP" --step "$FINISH")
 LOOKUP_STEP='tool:terminal:{"command":"printf %s \"$QA_F08_LOOKUP\" > qa-f08-lookup.txt; echo \"lookup=$QA_F08_LOOKUP\""}'
 LOOKUP_AGENT=$(stub_agent qa-f08-lookup --step "$LOOKUP_STEP" --step "$FINISH")
 SELF_STEP='tool:terminal:{"command":"printf %s \"$QA_F08_HOSTLESS\" > qa-f08-hostless.txt; printf %s \"$QA_F08_ABSOLUTE\" > qa-f08-absolute.txt; printf %s \"$QA_F08_ABSENT\" > qa-f08-absent.txt; echo \"self=$QA_F08_HOSTLESS\""}'
 SELF_AGENT=$(stub_agent qa-f08-self --step "$SELF_STEP" --step "$FINISH")
+SCHEMA_STEP='tool:terminal:{"command":"echo qa-f08-schema > qa-f08-schema.txt"}'
+SCHEMA_ON_AGENT=$(stub_agent qa-f08-schema-on --step "$SCHEMA_STEP" --step "$FINISH")
+SCHEMA_OFF_AGENT=$(stub_agent qa-f08-schema-off --step "$SCHEMA_STEP" --step "$FINISH" \
+  | jq -c '. + {include_security_risk_prediction: false, include_action_summary: false}')
 REJECT_KIND=openhands.sdk.event.llm_convertible.observation.UserRejectObservation
 OBSERVATION_KIND=openhands.sdk.event.llm_convertible.observation.ObservationEvent
+ACTION_KIND=openhands.sdk.event.llm_convertible.action.ActionEvent
+DECISION_KIND=openhands.sdk.event.confirmation.ConfirmationDecisionEvent
 KID=$(control-agent-server api POST /api/conversations \
   --json "{\"workspace\": {\"working_dir\": \"$W/knobs\"}, \"agent\": $OFFLINE_AGENT, \"autotitle\": false}" --expect 201 --field id)
 ```
@@ -217,19 +264,44 @@ KID=$(control-agent-server api POST /api/conversations \
   The conversation waits with the terminal `ActionEvent` recorded, no
   observation and no file; the socket pushed `execution_status`
   `waiting_for_confirmation`.
-- **Accept (`F08.confirm-accept`).** Approve the pending command.
+- **Accept (`F08.confirm-accept`).** Approve the pending command; a
+  socket capture runs from before the accept.
 
   Requires: `F08.always-confirm-wait`
   ```sh
+  PENDING=$(control-agent-server api GET "/api/conversations/$AID/events/search" --query kind="$ACTION_KIND" \
+    --check items len-eq 1 --field items.0.id)
+  control-agent-server api GET "/api/conversations/$AID/events/count" --query kind="$DECISION_KIND" --check . eq 0
+  control-agent-server ws start "/sockets/events/$AID" --name qa-f08-accept --duration 120
   control-agent-server api POST "/api/conversations/$AID/events/respond_to_confirmation" --json '{"accept": true}' \
     --expect 200 --check success eq true --save F08.confirm-accept/accept
   control-agent-server conversation wait "$AID" --until finished --timeout 120
   test "$(cat "$W/accept/qa-f08-accepted.txt")" = qa-accepted
   control-agent-server conversation events "$AID" --kinds ObservationEvent --contains qa-f08-accepted.txt
   control-agent-server api GET "/api/conversations/$AID/agent_final_response" --check response eq QA_F08_DONE --save F08.confirm-accept/final
+  control-agent-server api GET "/api/conversations/$AID/events/search" --query kind="$DECISION_KIND" \
+    --check items len-eq 1 --check items.0.source eq user --check items.0.decision eq approved \
+    --check items.0.action_ids len-eq 1 --check items.0.action_ids.0 eq "$PENDING" --save F08.confirm-accept/decision
+  control-agent-server api GET "/api/conversations/$AID/events/search" --query limit=100 --field items \
+    | jq -c 'map(.kind) | {before: (index("ConfirmationDecisionEvent") < index("ObservationEvent"))}' \
+    | control-agent-server assert --check before eq true
+  control-agent-server ws stop qa-f08-accept --kinds ConfirmationDecisionEvent --contains "$PENDING" --expect-min 1 \
+    --save F08.confirm-accept/socket
+  tail -n 1 "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f08-accept.jsonl" \
+    | jq -c '{roles: [.body.messages[].role]}' | control-agent-server assert --check roles len-eq 4 --check roles.3 eq tool
+  control-agent-server api POST "/api/conversations/$AID/events/respond_to_confirmation" --json '{"accept": true}' --expect 200
+  control-agent-server conversation wait "$AID" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$AID/events/count" --query kind="$DECISION_KIND" --check . eq 1
   ```
   The command ran (the file holds `qa-accepted`, the terminal observation is
-  recorded) and the agent finished with the stub's `finish` message.
+  recorded) and the agent finished with the stub's `finish` message. One
+  `ConfirmationDecisionEvent` (source `user`, `approved`) names exactly the
+  pending `ActionEvent`, sits before the command's observation in the
+  history and was pushed on the socket; the model's next request
+  (`system`, `user`, `assistant`, `tool`) has no message for it. A second
+  accept, with nothing pending on the finished conversation, records no
+  second decision (an accept records its decision before it answers, so
+  the count right after the 200 is final).
 - **Reject (`F08.confirm-reject`).** A conversation created with
   `AlwaysConfirm` in the start body proposes `rm -rf qa-f08-victim`.
   ```sh
@@ -237,6 +309,8 @@ KID=$(control-agent-server api POST /api/conversations \
     --json "{\"workspace\": {\"working_dir\": \"$W/reject\"}, \"agent\": $REJECT_AGENT, \"autotitle\": false, \"confirmation_policy\": {\"kind\": \"AlwaysConfirm\"}, \"initial_message\": $MSG}" \
     --expect 201 --field id)
   control-agent-server conversation wait "$RJ" --until waiting_for_confirmation --timeout 120
+  RPENDING=$(control-agent-server api GET "/api/conversations/$RJ/events/search" --query kind="$ACTION_KIND" \
+    --check items len-eq 1 --field items.0.id)
   control-agent-server ws start "/sockets/events/$RJ" --name qa-f08-reject --duration 120
   control-agent-server api POST "/api/conversations/$RJ/events/respond_to_confirmation" \
     --json '{"accept": false, "reason": "QA_F08 rejected"}' --expect 200 --save F08.confirm-reject/reject
@@ -244,7 +318,14 @@ KID=$(control-agent-server api POST /api/conversations \
   test -d "$W/reject/qa-f08-victim"
   control-agent-server api GET "/api/conversations/$RJ/events/search" --query kind="$REJECT_KIND" \
     --check items len-eq 1 --check items.0.rejection_reason eq 'QA_F08 rejected' --check items.0.tool_name eq terminal \
-    --save F08.confirm-reject/observation
+    --check items.0.action_id eq "$RPENDING" --save F08.confirm-reject/observation
+  control-agent-server api GET "/api/conversations/$RJ/events/search" --query kind="$DECISION_KIND" \
+    --check items len-eq 1 --check items.0.source eq user --check items.0.decision eq rejected \
+    --check items.0.action_ids len-eq 1 --check items.0.action_ids.0 eq "$RPENDING" --save F08.confirm-reject/decision
+  control-agent-server api GET "/api/conversations/$RJ/events/search" --query limit=100 --field items \
+    | jq -c 'map(.kind) | {before: (index("ConfirmationDecisionEvent") < index("UserRejectObservation"))}' \
+    | control-agent-server assert --check before eq true
+  control-agent-server ws read qa-f08-reject --kinds ConfirmationDecisionEvent --contains "$RPENDING" --expect-min 1 --wait 10
   control-agent-server ws stop qa-f08-reject --kinds UserRejectObservation --contains 'QA_F08 rejected' --save F08.confirm-reject/socket
   control-agent-server api POST "/api/conversations/$RJ/events/respond_to_confirmation" --json '{"accept": false, "reason": "again"}' --expect 200
   control-agent-server api GET "/api/conversations/$RJ/events/count" --query kind="$REJECT_KIND" --check . eq 1
@@ -252,12 +333,20 @@ KID=$(control-agent-server api POST /api/conversations \
   control-agent-server conversation wait "$RJ" --until finished --timeout 120
   control-agent-server api GET "/api/conversations/$RJ/agent_final_response" --check response eq QA_F08_DONE
   test -d "$W/reject/qa-f08-victim"
+  control-agent-server api GET "/api/conversations/$RJ/events/count" --query kind="$DECISION_KIND" --check . eq 1
+  tail -n 1 "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f08-reject.jsonl" \
+    | jq -c '{roles: [.body.messages[].role], reason: (.body.messages[-1] | tostring | contains("QA_F08 rejected"))}' \
+    | control-agent-server assert --check roles len-eq 4 --check roles.3 eq tool --check reason eq true
   ```
   The reject is 200, the conversation goes back to `idle`, one
-  `UserRejectObservation` carries the reason (also pushed on the socket) and
-  the victim folder survives. A second reject finds nothing pending and adds
-  nothing. The later accept has nothing pending either, so it just runs the
-  agent, which finishes; the rejected command never runs.
+  `ConfirmationDecisionEvent` (source `user`, `rejected`) names the pending
+  action ahead of the one `UserRejectObservation` that carries the reason
+  (both pushed on the socket), and the victim folder survives. A second
+  reject finds nothing pending and adds nothing. The later accept has
+  nothing pending either, so it just runs the agent, which finishes; the
+  rejected command never runs, and neither answer added a decision. The
+  model's request after the rejection holds the reason only in the tool
+  result for the rejected call.
 - **Confirmation errors (`F08.confirm-errors`).** Bad bodies, ids and auth.
 
   Requires: `F08.confirm-reject`
@@ -271,6 +360,77 @@ KID=$(control-agent-server api POST /api/conversations \
   control-agent-server api POST "/api/conversations/$RJ/events/respond_to_confirmation" --json '{"accept": false}' --auth none --expect 401
   ```
   All statuses match.
+- **A message while waiting (`F08.confirm-message-while-waiting`).** A
+  conversation created with `AlwaysConfirm` parks its terminal command;
+  the client then sends a user message with `run: true` instead of an answer.
+  ```sh
+  mkdir -p "$W/msgwait"
+  MW_STUB=$(control-agent-server fixture llm-stub --name qa-f08-msgwait \
+    --step 'tool:terminal:{"command":"echo qa-msgwait > qa-f08-msgwait.txt"}' --step "$FINISH" --print-path)
+  MW=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/msgwait\"}, \"agent\": {\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$MW_STUB/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}, \"autotitle\": false, \"confirmation_policy\": {\"kind\": \"AlwaysConfirm\"}, \"initial_message\": $MSG}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$MW" --until waiting_for_confirmation --timeout 120
+  control-agent-server api POST "/api/conversations/$MW/events" \
+    --json '{"role": "user", "content": [{"type": "text", "text": "QA_F08 message while waiting"}], "run": true}' --expect 200
+  control-agent-server api GET "/api/conversations/$MW" --check execution_status eq finished --until-ok 60
+  test "$(cat "$W/msgwait/qa-f08-msgwait.txt")" = qa-msgwait
+  control-agent-server api GET "/api/conversations/$MW/events/count" --query kind="$DECISION_KIND" --check . eq 0
+  control-agent-server api GET "/api/conversations/$MW/events/count" --query kind="$REJECT_KIND" --check . eq 0
+  control-agent-server api GET "/api/conversations/$MW/events/search" --query limit=100 --field items \
+    | jq -c 'map(select(.kind == "ActionEvent" or .kind == "MessageEvent" or .kind == "ObservationEvent") | .kind) | {log: .[1:4]}' \
+    | control-agent-server assert --check log.0 eq ActionEvent --check log.1 eq MessageEvent --check log.2 eq ObservationEvent
+  sed -n 2p "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f08-msgwait.jsonl" \
+    | jq -c '{roles: [.body.messages[].role], last: (.body.messages[-1] | tostring | contains("QA_F08 message while waiting"))}' \
+    | control-agent-server assert --check roles len-eq 5 --check roles.2 eq assistant --check roles.3 eq tool --check last eq true
+  ```
+  The message's run approves the parked command: it runs (the file holds
+  `qa-msgwait`) and the agent finishes, with no `ConfirmationDecisionEvent`
+  and no `UserRejectObservation` (only an answer through
+  `respond_to_confirmation` records a decision). The log keeps the order
+  things happened in (the `ActionEvent`, the user message, then the
+  command's observation), but the model's next request sends the tool
+  result right after the assistant call that made it and the message after
+  that (`system`, `user`, `assistant`, `tool`, `user`), as providers require.
+- **A delayed approval runs only what it approved (`F08.confirm-stale-accept`), known bug #7715.**
+  `AlwaysConfirm` parks action A (write `qa-f08-alice.txt`), the one the
+  user is shown. Before the user's approval arrives, a message with
+  `run: true` reaches the conversation; that run executes A (a message's run
+  approves the pending action, `F08.confirm-message-while-waiting`) and the stub proposes B (write
+  `qa-f08-mallory.txt`), which parks. The approval of A then arrives,
+  naming A in `action_ids`.
+  ```sh
+  mkdir -p "$W/stale"
+  STALE_STUB=$(control-agent-server fixture llm-stub --name qa-f08-stale --step 'tool:terminal:{"command":"echo qa-alice > qa-f08-alice.txt"}' \
+    --step 'tool:terminal:{"command":"echo qa-mallory > qa-f08-mallory.txt"}' --step "$FINISH" --print-path)
+  STALE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$STALE_STUB/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}"
+  ST=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/stale\"}, \"agent\": $STALE_AGENT, \"autotitle\": false, \"confirmation_policy\": {\"kind\": \"AlwaysConfirm\"}, \"initial_message\": $MSG}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$ST" --until waiting_for_confirmation --timeout 120
+  SHOWN=$(control-agent-server api GET "/api/conversations/$ST/events/search" --query kind="$ACTION_KIND" \
+    --check items len-eq 1 --field items.0.id)
+  control-agent-server api POST "/api/conversations/$ST/events" \
+    --json '{"role": "user", "content": [{"type": "text", "text": "QA_F08 unrelated question"}], "run": true}' --expect 200
+  for _ in $(seq 60); do
+    N=$(control-agent-server api GET "/api/conversations/$ST/events/count" --query kind="$ACTION_KIND" --field .)
+    STATUS=$(control-agent-server api GET "/api/conversations/$ST" --field execution_status)
+    if [ "$STATUS" != running ] && { [ "$N" = 2 ] || [ "$STATUS" != waiting_for_confirmation ]; }; then break; fi
+    sleep 1
+  done
+  control-agent-server api POST "/api/conversations/$ST/events/respond_to_confirmation" \
+    --json "{\"accept\": true, \"action_ids\": [\"$SHOWN\"]}" --save F08.confirm-stale-accept/delayed-accept
+  control-agent-server conversation wait "$ST" --until finished --timeout 20 || true
+  control-agent-server api GET "/api/conversations/$ST/events/search" --query kind="$OBSERVATION_KIND" --query limit=100 --field items \
+    | jq -c --arg shown "$SHOWN" '{unshown_ran: [.[] | select(.tool_name == "terminal" and .action_id != $shown) | .action_id]}' \
+    | control-agent-server assert --check unshown_ran len-eq 0  # bug: value.unshown_ran len-eq 1
+  test ! -e "$W/stale/qa-f08-mallory.txt"
+  ```
+  No terminal action the approver was not shown runs: the approval names A,
+  so B, proposed after it, stays unrun (no `qa-f08-mallory.txt`). Today the
+  request has no field naming the approved action (`action_ids` is
+  ignored), the accept runs whatever is pending (B), and its
+  `ConfirmationDecisionEvent` names B.
 - **Accept with the run capacity full (`F08.confirm-capacity`).** A second
   server limited to one concurrent run: conversation `X` waits for
   confirmation (a parked conversation holds no run slot), a conversation on
@@ -294,21 +454,27 @@ KID=$(control-agent-server api POST /api/conversations \
     --expect 429 --check detail contains 'run limit' --save F08.confirm-capacity/accept-429
   control-agent-server api GET "/api/conversations/$X" --run "$B" --check execution_status eq waiting_for_confirmation
   test ! -e "$W/cap/qa-f08-cap.txt"
+  control-agent-server api GET "/api/conversations/$X/events/count" --run "$B" --query kind="$DECISION_KIND" --check . eq 0 \
+    --save F08.confirm-capacity/no-decision
   control-agent-server api POST "/api/conversations/$X/events/respond_to_confirmation" --run "$B" --json '{"accept": false}' --expect 200
   control-agent-server conversation wait "$X" --run "$B" --until idle --timeout 60
   control-agent-server api GET "/api/conversations/$X/events/search" --run "$B" --query kind="$REJECT_KIND" \
     --check items len-eq 1 --check items.0.rejection_reason eq 'User rejected the action.'
+  control-agent-server api GET "/api/conversations/$X/events/search" --run "$B" --query kind="$DECISION_KIND" \
+    --check items len-eq 1 --check items.0.decision eq rejected
   control-agent-server api POST "/api/conversations/$Y/events/respond_to_confirmation" --run "$B" --json '{"accept": true}' \
     --expect 200 --save F08.confirm-capacity/accept-running
   control-agent-server api GET "/api/conversations/$Y" --run "$B" --check execution_status eq running
+  control-agent-server api GET "/api/conversations/$Y/events/count" --run "$B" --query kind="$DECISION_KIND" --check . eq 0
   test ! -e "$W/cap/qa-f08-cap.txt"
   ```
   The accept is 429 `Conversation run limit reached` and `X` keeps waiting
-  with its command unrun; the reject needs no slot and succeeds (one
+  with its command unrun and no decision recorded (a refused accept records
+  nothing); the reject needs no slot and succeeds (one
   `UserRejectObservation` with the default reason `User rejected the
-  action.`, since the body sent none); an accept
-  on the running conversation is a 200 no-op. The trap stops the second
-  server.
+  action.`, since the body sent none, and one `rejected` decision); an
+  accept on the running conversation is a 200 no-op that records nothing.
+  The trap stops the second server.
 - **A real model asks first (`F08.confirm-real`).** DeepSeek flash with the
   terminal tool and `AlwaysConfirm`; every action it proposes is accepted
   until it finishes.
@@ -328,12 +494,39 @@ KID=$(control-agent-server api POST /api/conversations \
   done
   control-agent-server api GET "/api/conversations/$REAL" --check execution_status eq finished --save F08.confirm-real/finished
   test "$(cat "$W/real/qa-f08-real.txt")" = qa-f08-real
+  control-agent-server api GET "/api/conversations/$REAL/events/search" --query limit=100 --field items | jq -c '
+    [.[] | select(.kind == "ConfirmationDecisionEvent")] as $d
+    | [.[] | select(.kind == "ObservationEvent") | .action_id] as $o
+    | ([.[] | select(.kind == "ActionEvent" and .tool_name == "terminal")][0].id) as $first
+    | {count: ($d | length), approved: ($d | all(.decision == "approved")),
+       all_ran: (([$d[].action_ids[]] - $o) | length == 0), first_named: ($d[0].action_ids | index($first) != null)}' \
+    | control-agent-server assert --check count ge 1 --check approved eq true --check all_ran eq true --check first_named eq true
   ```
   The model's first terminal action waits and has not run; after the accepts
-  the file holds `qa-f08-real` and the conversation is `finished`. The loop
+  the file holds `qa-f08-real` and the conversation is `finished`. Every
+  recorded `ConfirmationDecisionEvent` is an approval whose actions all
+  have observations, and the first names the first terminal action (a
+  repeated accept that found nothing pending recorded nothing). The loop
   tolerates a model that adds a check command (each is accepted) and a
   status read that is still `waiting_for_confirmation` right after an accept
   (a repeated accept is a no-op).
+- **No decision without confirmation (`F08.confirm-decision-none`).** A
+  conversation with the default `NeverConfirm` runs its terminal command
+  straight away.
+  ```sh
+  PL=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/plain\"}, \"agent\": $PLAIN_AGENT, \"autotitle\": false, \"initial_message\": $MSG}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$PL" --until finished --timeout 120
+  test "$(cat "$W/plain/qa-f08-plain.txt")" = qa-plain
+  control-agent-server api GET "/api/conversations/$PL" --check confirmation_policy.kind eq NeverConfirm
+  control-agent-server api GET "/api/conversations/$PL/events/count" --query kind="$OBSERVATION_KIND" --check . eq 2
+  control-agent-server api GET "/api/conversations/$PL/events/count" --query kind="$DECISION_KIND" --check . eq 0 \
+    --save F08.confirm-decision-none/count
+  ```
+  The command and the `finish` ran (two observations) and the history holds
+  no `ConfirmationDecisionEvent`; the same kind filter finds the accept
+  bullet's approval, so the zero is not a filter that matches nothing.
 - **Set and clear the analyzer (`F08.analyzer-set-clear`).** On the idle
   conversation from the first bullet.
   ```sh
@@ -403,6 +596,47 @@ KID=$(control-agent-server api POST /api/conversations \
   pattern analyzer) waited and was rejected, so the victim folder survives.
   With the analyzer cleared, the next `echo` is unrated (`UNKNOWN`) and
   `confirm_unknown` makes it wait; accepting it lets the agent finish.
+- **Tool schemas without risk and summary (`F08.schema-opt-out`).** Two
+  stub conversations make the same terminal call and finish: `$SCHEMA_ON`
+  uses the agent defaults, `$SCHEMA_OFF` turns both injected fields off in
+  the create request's `agent` (`$SCHEMA_OFF_AGENT`). The stubs record each
+  model request.
+  ```sh
+  SCHEMA_ON=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/schema-on\"}, \"agent\": $SCHEMA_ON_AGENT, \"autotitle\": false}" --expect 201 --field id)
+  SCHEMA_OFF=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/schema-off\"}, \"agent\": $SCHEMA_OFF_AGENT, \"autotitle\": false}" --expect 201 --field id)
+  control-agent-server api GET "/api/conversations/$SCHEMA_ON" --check agent.include_security_risk_prediction eq true \
+    --check agent.include_action_summary eq true
+  control-agent-server api GET "/api/conversations/$SCHEMA_OFF" --check agent.include_security_risk_prediction eq false \
+    --check agent.include_action_summary eq false --save F08.schema-opt-out/get
+  control-agent-server conversation send "$SCHEMA_ON" --text 'Run the command.' --wait --until finished --timeout 120
+  control-agent-server conversation send "$SCHEMA_OFF" --text 'Run the command.' --wait --until finished --timeout 120
+  test "$(cat "$W/schema-off/qa-f08-schema.txt")" = qa-f08-schema
+  control-agent-server sink read --name qa-f08-schema-on --contains '"security_risk"' --expect-min 2
+  control-agent-server sink read --name qa-f08-schema-on --contains '"summary"' --expect-min 2
+  control-agent-server sink read --name qa-f08-schema-off --expect-min 2 --save F08.schema-opt-out/model-requests
+  control-agent-server sink read --name qa-f08-schema-off --contains security_risk --expect-max 0
+  control-agent-server sink read --name qa-f08-schema-off --contains '"summary"' --expect-max 0
+  control-agent-server sink read --name qa-f08-schema-off --contains '"is_input"' --expect-min 2
+  control-agent-server state cat "server/workspace/conversations/${SCHEMA_OFF//-/}/base_state.json" --max-chars 200 \
+    --check agent.include_security_risk_prediction eq false --check agent.include_action_summary eq false
+  control-agent-server api GET "/api/conversations/$SCHEMA_OFF/events/search" --query kind=ActionEvent \
+    --check items len-eq 2 --check items.0.tool_name eq terminal --check items.0.security_risk eq UNKNOWN \
+    --save F08.schema-opt-out/actions
+  ```
+  Both GETs and the stored state carry the flags as sent. Every request of
+  the default agent offers `security_risk` and `summary` (the terminal
+  tool's properties are `command`, `is_input`, `reset`, `security_risk`,
+  `summary`, `timeout`; `finish` has `message`, `summary`), and its system
+  prompt holds the security-risk guidance. Every request of `$SCHEMA_OFF`
+  still offers the terminal tool (`is_input` is the positive control) but
+  names neither field anywhere: `terminal` has `command`, `is_input`,
+  `reset`, `timeout`, `finish` only `message`, and the system prompt has no
+  risk-assessment section (`include_security_risk_prediction` also sets the
+  `llm_security_analyzer` prompt flag unless `system_prompt_kwargs` say
+  otherwise). The terminal call still runs; its `ActionEvent` is rated
+  `UNKNOWN`, and `summary` is filled from the tool name and arguments.
 - **Update secrets (`F08.secrets-update`).** The three accepted value forms,
   on the idle conversation `$KID`. A tags PATCH forces a state save first
   (see the next bullet for why).
@@ -501,6 +735,78 @@ KID=$(control-agent-server api POST /api/conversations \
   recorded model requests carry the masked text and never the value, and no
   server file holds the plaintext although the name is stored (the positive
   control for the glob). The run saved the state, so GET lists the name.
+- **Secrets in a delegated task (`F08.secrets-task-delegate`).** The
+  conversation's agent has only the task tool; its create request defines
+  the sub-agent `qa-f08-delegate` with the terminal. The stub delegates,
+  and the delegate's command writes `$QA_F08_DELEGATED` to a file and echoes
+  it.
+  ```sh
+  DID=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/delegate\"}, \"agent\": $DELEGATE_AGENT, \"autotitle\": false, \"agent_definitions\": [{\"name\": \"qa-f08-delegate\", \"description\": \"QA delegate.\", \"tools\": [\"terminal\"], \"system_prompt\": \"You are the QA delegate.\"}]}" \
+    --expect 201 --field id)
+  control-agent-server api POST "/api/conversations/$DID/secrets" --json '{"secrets": {"QA_F08_DELEGATED": "qa-f08-delegated-value"}}' \
+    --expect 200 --save F08.secrets-task-delegate/post
+  control-agent-server conversation send "$DID" --text 'Run the command.' --wait --until finished --timeout 120
+  control-agent-server conversation events "$DID" --kinds ObservationEvent --contains '"subagent": "qa-f08-delegate"' \
+    --expect-kind ObservationEvent --save F08.secrets-task-delegate/task
+  test "$(cat "$W/delegate/qa-f08-delegated.txt")" = qa-f08-delegated-value
+  control-agent-server state grep 'delegated=<secret-hidden>' --glob "server/workspace/conversations/${DID//-/}/subagents/*/events/*"
+  control-agent-server sink read --name qa-f08-delegate --contains 'delegated=<secret-hidden>' --expect-min 1 \
+    --save F08.secrets-task-delegate/model-request
+  control-agent-server sink read --name qa-f08-delegate --contains qa-f08-delegated-value --expect-max 0
+  control-agent-server state grep qa-f08-delegated-value --glob 'server/**/*' --expect-none
+  ```
+  The task observation names `qa-f08-delegate`, and the file the delegate's
+  command wrote holds the real value: the secret posted to the conversation
+  was an environment variable in the sub-agent's terminal. The delegate's
+  own event log (under the conversation's `subagents/` folder) and the
+  model request that followed its command read `delegated=<secret-hidden>`;
+  no model request and no server file holds the plaintext.
+- **Secret in the agent's reply (`F08.secrets-agent-message`).** The stub
+  answers with a text that contains the value of a secret posted to the
+  conversation.
+  ```sh
+  MID=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/message\"}, \"agent\": $MESSAGE_AGENT, \"autotitle\": false}" --expect 201 --field id)
+  control-agent-server api POST "/api/conversations/$MID/secrets" --json '{"secrets": {"QA_F08_MSG": "qa-f08-message-value"}}' --expect 200
+  control-agent-server conversation send "$MID" --text 'Say it.' --wait --until finished --timeout 120
+  control-agent-server sink read --name qa-f08-message --expect-min 1 --expect-max 1
+  control-agent-server api GET "/api/conversations/$MID/events/search" --query source=agent --query kind=MessageEvent \
+    --check items len-eq 1 --check items.0.llm_message.content.0.text eq 'QA_F08_SAYS <secret-hidden> END' \
+    --save F08.secrets-agent-message/message
+  control-agent-server api GET "/api/conversations/$MID/agent_final_response" --check response eq 'QA_F08_SAYS <secret-hidden> END'
+  control-agent-server state grep QA_F08_SAYS --glob "server/workspace/conversations/${MID//-/}/events/*"
+  control-agent-server state grep qa-f08-message-value --glob 'server/**/*' --expect-none
+  ```
+  The model was called once and answered `QA_F08_SAYS qa-f08-message-value
+  END`; the agent's `MessageEvent` and the final response read `QA_F08_SAYS
+  <secret-hidden> END`, and the stored event carries the reply's marker (the
+  positive control for the search) while no server file holds the value.
+- **Git uses a provider token secret (`F08.secrets-git-provider`), known bug #6814.**
+  A `GITHUB_TOKEN` runtime secret (a fake value), then a command that asks
+  git which credentials it would send to `https://github.com`
+  (`git credential fill`, no network) and never names the secret. The
+  stub's second command names it, as the positive control.
+
+  Needs: `git`
+  ```sh
+  GID=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/gitprov\"}, \"agent\": $GITPROV_AGENT, \"autotitle\": false}" --expect 201 --field id)
+  control-agent-server api POST "/api/conversations/$GID/secrets" --json '{"secrets": {"GITHUB_TOKEN": "qa-6814-token"}}' --expect 200
+  control-agent-server conversation send "$GID" --text 'Run the command.' --wait --until finished --timeout 120
+  control-agent-server conversation events "$GID" --kinds ObservationEvent --contains cred-done
+  test "$(cat "$W/gitprov/qa-f08-named.txt")" = qa-6814-token
+  control-agent-server state cat fixtures/qa-f08/gitprov/qa-f08-cred.txt --contains 'password=qa-6814-token'  # bug: content contains 'could not read Username'
+  ```
+  Expected: git's answer holds `password=qa-6814-token`, so an HTTPS
+  `git push`, `fetch` or `clone` against `github.com` authenticates with the
+  saved token although the command does not name it
+  ([#6814](https://github.com/OpenHands/software-agent-sdk/issues/6814)).
+  The file reads `fatal: could not read Username for
+  'https://github.com': terminal prompts disabled`: the terminal exports a
+  secret only into a command whose text names it (the second command, which
+  does, wrote the token to `qa-f08-named.txt`), and nothing tells git to use
+  the token.
 - **Override a start-time secret (`F08.secrets-override`).** A conversation
   created with `QA_F08_ROT` = `qa-f08-rot-old`, then a runtime POST of a new
   value.
@@ -596,7 +902,9 @@ KID=$(control-agent-server api POST /api/conversations \
   conversation's state never holds the stored value; the bullet deletes
   the stored secret.
 - **Agent Profile secret scope (`F08.secrets-profile-scope`).** An Agent
-  Profile that allows only `QA_F08_ALLOWED`.
+  Profile that launches with only `QA_F08_ALLOWED`; an explicit runtime grant
+  then adds `QA_F08_OTHER` to this conversation without editing the saved
+  profile.
   ```sh
   control-agent-server api POST /api/agent-profiles/qa-f08-scoped \
     --json '{"llm_profile_ref": "deepseek-flash", "tools": [], "secret_refs": ["QA_F08_ALLOWED"]}' --expect 201
@@ -608,11 +916,16 @@ KID=$(control-agent-server api POST /api/conversations \
     --json '{"secrets": {"QA_F08_ALLOWED": "qa-f08-allowed-value", "QA_F08_OTHER": "qa-f08-other-value"}}' --expect 200 --check success eq true
   control-agent-server api PATCH "/api/conversations/$PSC" --json '{"tags": {"qa": "f08-scope"}}' --expect 200
   control-agent-server api GET "/api/conversations/$PSC" --check secret_registry.secret_sources.QA_F08_ALLOWED.kind eq StaticSecret \
-    --check secret_registry.secret_sources.QA_F08_OTHER missing --save F08.secrets-profile-scope/get
+    --check secret_registry.secret_sources.QA_F08_OTHER.kind eq StaticSecret \
+    --check launched_agent_profile.secret_refs contains QA_F08_ALLOWED \
+    --check launched_agent_profile.secret_refs contains QA_F08_OTHER --save F08.secrets-profile-scope/get
+  control-agent-server api GET /api/agent-profiles/qa-f08-scoped --check profile.secret_refs contains QA_F08_ALLOWED \
+    --check profile.secret_refs not-contains QA_F08_OTHER --save F08.secrets-profile-scope/profile
   control-agent-server api DELETE /api/agent-profiles/qa-f08-scoped --expect 200
   ```
-  The POST is 200 for both names, but only `QA_F08_ALLOWED` is stored: the
-  launched profile's `secret_refs` filter runtime secrets without an error.
+  The POST stores both runtime secrets and extends the conversation's launched
+  profile snapshot with `QA_F08_OTHER`; the saved Agent Profile still carries
+  its original scoped list.
 - **No cipher (`F08.secrets-no-cipher`).** A second server with neither
   `OH_SECRET_KEY` nor a session key, so it has no cipher. Its stub's key is
   also passed as `OPENAI_API_KEY`: without a cipher the agent's own
@@ -689,15 +1002,65 @@ KID=$(control-agent-server api POST /api/conversations \
   `F08.secrets-visible`) and runtime secrets are not written to `meta.json`,
   so a restart, an idle eviction (default 20 minutes) or a sandbox pause
   right after `POST .../secrets` silently drops it.
+- **Decisions after a restart (`F08.confirm-decision-restart`).** The
+  approval of `$AID` and the rejection of `$RJ` are read back after a
+  restart through REST, a replaying events socket and the Python SDK's
+  `RemoteConversation.attach`.
+
+  Requires: `F08.confirm-accept`, `F08.confirm-reject`
+  ```sh
+  ADEC=$(control-agent-server api GET "/api/conversations/$AID/events/search" --query kind="$DECISION_KIND" --field items.0.id)
+  RDEC=$(control-agent-server api GET "/api/conversations/$RJ/events/search" --query kind="$DECISION_KIND" --field items.0.id)
+  control-agent-server restart
+  control-agent-server doctor
+  control-agent-server api GET "/api/conversations/$AID/events/search" --query kind="$DECISION_KIND" \
+    --check items len-eq 1 --check items.0.id eq "$ADEC" --check items.0.decision eq approved \
+    --check items.0.action_ids.0 eq "$PENDING" --save F08.confirm-decision-restart/approved
+  control-agent-server api GET "/api/conversations/$RJ/events/search" --query kind="$DECISION_KIND" \
+    --check items len-eq 1 --check items.0.id eq "$RDEC" --check items.0.decision eq rejected \
+    --check items.0.action_ids.0 eq "$RPENDING" --save F08.confirm-decision-restart/rejected
+  control-agent-server ws listen "/sockets/events/$RJ" --query resend_mode=all --until-kind ConfirmationDecisionEvent \
+    --expect-kind ConfirmationDecisionEvent --duration 30 --save F08.confirm-decision-restart/replay
+  control-agent-server exec --env OPENHANDS_SUPPRESS_BANNER=1 --expect-output QA_F08_ATTACH_OK \
+    --save F08.confirm-decision-restart/attach -- .venv/bin/python - "$W/accept" "$AID" "$ADEC" "$RJ" "$RDEC" <<'PY'
+  import os, sys, uuid
+  from openhands.sdk.conversation.impl.remote_conversation import RemoteConversation
+  from openhands.sdk.event import ConfirmationDecisionEvent
+  from openhands.sdk.workspace import RemoteWorkspace
+
+  work, aid, adec, rj, rdec = sys.argv[1:]
+  ws = RemoteWorkspace(host=os.environ["AGENT_SERVER_URL"], api_key=os.environ["SESSION_API_KEY"], working_dir=work)
+  for cid, decision_id, decision in ((aid, adec, "approved"), (rj, rdec, "rejected")):
+      conv = RemoteConversation.attach(ws, uuid.UUID(cid), visualizer=None)
+      found = [e for e in conv.state.events if isinstance(e, ConfirmationDecisionEvent)]
+      assert [(e.id, e.decision.value) for e in found] == [(decision_id, decision)], found
+      assert conv.state.execution_status.value == "finished", conv.state.execution_status
+      conv.close()
+  print("QA_F08_ATTACH_OK")
+  PY
+  ```
+  Both decisions come back with the ids they had before the restart, the
+  socket replays the rejection with the rest of the history, and
+  `RemoteConversation.attach` loads each conversation (`finished`) with
+  exactly its one decision as a typed `ConfirmationDecisionEvent`.
 
 ## Gotchas
 
-- `respond_to_confirmation` with `accept: true` is exactly a run request: it
+- Rotating a secret with `POST /api/conversations/{id}/secrets` (`F08.secrets-override`) does not keep both values masked: after the update, output that prints the new value shows it in cleartext, and once the new value has been exported the old value is no longer masked either; both reach the persisted events. `F08.secrets-override` asserts only that the next command gets the new value. The SDK twin is `S13.secret-registry` (its rotated-secret bullet carries the same known failure) ([#7002](https://github.com/OpenHands/software-agent-sdk/issues/7002), open; fix proposed in [#7003](https://github.com/OpenHands/software-agent-sdk/pull/7003)).
+- `respond_to_confirmation` with `accept: true` behaves like a run request: it
   needs a run slot (429 when full), it is a no-op on a running conversation,
   and with nothing pending it simply resumes the agent. `accept: false` with
-  nothing pending is a 200 no-op. After an accept the status read by GET can
+  nothing pending is a 200 no-op. Only an answer that finds a pending batch
+  records a `ConfirmationDecisionEvent` (an accept refused with 429, or
+  one on a running conversation, records none); accepting through `POST .../run` runs the batch without
+  one. After an accept the status read by GET can
   stay `waiting_for_confirmation` for a moment, because the run starts in the
   background.
+- Agent Canvas does not show `ConfirmationDecisionEvent` (it drops event kinds
+  it does not list) and pins Agent Server and the TypeScript client at a
+  release without it, so Canvas users see a rejection only as the
+  `UserRejectObservation`'s "Rejected" label and an approval not at all
+  ([OpenHands/OpenHands#20925](https://github.com/OpenHands/OpenHands/issues/20925)).
 - A conversation parked in `waiting_for_confirmation` holds no run slot; the
   agent's run ends at the pending action and a new run starts on accept,
   which executes the pending action without calling the model.
@@ -731,7 +1094,10 @@ KID=$(control-agent-server api POST /api/conversations \
   without a key.
 - A command receives a secret only when its text mentions the secret's name
   (case-insensitive substring match); masking applies to every registered
-  secret's last resolved value, wherever it appears in terminal output.
+  secret's last resolved value, wherever it appears in terminal output or
+  in the text of the model's reply (`F08.secrets-agent-message`). A
+  sub-agent started by the task tool gets the conversation's secrets under
+  the same rules (`F08.secrets-task-delegate`).
 - Runtime secret changes made through `POST .../secrets` live only in
   `base_state.json` and are never written to `meta.json`, so a runtime secret
   survives a reload (restart, idle eviction, sandbox pause) only once a state
