@@ -48,6 +48,7 @@ steps = [
         "persist",
         {"command": "pwd && echo FOO=$FOO CLIENT=$CLIENT_VAR PARENT=$PARENT_VAR"},
     ),
+    ("size", {"command": "echo size=$(stty size) cols=$(tput cols)"}),
     ("fail", {"command": "ls /no-such-dir"}),
     ("two_commands", {"command": "echo one\necho two"}),
     ("heredoc", {"command": heredoc}),

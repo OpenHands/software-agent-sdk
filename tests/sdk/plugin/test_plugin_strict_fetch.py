@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -121,6 +124,69 @@ def test_preflight_missing_secret_fails_before_git(tmp_path: Path):
 
     assert exc_info.value.code == "missing_secret"
     assert "TOKEN" in exc_info.value.message
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake git is a shell script")
+@pytest.mark.parametrize(
+    "fetch_stderr",
+    [
+        "fatal: unable to access 'https://github.com/OpenHands/oss-agent-canvas.git/': "
+        "Error in the HTTP2 framing layer",
+        "error: RPC failed; curl 92 HTTP/2 stream 0 was not closed cleanly",
+        "fatal: unable to access 'https://github.com/OpenHands/oss-agent-canvas.git/': "
+        "The requested URL returned error: 502",
+    ],
+)
+def test_preflight_network_failure_on_fetch_is_transient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fetch_stderr: str
+):
+    repo, _sha1, _sha2 = _make_plugin_repo(tmp_path)
+    real_git = shutil.which("git")
+    assert real_git is not None
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = fetch ]; then\n'
+        '    echo "$FAKE_GIT_FETCH_STDERR" >&2\n'
+        "    exit 128\n"
+        "  fi\n"
+        "done\n"
+        f'exec "{real_git}" "$@"\n'
+    )
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_GIT_FETCH_STDERR", fetch_stderr)
+
+    with pytest.raises(PluginSourceError) as exc_info:
+        with preflight_plugin(
+            source=f"file://{repo}",
+            ref="main",
+            repo_path="plugins/demo",
+            allow_local=True,
+        ):
+            pass
+
+    assert exc_info.value.code == "source_unavailable"
+    assert exc_info.value.status_code == 502
+
+
+def test_preflight_missing_ref_is_permanent(tmp_path: Path):
+    repo, _sha1, _sha2 = _make_plugin_repo(tmp_path)
+
+    with pytest.raises(PluginSourceError) as exc_info:
+        with preflight_plugin(
+            source=f"file://{repo}",
+            ref="no-such-branch",
+            repo_path="plugins/demo",
+            allow_local=True,
+        ):
+            pass
+
+    assert exc_info.value.code == "ref_not_found"
+    assert exc_info.value.status_code == 422
 
 
 def test_preflight_invalid_expanded_source_hides_secret_value():
