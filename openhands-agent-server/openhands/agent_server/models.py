@@ -125,6 +125,10 @@ class StoredConversation(ConversationConfig):
     metrics: MetricsSnapshot | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+    archived_at: datetime | None = Field(
+        default=None,
+        description="When this conversation was archived by the control plane.",
+    )
     forked_from_conversation_id: OpenHandsUUID | None = Field(
         default=None,
         description=(
@@ -258,6 +262,10 @@ class _ConversationInfoBase(BaseModel):
     metrics: MetricsSnapshot | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+    archived_at: datetime | None = Field(
+        default=None,
+        description="UTC datetime the conversation was archived, if applicable.",
+    )
     # Plain ``UUID`` (not ``OpenHandsUUID``) so it JSON-serializes dashed, exactly
     # like the ``id`` field above — clients must be able to correlate the two.
     forked_from_conversation_id: UUID | None = Field(
@@ -334,18 +342,21 @@ class _ConversationInfoBase(BaseModel):
     current_effort: str | None = Field(
         default=None,
         description=(
-            "Reasoning effort the ACP session reports for its current model "
-            "(the server's own default when none was requested). ``None`` when "
-            "the model offers no effort setting, the server doesn't report one, "
-            "or the agent is not ACP."
+            "Reasoning effort currently applied to the conversation. For ACP "
+            "agents this is reported by the ACP session. For native OpenHands "
+            "agents this is the conversation LLM's ``reasoning_effort`` when "
+            "the SDK reports that the active model supports configurable "
+            "effort. ``None`` when the current model offers no effort setting "
+            "or the server does not report one."
         ),
     )
     available_efforts: list[ACPEffortOption] = Field(
         default_factory=list,
         description=(
-            "Reasoning-effort levels the ACP session offers for its current "
-            "model, verbatim from the server. Pass a ``value`` to "
-            "``switch_acp_effort``. Empty when the model offers none."
+            "Reasoning-effort levels the current conversation model offers. "
+            "For ACP agents these come from the ACP server; for native "
+            "OpenHands agents the SDK reports them. Pass a ``value`` to "
+            "``switch_reasoning_effort``. Empty when the model offers none."
         ),
     )
     supports_runtime_model_switch: bool = Field(
@@ -694,6 +705,28 @@ class NavigateConversationRequest(BaseModel):
             "runs on. All branches stay on disk; this creates no new "
             "conversation. ``None`` selects the empty tree."
         ),
+    )
+
+
+class UnloadConversationsRequest(BaseModel):
+    """Payload to unload every loaded conversation before the server stops."""
+
+    timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=60,
+        description="Deadline, from the request, for trajectory journals to "
+        "upload. Closing conversations always finishes first.",
+    )
+
+
+class UnloadConversationsResponse(BaseModel):
+    """What an unload closed and what it could not deliver in time."""
+
+    unloaded: int = Field(description="Conversations that were closed")
+    trajectories_pending: int = Field(
+        description="Trajectory journals that still hold rows Cloud has not "
+        "acknowledged"
     )
 
 

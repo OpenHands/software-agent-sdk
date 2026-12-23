@@ -2,6 +2,7 @@
 # so annotations like ``list[dict[str, Any]]`` would fail without deferral.
 from __future__ import annotations
 
+import copy
 import json
 import re
 import tempfile
@@ -99,9 +100,11 @@ class LLMProfileLoader(Protocol):
     The resolver reads an LLM profile by name via ``load`` only, so an alternate
     backend — e.g. a cloud adapter over the ``org.llm_profiles`` column — need
     implement just this, not the full file-backed :class:`LLMProfileStore`.
+    Decrypting stored secrets is the loader's job: a file-backed store is bound
+    to its cipher at construction, so ``load`` takes no cipher.
     """
 
-    def load(self, name: str, *, cipher: Cipher | None = ...) -> LLM: ...
+    def load(self, name: str) -> LLM: ...
 
 
 @runtime_checkable
@@ -127,6 +130,7 @@ class LLMProfileStore:
         base_dir: Path | str | None = None,
         *,
         provider_store: ProviderConnectionStore | None = None,
+        cipher: Cipher | None = None,
     ) -> None:
         """Initialize the profile store.
 
@@ -143,7 +147,12 @@ class LLMProfileStore:
                 connections from the same location it reads profiles from. Pass
                 an explicit store to use an unrelated directory (e.g. the
                 agent-server's config-scoped directory) or a test double.
+            cipher: Cipher for secrets stored at rest. ``load`` decrypts with
+                it and ``save(include_secrets=True)`` encrypts with it. Every
+                read and write of this store uses the same cipher, so no call
+                site can drop it. ``None`` stores secrets in plain text.
         """
+        self._cipher = cipher
         self.base_dir = Path(base_dir) if base_dir is not None else _DEFAULT_PROFILE_DIR
         # ensure directory existence
         self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -165,6 +174,18 @@ class LLMProfileStore:
             )
         else:
             self._provider_store = provider_store
+
+    def with_cipher(self, cipher: Cipher | None) -> LLMProfileStore:
+        """Return this store bound to ``cipher``.
+
+        The returned store shares the directory, file lock and provider
+        connection store, so it is cheap to make per request.
+        """
+        if cipher is self._cipher:
+            return self
+        bound = copy.copy(self)
+        bound._cipher = cipher
+        return bound
 
     @contextmanager
     def _acquire_lock(self, timeout: float = _LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
@@ -219,7 +240,6 @@ class LLMProfileStore:
         llm: LLM,
         include_secrets: bool = False,
         *,
-        cipher: Cipher | None = None,
         max_profiles: int | None = None,
     ) -> None:
         """Save a profile to the profile directory.
@@ -233,17 +253,16 @@ class LLMProfileStore:
             name: Name of the profile to save.
             llm: LLM instance to save
             include_secrets: Whether to include the profile secrets. Defaults to False.
-            cipher: Optional cipher for at-rest encryption of secrets.
-                When provided, secrets are encrypted before writing to disk.
             max_profiles: Optional cap on the number of profiles.
 
         Raises:
             ProfileLimitExceeded: If ``max_profiles`` would be exceeded.
-            SecretDecryptionError: If ``cipher`` is given and the existing
+            SecretDecryptionError: If the store has a cipher and the existing
                 profile holds a secret it cannot decrypt (a key change), so
                 overwriting it would lose that secret.
             TimeoutError: If the lock cannot be acquired.
         """
+        cipher = self._cipher
         profile_path = self._get_profile_path(name)
 
         with self._acquire_lock():
@@ -299,7 +318,6 @@ class LLMProfileStore:
         self,
         name: str,
         *,
-        cipher: Cipher | None = None,
         resolve_provider: bool = True,
         strict: bool = False,
     ) -> LLM:
@@ -307,14 +325,12 @@ class LLMProfileStore:
 
         Args:
             name: Name of the profile to load.
-            cipher: Optional cipher for decrypting secrets stored at rest.
-                When provided, encrypted secrets are decrypted during load.
             resolve_provider: When True (default) and the profile references a
                 provider connection, its shared ``api_key`` / ``base_url`` are
                 applied to the returned LLM (read-at-use). Set False to inspect
                 the profile as stored without touching the provider store — used
                 by display paths so a dangling reference never fails a read.
-            strict: A secret ``cipher`` cannot decrypt loads as ``None`` by
+            strict: A secret the cipher cannot decrypt loads as ``None`` by
                 default. With ``strict=True`` (paths that write the loaded LLM
                 elsewhere) the load raises ``SecretDecryptionError`` instead.
 
@@ -326,7 +342,7 @@ class LLMProfileStore:
             FileNotFoundError: If the profile name does not exist.
             ValueError: If the profile file is corrupted or invalid.
             SecretDecryptionError: With ``strict``, if a stored secret cannot
-                be decrypted with ``cipher``.
+                be decrypted with the cipher.
             ProviderConnectionNotFound: If the profile references a provider
                 connection that no longer exists and carries no inline key.
             TimeoutError: If the lock cannot be acquired.
@@ -344,7 +360,7 @@ class LLMProfileStore:
             try:
                 from openhands.sdk.llm.llm import LLM
 
-                context = cipher_context(cipher, strict=strict)
+                context = cipher_context(self._cipher, strict=strict)
 
                 llm_instance = LLM.load_from_json(str(profile_path), context=context)
             except SecretDecryptionError:
@@ -356,14 +372,10 @@ class LLMProfileStore:
             logger.info(f"[Profile Store] Loaded profile `{name}` from {profile_path}")
 
         if resolve_provider:
-            llm_instance = self._resolve_provider_connection(
-                name, llm_instance, cipher=cipher
-            )
+            llm_instance = self._resolve_provider_connection(name, llm_instance)
         return llm_instance
 
-    def resolve_provider_connection(
-        self, llm: LLM, *, cipher: Cipher | None = None
-    ) -> LLM:
+    def resolve_provider_connection(self, llm: LLM) -> LLM:
         """Apply a referenced provider connection's credentials to ``llm``.
 
         Shared entry point for the read-at-use resolution that :meth:`load`
@@ -372,15 +384,14 @@ class LLMProfileStore:
         forwarded by the frontend) use this so a profile linked to a provider
         connection runs with the connection's ``api_key`` / ``base_url`` instead
         of a keyless config. ``profile_name`` is unknown here, so error messages
-        reference the connection id directly.
+        reference the connection id directly. The connection's key is
+        decrypted with the store's cipher.
 
         See :meth:`_resolve_provider_connection` for the resolution rules.
         """
-        return self._resolve_provider_connection(None, llm, cipher=cipher)
+        return self._resolve_provider_connection(None, llm)
 
-    def _resolve_provider_connection(
-        self, profile_name: str | None, llm: LLM, *, cipher: Cipher | None
-    ) -> LLM:
+    def _resolve_provider_connection(self, profile_name: str | None, llm: LLM) -> LLM:
         """Apply a referenced provider connection's credentials to ``llm``.
 
         Rules:
@@ -405,7 +416,7 @@ class LLMProfileStore:
             ProviderConnectionNotFound,
         )
 
-        connection = self._provider_store.get(connection_id, cipher=cipher)
+        connection = self._provider_store.get(connection_id, cipher=self._cipher)
         if connection is None:
             if _api_key_present(llm):
                 logger.warning(

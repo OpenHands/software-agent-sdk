@@ -259,6 +259,7 @@ def test_get_settings_migrates_legacy_openhands_settings_and_resaves_current(
     assert body["conversation_settings"] == {
         "schema_version": CONVERSATION_SETTINGS_SCHEMA_VERSION,
         "max_iterations": 42,
+        "max_budget_per_run": None,
         "confirmation_mode": True,
         "security_analyzer": "llm",
         "default_runtime": "local",
@@ -739,11 +740,10 @@ def test_patch_settings_active_profile_applies_encrypted_api_key(
 ):
     """Applying a profile carries its at-rest-encrypted api_key through PATCH."""
     cipher = Cipher(secret_key)
-    ServerStores.from_config(Config()).llm_profiles.save(
+    ServerStores.from_config(Config()).llm_profiles.with_cipher(cipher).save(
         "secure-profile",
         LLM(model="claude-haiku", api_key=SecretStr("sk-secret")),
         include_secrets=True,
-        cipher=cipher,
     )
 
     response = client_with_settings.patch(

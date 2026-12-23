@@ -149,7 +149,7 @@ def _deep_merge(
     return result
 
 
-PERSISTED_SETTINGS_SCHEMA_VERSION = 7
+PERSISTED_SETTINGS_SCHEMA_VERSION = 8
 
 
 class MarketplaceSourceSettings(MarketplaceRegistration):
@@ -448,8 +448,10 @@ class PersistedSettings(BaseModel):
           (retired tool switches folded into ``tools``).
         - **v6**: nested ``agent_settings`` advanced to schema v9
           (removed deprecated live input paths; persisted inputs still migrate).
-        - **v7** (current): nested ``agent_settings`` advanced to schema v10
+        - **v7**: nested ``agent_settings`` advanced to schema v10
           (MCP servers with neither ``command`` nor ``url`` are dropped).
+        - **v8** (current): nested ``agent_settings`` advanced to schema v11
+          (``llm.log_completions`` renamed to ``log_completions_to_file``).
 
         ``experimental_features`` was added within v7 without a bump: it is
         additive and defaults to empty. An older server ignores it and drops
