@@ -408,6 +408,10 @@ class EventService:
     _run_heartbeat_task: asyncio.Task | None = field(default=None, init=False)
     # Subscribers attached at startup; later ones (e.g. websockets) are external.
     _internal_subscriber_ids: set[UUID] = field(default_factory=set, init=False)
+    # The ``secrets`` key an older server left in meta.json, as it is on disk,
+    # while this server cannot decrypt what is stored: every write of
+    # meta.json keeps it, so a load that can read it still takes it over.
+    _legacy_secrets_kept: dict[str, Any] = field(default_factory=dict, init=False)
 
     @property
     def conversation_dir(self):
@@ -430,7 +434,9 @@ class EventService:
 
         Older servers kept them there and could leave them out of
         base_state.json. ``start`` takes over the names base_state.json lacks;
-        the loaded conversation's next write of meta.json drops the key.
+        the loaded conversation's next write of meta.json drops the key. When
+        this server cannot decrypt what is stored, nothing is taken over and
+        the key stays in meta.json for a load that can.
         """
         try:
             entries = _LegacyMetaSecrets.model_validate_json(
@@ -453,9 +459,10 @@ class EventService:
             logger.warning(
                 "This server cannot decrypt what is stored for conversation "
                 "%s; the secrets an older server left in its meta.json are "
-                "not taken over, and the next write of meta.json drops them",
+                "not taken over, and stay there for a load that can",
                 self.stored.id,
             )
+            self._legacy_secrets_kept = entries
             return {}
         legacy: dict[str, SecretSource] = {}
         for name, entry in entries.items():
@@ -487,11 +494,15 @@ class EventService:
         new_stored = self.stored if stored is None else stored
         with self._write_guard():
             meta_file = self.conversation_dir / "meta.json"
-            atomic_write_text(
-                meta_file,
-                new_stored.model_dump_json(context=cipher_context(self.cipher)),
-            )
+            atomic_write_text(meta_file, self._meta_json(new_stored))
         self.stored = new_stored
+
+    def _meta_json(self, stored: StoredConversation) -> str:
+        """What this conversation's meta.json holds for ``stored``."""
+        text = stored.model_dump_json(context=cipher_context(self.cipher))
+        if not self._legacy_secrets_kept:
+            return text
+        return json.dumps({**json.loads(text), "secrets": self._legacy_secrets_kept})
 
     async def _scrub_persisted_credentials(
         self,
@@ -567,10 +578,7 @@ class EventService:
                 )
 
             if meta_file.exists():
-                atomic_write_text(
-                    meta_file,
-                    self.stored.model_dump_json(context=context),
-                )
+                atomic_write_text(meta_file, self._meta_json(self.stored))
             if codex_binding is not None:
                 legacy_auth_file.unlink(missing_ok=True)
 
@@ -3133,9 +3141,15 @@ class EventService:
     def _holds_secrets_a_reload_would_lose(self) -> bool:
         """Without a cipher base_state.json has no secret values, so the loaded
         conversation is the only place that has its secrets and the keys
-        inside its security analyzer."""
+        inside its security analyzer. With a cipher that cannot read the
+        saved state, the same holds for the secrets the conversation was
+        given since it was loaded, until the state is next saved."""
         conversation = self._conversation
-        if self.cipher is not None or conversation is None:
+        if conversation is None:
+            return False
+        if conversation.holds_unsaved_secrets:
+            return True
+        if self.cipher is not None:
             return False
         state = conversation.state
         return any(

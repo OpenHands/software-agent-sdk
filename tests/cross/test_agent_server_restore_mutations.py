@@ -27,6 +27,7 @@ import openhands.tools.project  # noqa: F401
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.event_service import EventService
+from openhands.agent_server.models import UpdateConversationRequest
 from openhands.agent_server.persistence import (
     PersistedProjects,
     PersistedSettings,
@@ -732,6 +733,121 @@ async def test_legacy_secrets_this_key_cannot_decrypt_do_not_cost_the_agent_its_
         assert api_key.get_secret_value() == "agent-key"
         secrets = state.secret_registry.secret_sources
         assert secrets["START_TOKEN"].get_value() == "start-value"
+
+
+LEGACY_SECRETS = {
+    "LEGACY_STATIC": StaticSecret(value=SecretStr("legacy-value")),
+    "LEGACY_PLAIN": LookupSecret(url="https://example.test/legacy"),
+    "LEGACY_HEADER": LookupSecret(
+        url="https://example.test/header",
+        headers={"Authorization": "Bearer header-value"},
+    ),
+}
+
+
+async def _conversation_an_older_server_left(tmp_path, cipher):
+    """A conversation whose meta.json still has the ``secrets`` key of an
+    older server, with three kinds of secret that base_state.json lacks.
+    Returns the conversations directory, the id, and that key as on disk."""
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    request = _request(workspace_dir).model_copy(
+        update={
+            "agent": Agent(
+                llm=LLM(
+                    model="gpt-4o", api_key=SecretStr("agent-key"), usage_id="test-llm"
+                ),
+                tools=[],
+            )
+        }
+    )
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=cipher
+    ) as service:
+        info, _ = await service.start_conversation(request)
+    meta_file = conversations_dir / info.id.hex / "meta.json"
+    meta = json.loads(meta_file.read_text())
+    meta["secrets"] = {
+        name: source.model_dump(mode="json", context={"cipher": cipher})
+        for name, source in LEGACY_SECRETS.items()
+    }
+    meta_file.write_text(json.dumps(meta))
+    return conversations_dir, info.id, meta["secrets"]
+
+
+@pytest.mark.parametrize(
+    "load_cipher", [Cipher("another-key"), None], ids=["another-key", "no-key"]
+)
+@pytest.mark.asyncio
+async def test_legacy_secrets_survive_a_load_that_cannot_decrypt(tmp_path, load_cipher):
+    """A load that cannot decrypt the files takes nothing over from an older
+    meta.json, and leaves the secrets where they are: the first load under
+    the right key still takes them over, with their values."""
+    cipher = Cipher("restore-mutations-key")
+    (
+        conversations_dir,
+        conversation_id,
+        on_disk,
+    ) = await _conversation_an_older_server_left(tmp_path, cipher)
+    meta_file = conversations_dir / conversation_id.hex / "meta.json"
+    base_state_file = meta_file.parent / "base_state.json"
+    saved_state = base_state_file.read_text()
+
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=load_cipher
+    ) as service:
+        assert await service.get_event_service(conversation_id) is not None
+        # One more write of meta.json in the same session.
+        await service.update_conversation(
+            conversation_id, UpdateConversationRequest(title="renamed")
+        )
+    assert base_state_file.read_text() == saved_state
+    assert json.loads(meta_file.read_text())["secrets"] == on_disk
+
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=cipher
+    ) as service:
+        restored = await service.get_event_service(conversation_id)
+        assert restored is not None
+        state = await restored.get_state()
+        api_key = state.agent.llm.api_key
+        assert isinstance(api_key, SecretStr)
+        assert api_key.get_secret_value() == "agent-key"
+        secrets = state.secret_registry.secret_sources
+        assert secrets["START_TOKEN"].get_value() == "start-value"
+        assert secrets["LEGACY_STATIC"].get_value() == "legacy-value"
+        assert secrets["LEGACY_PLAIN"] == LEGACY_SECRETS["LEGACY_PLAIN"]
+        assert secrets["LEGACY_HEADER"] == LEGACY_SECRETS["LEGACY_HEADER"]
+    # Taken over: base_state.json owns them now.
+    assert "secrets" not in json.loads(meta_file.read_text())
+
+
+@pytest.mark.asyncio
+async def test_archiving_a_loaded_conversation_keeps_the_legacy_secrets(tmp_path):
+    """Archiving writes meta.json for a conversation that is loaded. After a
+    load that could not take the legacy secrets over, they stay in the file."""
+    cipher = Cipher("restore-mutations-key")
+    (
+        conversations_dir,
+        conversation_id,
+        on_disk,
+    ) = await _conversation_an_older_server_left(tmp_path, cipher)
+    meta_file = conversations_dir / conversation_id.hex / "meta.json"
+
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=Cipher("another-key")
+    ) as service:
+        assert await service.get_event_service(conversation_id) is not None
+        await service.set_conversation_archived(conversation_id, archived=True)
+        archived = json.loads(meta_file.read_text())
+        await service.set_conversation_archived(conversation_id, archived=False)
+        unarchived = json.loads(meta_file.read_text())
+
+    assert archived["archived_at"] is not None
+    assert archived["secrets"] == on_disk
+    assert unarchived["archived_at"] is None
+    assert unarchived["secrets"] == on_disk
 
 
 @pytest.mark.asyncio

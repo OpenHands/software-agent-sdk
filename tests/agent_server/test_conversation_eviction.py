@@ -16,6 +16,7 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.pub_sub import Subscriber
 from openhands.sdk import LLM, Agent, Event
+from openhands.sdk.agent import ACPAgent
 from openhands.sdk.credential import ResolvedCredential
 from openhands.sdk.secret import StaticSecret
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm, NeverConfirm
@@ -338,6 +339,93 @@ async def _archive_then_unarchive(
 ) -> None:
     await service.set_conversation_archived(conversation_id, archived=True)
     await service.set_conversation_archived(conversation_id, archived=False)
+
+
+def _codex_request(workspace_dir, credential: str, conversation_id=None):
+    workspace_dir.mkdir(exist_ok=True)
+    return StartConversationRequest(
+        conversation_id=conversation_id,
+        agent=ACPAgent(acp_command=["codex-acp"], acp_server="codex"),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        secrets={"CODEX_AUTH_JSON": StaticSecret(value=SecretStr(credential))},
+    )
+
+
+async def _secret_value(event_service, name: str) -> str | None:
+    sources = (await event_service.get_state()).secret_registry.secret_sources
+    return sources[name].get_value() if name in sources else None
+
+
+@pytest.mark.asyncio
+async def test_credential_posted_on_a_load_that_cannot_decrypt_is_not_evicted(
+    tmp_path,
+):
+    """A credential a client posts again, to a server whose key cannot read
+    the saved state, is held in memory only: saving it would write what could
+    not be read as missing. Nothing else has it, so the conversation stays
+    loaded until the state is saved."""
+    conversations_dir = tmp_path / "conversations"
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=Cipher("first-key")
+    ) as service:
+        info, _ = await service.start_conversation(
+            _codex_request(tmp_path / "workspace", "first-value")
+        )
+    base_state = conversations_dir / info.id.hex / "base_state.json"
+    saved = base_state.read_bytes()
+
+    async with ConversationService(
+        conversations_dir=conversations_dir,
+        conversation_idle_ttl_seconds=1800,
+        cipher=Cipher("other-key"),
+    ) as service:
+        await service.start_conversation(
+            _codex_request(tmp_path / "workspace", "posted-again", info.id)
+        )
+        assert service._event_services is not None
+        event_service = service._event_services[info.id]
+        await _evict(service, info.id)
+
+        assert info.id in service._event_services
+        assert await _secret_value(event_service, "CODEX_AUTH_JSON") == "posted-again"
+        assert base_state.read_bytes() == saved
+
+        # Any change of the state saves it, and the credential with it.
+        await event_service.set_max_budget_per_run(5.0)
+        await _evict(service, info.id)
+
+        assert info.id not in service._event_services
+        rehydrated = await service.get_event_service(info.id)
+        assert rehydrated is not None
+        assert await _secret_value(rehydrated, "CODEX_AUTH_JSON") == "posted-again"
+
+
+@pytest.mark.asyncio
+async def test_conversation_loaded_under_another_key_without_new_secrets_is_evicted(
+    tmp_path,
+):
+    """A load that cannot decrypt and is given nothing holds nothing a reload
+    would lose, so it is evicted like any other idle conversation."""
+    conversations_dir = tmp_path / "conversations"
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=Cipher("first-key")
+    ) as service:
+        info, _ = await service.start_conversation(
+            _make_request(tmp_path / "workspace").model_copy(
+                update={"secrets": {"TOKEN": StaticSecret(value=SecretStr("v"))}}
+            )
+        )
+
+    async with ConversationService(
+        conversations_dir=conversations_dir,
+        conversation_idle_ttl_seconds=1800,
+        cipher=Cipher("other-key"),
+    ) as service:
+        assert await service.get_event_service(info.id) is not None
+        await _evict(service, info.id)
+
+        assert service._event_services is not None
+        assert info.id not in service._event_services
 
 
 @pytest.mark.asyncio
