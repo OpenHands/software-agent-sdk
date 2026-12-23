@@ -388,6 +388,10 @@ class _ConversationInfoBase(BaseModel):
 class ConversationInfo(_ConversationInfoBase):
     """Information about a conversation running locally without a Runtime sandbox."""
 
+    run_active: bool | None = Field(
+        default=None,
+        description="Whether a run is being started or is still active, when known.",
+    )
     agent: AgentBase = Field(
         ...,
         description="The agent running in the conversation.",
@@ -499,7 +503,10 @@ class ReactionRequest(BaseModel):
 
 
 class AskUserAnswerRequest(BaseModel):
-    """The user's answer to the agent's pending ``ask_user`` question."""
+    """The user's answer to the agent's pending ``ask_user`` question.
+
+    The deprecated route's body; new clients send a ``UserInputAnswer``.
+    """
 
     ask_id: EventID = Field(
         description="Id of the agent's `ask_user` call (its ActionEvent) answered."

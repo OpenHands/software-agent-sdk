@@ -1,4 +1,4 @@
-import { HttpClient } from './http-client';
+import { HttpClient, type FetchLike, type CallOptions } from './http-client';
 import type { ApiKeyProvider, AuthScheme } from './credentials';
 import type {
   AgentServerInitRequest,
@@ -11,6 +11,8 @@ export interface InitClientOptions {
   apiKey?: string;
   apiKeyProvider?: ApiKeyProvider;
   authScheme?: AuthScheme;
+  /** Sends every HTTP request. Defaults to the global `fetch`. */
+  fetch?: FetchLike;
   timeout?: number;
 }
 
@@ -37,21 +39,24 @@ export class InitClient {
       apiKey: this.apiKey,
       apiKeyProvider: options.apiKeyProvider,
       authScheme: options.authScheme,
+      fetch: options.fetch,
       timeout: options.timeout || 60000,
     });
   }
 
-  async getStatus(): Promise<AgentServerInitStatus> {
-    const response = await this.client.get<AgentServerInitStatus>('/api/init');
+  async getStatus(callOptions?: CallOptions): Promise<AgentServerInitStatus> {
+    const response = await this.client.get<AgentServerInitStatus>('/api/init', callOptions);
     return response.data;
   }
 
   async initialize(
     request: AgentServerInitRequest,
-    options: InitializeServerOptions = {}
+    options: InitializeServerOptions = {},
+    callOptions?: CallOptions
   ): Promise<AgentServerInitResponse> {
     const response = await this.client.post<AgentServerInitResponse>('/api/init', request, {
       headers: options.initApiKey ? { 'X-Init-API-Key': options.initApiKey } : undefined,
+      ...callOptions,
     });
     return response.data;
   }

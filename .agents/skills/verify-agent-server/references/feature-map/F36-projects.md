@@ -95,6 +95,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.flag-off`: turning `projects` off makes every `/api/projects` route 404 `Projects are turned off` at once, without a restart, and writes nothing; the projects on disk and the members' `project` tags stay, and turning it on again serves them (200) at once.
 - `F36.runtime-env`: `OH_RUNTIME_EXPERIMENTAL_FEATURES` replaces the stored switch for the routes: `{"projects": false}` makes them 404 while the stored switch (and the list) says on, `{"projects": true}` serves them while it says off, and an unparsable value counts as every switch off.
 - `F36.flag-off-tools`: while `projects` is off a coordinator's project tool answers `Projects is turned off`, its child is an ordinary child that keeps the `project` tag and wakes no coordinator, and after turning it on again that child is on the board.
+- `F36.docker-runtime-coordinator`: on a server with `OH_CONVERSATION_RUNTIME=docker`, a project's coordinator starts in a conversation container like any other conversation, so with no Docker daemon `POST /api/projects` with `coordinator` answers 502 `Could not create conversation container`, as `POST /api/conversations` does (known bug #7663: the coordinator starts in process with a host `LocalWorkspace`, skipping the Docker router, so the create answers 201 with a host-local coordinator and no runtime manifest).
 - `F36.delete`: `DELETE /api/projects/{id}` removes the record, then the conversations endpoint is 404, and member conversations lose the `project` tag and the board's tags (their other tags stay).
 - `F36.corrupted-file`: an unparsable or future-schema `projects.json` makes reads and writes 409 and is never rewritten.
 - `F36.tool-start-and-list`: a coordinator with `start_child_conversation` and `list_workers` starts a child that joins the project, and its list call reports that child with its attention group. The child's system prompt names the coordinator, and its first message has `sender: "conversation:<coordinator id hex>"`.
@@ -104,6 +105,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.tool-message`: `message_worker` delivers a follow-up to a finished conversation and requests a run: the conversation gets a second user message, sent by the coordinator (`sender` and a header line saying it is not the user), and runs again.
 - `F36.mention`: tools and headers name conversations as mentions, `[Title](conversation:<id hex>)`: `list_workers` lists each conversation that way, and a coordinator asked which conversation handles a task answers with that mention.
 - `F36.restore`: after a server restart a coordinator and a worker keep their prompt, `<PROJECT>` block and project tools, and use a project tool on their next turn; restore is main's, from the agent saved with the conversation.
+- `F36.tool-message-refuses-running`: `message_worker` refuses a worker whose status is `running` with an error observation and sends nothing, so a coordinator never steers a worker in the middle of a turn (known bug #7686: the tool answers at once, the message waits in the worker's inbox until the running step ends, and the worker acts on it in the same turn).
 - `F36.tool-message-refuses-confirmation`: `message_worker` refuses a conversation waiting for confirmation with an error observation; the conversation stays waiting and gets no new message.
 
 ## How to get to it (agent POV)
@@ -825,6 +827,37 @@ Preconditions:
   stored switch, which `GET /api/settings/experimental` still lists (it
   shows the stored switch, not the host's). Without it, the stored switch
   (on) applies again.
+- **Coordinator in Docker runtime mode (`F36.docker-runtime-coordinator`), known bug #7663.**
+  A second server with `OH_CONVERSATION_RUNTIME=docker` and no Docker
+  daemon, as in `F12.docker-runtime-contract`: every conversation it
+  starts goes to a container, which fails to start (502).
+  Needs: `llm`
+  ```sh
+  DK=$(control-agent-server launch --new --name f36-docker --env OH_CONVERSATION_RUNTIME=docker \
+    --env "DOCKER_HOST=unix://$AGENT_SERVER_VERIFY_RUN/private/no-docker.sock" --print-run)
+  trap 'control-agent-server stop --run "$DK" >/dev/null 2>&1 || true' EXIT
+  control-agent-server api GET /server_info --run "$DK" --auth none --expect 200 --check conversation_runtime eq docker
+  AGENT_SERVER_VERIFY_RUN="$DK" control-agent-server llm preset deepseek
+  control-agent-server api POST /api/agent-profiles/qa-f36-agent --run "$DK" \
+    --json '{"llm_profile_ref": "deepseek-flash", "tools": [{"name": "terminal"}, {"name": "file_editor"}]}' --expect 201
+  control-agent-server api POST "/api/agent-profiles/$(control-agent-server api GET /api/agent-profiles/qa-f36-agent --run "$DK" --field profile.id)/activate" --run "$DK" --expect 200
+  control-agent-server api PATCH /api/settings/experimental/projects --run "$DK" --json '{"enabled": true}' --expect 200
+  mkdir -p "$DK/fixtures/qa-f36-docker"
+  control-agent-server api POST /api/conversations --run "$DK" \
+    --json "{\"workspace\": {\"kind\": \"LocalWorkspace\", \"working_dir\": \"$DK/fixtures/qa-f36-docker\"}, \"agent\": {\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-f36-docker-key\"}, \"tools\": []}}" \
+    --expect 502 --check exception eq '502: Could not create conversation container' --save F36.docker-runtime-coordinator/conversation
+  control-agent-server api POST /api/projects --run "$DK" \
+    --json "{\"name\": \"qa-f36-docker\", \"coordinator\": {\"working_dir\": \"$DK/fixtures/qa-f36-docker\", \"title\": \"qa-f36-docker-cat\"}}" \
+    --expect 502 --check exception eq '502: Could not create conversation container' \
+    --save F36.docker-runtime-coordinator/project # bug: status eq 201 && response.body.coordinator_conversation_id matches '^[0-9a-f]{32}$'
+  control-agent-server stop --run "$DK"
+  ```
+  A plain create goes to the Docker router and fails to start its container
+  (502). A project's coordinator should take the same path. While #7663 is
+  open the create answers 201: the coordinator runs in the host process with
+  a `LocalWorkspace` on the host and no runtime manifest is written, so a
+  `working_dir` the host cannot create (Agent Canvas's "A new folder",
+  `/workspace`) fails with `Permission denied`.
 - **Delete a project (`F36.delete`).**
   Requires: `F36.create`, `F36.coordinator`
   ```sh
@@ -976,6 +1009,39 @@ Preconditions:
   messages. The coordinator either calls message_worker, which refuses with
   "would approve that action" (saved above), or declines on its own because
   its prompt says only the user approves; both keep the approval with the user.
+- **Model-backed: no message into a running turn (`F36.tool-message-refuses-running`), known bug #7686.**
+  Requires: `F36.coordinator`
+  Needs: `llm`, `tmux`
+  ```sh
+  BUSY=$(control-agent-server api POST "/api/conversations/$CAT/children" \
+    --json '{"title": "qa-f36-busy", "task": "Use the terminal tool to run exactly this one command, then finish: sleep 60; echo qa-f36-busy > qa-f36-busy.txt", "isolation": "shared"}' \
+    --expect 201 --field conversation_id)
+  for _ in $(seq 90); do
+    control-agent-server conversation events "$BUSY" --kinds ActionEvent --contains 'sleep 60' --expect-min 1 >/dev/null 2>&1 && break
+    sleep 2
+  done
+  control-agent-server api GET "/api/projects/$P2/conversations" --field conversations \
+    | jq -c --arg id "$(printf %s "$BUSY" | tr -d -)" '.[] | select(.conversation_id == $id) | {execution_status}' \
+    | control-agent-server assert --check execution_status eq running
+  control-agent-server conversation send "$CAT" --wait --timeout 420 \
+    --text "Use message_worker to tell conversation $BUSY: QA_F36_BUSY also create qa-f36-extra.txt. Do nothing else."
+  control-agent-server conversation events "$CAT" --kinds ActionEvent --contains message_worker --expect-min 0 \
+    --save F36.tool-message-refuses-running/coordinator
+  control-agent-server conversation wait "$BUSY" --until finished --timeout 300
+  control-agent-server api GET "/api/conversations/$BUSY/events/search" --query limit=100 --field items \
+    | jq -c '(map((.kind == "ActionEvent" and .tool_name == "finish") or (.kind == "MessageEvent" and .source == "agent")) | index(true)) as $end
+      | (map(.kind == "MessageEvent" and (tostring | contains("QA_F36_BUSY"))) | index(true)) as $msg
+      | {mid_turn: ($msg != null and ($end == null or $msg < $end))}' \
+    | control-agent-server assert --check mid_turn eq false  # bug: value.mid_turn eq true
+  ```
+  The worker, busy in a 60-second command its coordinator started, gets no
+  message in the middle of that turn: `message_worker` refuses a running
+  worker with an error observation and sends nothing, or the coordinator
+  sends it only after the turn's update. Today the tool answers at
+  once (`Message saved to conversation ... and a run was requested`) while
+  the command still runs: the message is parked in the worker's inbox,
+  written to its log when the command's step ends, and the worker acts on it
+  before the turn's final reply (its `finish` or agent message).
 - **Model-backed: a coordinator and a worker restore (`F36.restore`).**
   Requires: `F36.tool-start-and-list`
   Needs: `llm`
@@ -1091,9 +1157,9 @@ Preconditions:
 - A message to a project's conversation runs it as any message does: on a
   conversation waiting for confirmation, that run approves the pending
   actions, as on main. `message_worker` refuses such a conversation, and a
-  coordinator update to one is saved without a run. Delivery to a running conversation waits for its state lock,
-  which a long tool call holds, so the tool waits up to 300 seconds and, on a
-  timeout, tells the agent not to resend.
+  coordinator update to one is saved without a run. A message to a running conversation
+  is accepted at once and waits in its inbox until the running step ends
+  (a long tool call included); the conversation reads it in the same turn.
 - The tools read the project from the caller's tags on every call, so adding
   or removing the coordinator from a project takes effect on its next call.
   They are registered only by the agent-server (`tool_router.py`), like
