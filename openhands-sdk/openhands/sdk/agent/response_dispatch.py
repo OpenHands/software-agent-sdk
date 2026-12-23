@@ -160,6 +160,23 @@ class ResponseDispatchMixin:
         ) -> CriticResult | None: ...
 
     @staticmethod
+    def _confirmation_batch(
+        state: ConversationState, actions: list[ActionEvent]
+    ) -> tuple[list[ActionEvent], set[str]]:
+        """Only calls through finish can request approval.
+
+        Drain hook requests for the full response. Keep the original actions
+        for _ActionBatch to record a result for each discarded call.
+        """
+        requested = state.take_hook_requests(actions)
+        for i, action in enumerate(actions):
+            if action.tool_name == FinishTool.name:
+                actions = actions[: i + 1]
+                requested.intersection_update(a.id for a in actions)
+                break
+        return actions, requested
+
+    @staticmethod
     def _ready_actions(
         actions: list[ActionEvent], requested: set[str]
     ) -> list[ActionEvent]:
@@ -216,11 +233,9 @@ class ResponseDispatchMixin:
             if action_event is None:
                 continue
             action_events.append(action_event)
-            if action_event.tool_name == FinishTool.name:
-                break
 
-        requested = state.take_hook_requests(action_events)
-        if self._requires_user_confirmation(state, action_events, on_event):
+        confirmable, requested = self._confirmation_batch(state, action_events)
+        if self._requires_user_confirmation(state, confirmable, on_event):
             return
 
         ready = self._ready_actions(action_events, requested)
@@ -281,12 +296,10 @@ class ResponseDispatchMixin:
             if action_event is None:
                 continue
             action_events.append(action_event)
-            if action_event.tool_name == FinishTool.name:
-                break
 
-        requested = state.take_hook_requests(action_events)
+        confirmable, requested = self._confirmation_batch(state, action_events)
         if await self._arequires_user_confirmation(
-            conversation, state, action_events, on_event
+            conversation, state, confirmable, on_event
         ):
             return
 

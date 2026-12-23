@@ -29,6 +29,7 @@ from openhands.sdk.conversation.state import (
 )
 from openhands.sdk.event import (
     ActionEvent,
+    AgentErrorEvent,
     ConfirmationDecisionEvent,
     HookExecutionEvent,
     MessageEvent,
@@ -349,7 +350,9 @@ class TestConfirmationMode:
             assert "Check input" in str(rejected[0].to_llm_message())
             assert "declined" in str(rejected[0].to_llm_message())
 
-    def test_ask_after_finish_does_not_hold_the_turn(self, tmp_path):
+    @pytest.mark.parametrize("use_async", [False, True])
+    @pytest.mark.parametrize("policy", [NeverConfirm, AlwaysConfirm])
+    def test_ask_after_finish_does_not_hold_the_turn(self, tmp_path, use_async, policy):
         cmd = python_command("""print('{"decision":"ask"}')""")
         response = self._mock_finish_action().return_value
         extra = self._mock_action_once().return_value
@@ -357,18 +360,28 @@ class TestConfirmationMode:
             extra.choices[0].message.tool_calls
         )
         with self._hook_conversation(tmp_path, cmd) as conv:
-            conv.set_confirmation_policy(NeverConfirm())
+            conv.set_confirmation_policy(policy())
             conv.send_message("Finish")
-            with patch(
-                "openhands.sdk.llm.llm.litellm_completion", return_value=response
-            ):
-                conv.run(hook_approvals=[])
+            target = "litellm_acompletion" if use_async else "litellm_completion"
+            with patch(f"openhands.sdk.llm.llm.{target}", return_value=response):
+                if use_async:
+                    asyncio.run(conv.arun(hook_approvals=[]))
+                else:
+                    conv.run(hook_approvals=[])
             assert conv.state.execution_status == ConversationExecutionStatus.FINISHED
             assert [
                 e.tool_call_id
                 for e in conv.state.events
                 if isinstance(e, ObservationEvent)
             ] == ["finish_call_1"]
+            assert [
+                e.tool_call_id
+                for e in conv.state.events
+                if isinstance(e, AgentErrorEvent)
+            ] == ["call_1"]
+            assert not ConversationState.get_unmatched_actions(
+                conv.state.active_branch()
+            )
 
     @pytest.mark.parametrize("use_async", [False, True])
     @pytest.mark.parametrize("policy", [NeverConfirm, AlwaysConfirm])
