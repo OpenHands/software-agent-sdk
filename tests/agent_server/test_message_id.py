@@ -119,3 +119,90 @@ async def test_initial_message_keeps_its_id(
     await event_service.send_message(_user("hi"), message_id=message_id)
 
     assert _messages(event_service) == [("user", str(message_id))]
+
+
+async def test_resend_of_a_handled_message_leaves_a_later_one_alone(
+    conversation_service, tmp_path
+):
+    """Resending A after its run must not start a run for B, saved without one."""
+    llm = TestLLM.from_messages([text_message("answered A"), text_message("B")])
+    event_service = await _start(conversation_service, tmp_path, llm)
+    a_id, b_id = uuid4(), uuid4()
+
+    await event_service.send_message(_user("A"), run=True, message_id=a_id)
+    await event_service.wait_for_run_completion(timeout=10)
+    await event_service.send_message(_user("B"), run=False, message_id=b_id)
+    await event_service.send_message(_user("A"), run=True, message_id=a_id)
+
+    assert event_service._run_task is None
+    assert llm.call_count == 1
+    assert _messages(event_service)[-1] == ("user", str(b_id))
+
+
+async def test_resend_after_a_refusal_runs_even_while_paused(
+    conversation_service, tmp_path
+):
+    """A paused conversation is not IDLE; the refused run must still start."""
+    llm = TestLLM.from_messages([text_message("answered")])
+    event_service = await _start(conversation_service, tmp_path, llm)
+    await event_service.pause()
+    event_service._run_semaphore = asyncio.Semaphore(1)
+    message_id = uuid4()
+
+    with await RunSlot.acquire(event_service._run_semaphore):
+        with pytest.raises(ConversationRunLimitExceeded):
+            await event_service.send_message(
+                _user("hi"), run=True, message_id=message_id
+            )
+    assert await event_service._get_execution_status() == (
+        ConversationExecutionStatus.PAUSED
+    )
+
+    await event_service.send_message(_user("hi"), run=True, message_id=message_id)
+    status = await event_service.wait_for_run_completion(timeout=10)
+
+    assert status == ConversationExecutionStatus.FINISHED
+    assert [source for source, _ in _messages(event_service)] == ["user", "agent"]
+
+
+async def test_a_stop_after_the_refusal_wins_over_the_resend(
+    conversation_service, tmp_path
+):
+    llm = TestLLM.from_messages([text_message("answered")])
+    event_service = await _start(conversation_service, tmp_path, llm)
+    event_service._run_semaphore = asyncio.Semaphore(1)
+    message_id = uuid4()
+
+    with await RunSlot.acquire(event_service._run_semaphore):
+        with pytest.raises(ConversationRunLimitExceeded):
+            await event_service.send_message(
+                _user("hi"), run=True, message_id=message_id
+            )
+    await event_service.pause()
+    await event_service.send_message(_user("hi"), run=True, message_id=message_id)
+
+    assert event_service._run_task is None
+    assert llm.call_count == 0
+
+
+async def test_resend_after_a_restart_runs_the_latest_unanswered_message(
+    conversation_service, tmp_path
+):
+    """With the in-memory refusal gone, an idle conversation's latest message runs."""
+    llm = TestLLM.from_messages([text_message("answered")])
+    event_service = await _start(conversation_service, tmp_path, llm)
+    event_service._run_semaphore = asyncio.Semaphore(1)
+    message_id = uuid4()
+
+    with await RunSlot.acquire(event_service._run_semaphore):
+        with pytest.raises(ConversationRunLimitExceeded):
+            await event_service.send_message(
+                _user("hi"), run=True, message_id=message_id
+            )
+    event_service._unstarted_run_ids.clear()  # what a restart forgets
+
+    await event_service.send_message(_user("hi"), run=True, message_id=message_id)
+    status = await event_service.wait_for_run_completion(timeout=10)
+
+    assert status == ConversationExecutionStatus.FINISHED
+    assert [source for source, _ in _messages(event_service)] == ["user", "agent"]

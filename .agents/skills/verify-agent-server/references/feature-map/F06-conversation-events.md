@@ -65,7 +65,7 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.send-sender-errors`: a `sender_conversation_id` naming an unknown conversation (422 `Sender conversation not found`), the receiving conversation itself (422 `A conversation cannot message itself`) or a non-UUID (422 at `sender_conversation_id`) is refused and nothing is appended.
 
 - `F06.send-message-id`: `POST .../events` with a sender-chosen `message_id` (a UUID) saves the `MessageEvent` under that id. Sent again with the same `message_id`, also after a restart, it answers 200 and saves nothing, whatever its content; without the field, the same body sent twice is saved twice. A non-UUID is a 422 at `message_id`.
-- `F06.send-message-id-run`: sent again with `run: true`, a message whose first try was saved but refused a run slot (429) starts the run; once a run has ended, sending it again starts none.
+- `F06.send-message-id-run`: sent again with `run: true`, a message whose first try was saved but refused a run slot (429) starts the run, also while the conversation is paused; a pause or interrupt in between wins and nothing runs. Once a run has handled it, sending it again starts none, even when a later message was saved with `run: false`.
 
 - `F06.send-during-tool-call`: `POST .../events` to a conversation whose agent is inside a long tool call answers at once, before the tool call ends; the message is held in memory and saved to the log when the step ends (after its observations) or the run stops.
 

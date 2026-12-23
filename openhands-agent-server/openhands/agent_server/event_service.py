@@ -97,6 +97,7 @@ from openhands.sdk.credential import (
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    LLMConvertibleEvent,
     ObservationEvent,
     ReactionEvent,
     StreamingDeltaEvent,
@@ -286,6 +287,11 @@ def _without_agent_context_secret(
     )
 
 
+# How many events a resend looks back past (state updates and the like) for the
+# latest one the agent reads.
+_RESEND_LOOKBACK = 20
+
+
 @dataclass
 class EventService:
     """
@@ -324,6 +330,10 @@ class EventService:
     # Set when a send_message(run=True) is rejected because a run is still
     # wrapping up; consumed by _run_and_publish to re-run the stranded message.
     _rerun_requested: bool = field(default=False, init=False)
+    # Sender-chosen message ids saved with ``run`` whose run was refused for
+    # capacity. A resend under one of these ids starts that run; any run that
+    # starts, and any pause, interrupt or close, clears them all.
+    _unstarted_run_ids: set[str] = field(default_factory=set, init=False)
     # Set only for the internal ACP interrupt/restart path triggered by a new
     # send_message(run=True). Explicit user pause/interrupt clears it so user
     # stop intent wins over an earlier automatic restart request.
@@ -1035,8 +1045,11 @@ class EventService:
     ):
         """Append a message and, with ``run``, start a run to handle it.
 
-        A message whose ``message_id`` is already saved is not appended again;
-        with ``run``, it still starts the run an earlier try could not.
+        A message whose ``message_id`` is already saved is not appended again.
+        With ``run``, a resend starts a run only if that message still waits for
+        one: its first try was refused for capacity and nothing has run or
+        stopped since, or (after a server restart) it is the latest event of an
+        idle conversation.
 
         ``sender`` is recorded on the saved event; see
         :data:`openhands.sdk.conversation.types.CONVERSATION_SENDER_PREFIX`.
@@ -1047,8 +1060,8 @@ class EventService:
         if not self._conversation:
             raise ServiceInactive()
         if message_id and await self.get_event(str(message_id)) is not None:
-            if run:
-                await self._run_if_left_idle()
+            if run and await self._still_waits_for_run(str(message_id)):
+                await self._start_run_for_saved_message(run_slot)
             return
         # A normal user message supersedes any active /goal loop in this
         # conversation. The goal loop's own messages pass _from_goal_loop=True.
@@ -1133,31 +1146,54 @@ class EventService:
                 except ConversationRunLimitExceeded as exc:
                     # Nothing was interrupted here, so a capacity refusal is a
                     # clean backpressure signal. The message is already saved,
-                    # so tell the caller to retry /run without resending.
-                    raise ConversationRunLimitExceeded(
-                        "Message saved, but the conversation run limit was "
-                        "reached. Retry POST /api/conversations/"
-                        f"{self.stored.id}/run without resending the message."
-                    ) from exc
+                    # so tell the caller to retry /run (or resend it under the
+                    # same message_id).
+                    if message_id is not None:
+                        self._unstarted_run_ids.add(str(message_id))
+                    raise self._saved_but_no_capacity() from exc
                 except ConversationAlreadyRunning:
                     if not active_acp_prompt_has_latest_message:
                         self._rerun_requested = True
                 except ValueError:
                     pass
 
-    async def _run_if_left_idle(self) -> None:
-        """Start a run unless one is active or already ended.
+    def _saved_but_no_capacity(self) -> ConversationRunLimitExceeded:
+        return ConversationRunLimitExceeded(
+            "Message saved, but the conversation run limit was reached. Retry "
+            f"POST /api/conversations/{self.stored.id}/run without resending "
+            "the message."
+        )
 
-        For a message sent again: the first try may have saved it without
-        starting its run (no free run slot, or the server stopped in between).
-        That leaves the conversation IDLE; a run that ended leaves another status.
+    async def _still_waits_for_run(self, message_id: str) -> bool:
+        """Whether a saved message, sent again with ``run``, still needs its run.
+
+        True if its first try was refused for capacity and nothing has run or
+        stopped since. After a server restart that memory is gone, so it is also
+        true when the message is the latest event the agent would read in an idle
+        conversation: then no run has seen it and nobody stopped it. State
+        updates after it don't count; the walk back is bounded.
         """
-        # _run_task first: reading the status waits for a running step.
+        if message_id in self._unstarted_run_ids:
+            return True
         if self._run_task is not None and not self._run_task.done():
-            return
-        if await self._get_execution_status() == ConversationExecutionStatus.IDLE:
-            with suppress(ConversationAlreadyRunning):
-                await self.run()
+            return False
+        if await self._get_execution_status() != ConversationExecutionStatus.IDLE:
+            return False
+        events = self.get_conversation().state.events
+        last = len(events) - 1
+        for index in range(last, max(last - _RESEND_LOOKBACK, -1), -1):
+            event = events[index]
+            if isinstance(event, LLMConvertibleEvent):
+                return event.id == message_id
+        return False
+
+    async def _start_run_for_saved_message(self, run_slot: RunSlot | None) -> None:
+        try:
+            await self.run(run_slot=run_slot)
+        except ConversationRunLimitExceeded as exc:
+            raise self._saved_but_no_capacity() from exc
+        except ConversationAlreadyRunning:
+            pass
 
     async def run_saved_message_when_free(self) -> None:
         """Run for a message already saved, waiting for a free run slot.
@@ -2113,6 +2149,8 @@ class EventService:
 
             # Create task but don't await it - runs in background
             self._run_task = asyncio.create_task(_run_and_publish())
+            # This run reads every saved message, so none waits for a run now.
+            self._unstarted_run_ids.clear()
             # Finally, release even if the task is cancelled before its
             # coroutine enters its own try/finally.
             self._run_task.add_done_callback(settle)
@@ -2595,6 +2633,7 @@ class EventService:
         if self._conversation:
             self._explicit_interrupt_generation += 1
             self._rerun_requested = False
+            self._unstarted_run_ids.clear()
             self._acp_internal_rerun_requested = False
             await self.run_state_op(self._conversation.pause)
             if self._conversation.pause_pending:
@@ -2614,6 +2653,7 @@ class EventService:
             if not internal_acp_rerun:
                 self._explicit_interrupt_generation += 1
                 self._rerun_requested = False
+                self._unstarted_run_ids.clear()
                 self._acp_internal_rerun_requested = False
             self._conversation.interrupt()
             if not internal_acp_rerun:
@@ -2780,6 +2820,7 @@ class EventService:
             await self.bash_event_service.close()
         self._explicit_interrupt_generation += 1
         self._rerun_requested = False
+        self._unstarted_run_ids.clear()
         self._acp_internal_rerun_requested = False
         # Drop any pin held by a supersede window that is being torn down, then
         # return this conversation's session permit; close() cancels the runs
