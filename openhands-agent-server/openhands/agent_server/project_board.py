@@ -100,10 +100,11 @@ OnUserReaction = Callable[[str, str], Awaitable[object]]
 """Called when the user reacts in a project member, with the project id (hex)
 and the reaction as the agent sees it."""
 
-OnUserAnswer = Callable[[str, str, str | None, str | None], Awaitable[object]]
-"""``(project, event_id, picked, words)`` when the user's event may answer an
-``ask_user`` card: a tap on one (``picked`` is the option's label) or a
-message of their own. Lets a coordinator's card pass the answer on."""
+OnUserAnswer = Callable[[str, str, str | None, str | None, bool], Awaitable[object]]
+"""``(project, event_id, picked, words, declined)`` when the user's event may
+answer an ``ask_user`` card: an answer on one (``picked`` is the option's
+label; ``declined`` when the user skipped it) or a message of their own. Lets
+a coordinator's card pass the answer on."""
 
 OnStopped = Callable[[str, str, str | None, str | None], Awaitable[object]]
 """``(project, status, text, turn_sender)`` when a run stops on the user:
@@ -184,7 +185,11 @@ class ConversationOutcomeSubscriber(Subscriber[Event]):
                 answer = self.on_user_answer
                 self._notify_later(
                     lambda: answer(
-                        project, signal.event_id, signal.picked, signal.words
+                        project,
+                        signal.event_id,
+                        signal.picked,
+                        signal.words,
+                        signal.declined,
                     )
                 )
         elif isinstance(signal, UserWrote):

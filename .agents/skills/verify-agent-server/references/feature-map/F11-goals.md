@@ -9,9 +9,11 @@ happens in the conversation's own history and event stream (no new or forked
 conversation). Progress is persisted and pushed as
 `ConversationStateUpdateEvent` rows with `key: "goal"` whose `value` is
 `{active, status: running|complete|capped|interrupted, iteration,
-max_iterations, objective, verdict}`; that is the only place a consumer can
-read a goal's state, and it is what `/goal/resume` continues from, also after a
-restart. `/goal/stop` cancels only the loop, an ordinary user message
+max_iterations, objective, verdict}`. The latest status is also kept on the
+conversation state (`goal` in `base_state.json` and in the events socket's
+`full_state` snapshot, absent until a loop has run); that is what
+`/goal/resume` continues from, also after a restart.
+`GET /api/conversations/{id}` does not include it. `/goal/stop` cancels only the loop, an ordinary user message
 supersedes it, and the loop holds a run slot for its whole lifetime.
 
 Source: `openhands-agent-server/openhands/agent_server/conversation_router.py`, `openhands-agent-server/openhands/agent_server/event_service.py`, `openhands-agent-server/openhands/agent_server/models.py`, `openhands-sdk/openhands/sdk/conversation/goal/`
@@ -51,6 +53,8 @@ Routes: `POST /api/conversations/{conversation_id}/goal`,
 - `F11.goal-delete-active`: deleting a conversation whose loop is active answers 200 promptly, the conversation is gone, and the loop's run slot is returned (the next `/goal` elsewhere is admitted, not 429).
 - `F11.goal-cap-overrun`: a goal resumed after its last round's judge call failed never reports more rounds than `max_iterations` (no goal status has `iteration` above the cap).
 - `F11.goal-restart-active`: a loop that was active when the server restarted is reported `interrupted` (`active: false`) after the restart instead of `running`.
+- `F11.goal-snapshot`: a client that subscribes after a goal ended gets its status in the first frame: the events socket's `full_state` snapshot carries `goal` (`active: false`, status `complete`, `iteration`, `max_iterations`, `objective`, `verdict`), the same value as in `base_state.json`; `GET /api/conversations/{id}` has no `goal`.
+- `F11.goal-legacy-adopt`: a conversation saved by a server that does not keep `goal` on the state (its status only in `key: "goal"` events) gets that status adopted when the event service first loads it (a socket connect, not a GET) after an upgrade: `base_state.json` and the snapshot then show the last status, no extra goal event is recorded, and `/goal/resume` continues an `interrupted` goal; only the last 500 events are searched.
 
 ## How to get to it (agent POV)
 
@@ -119,7 +123,7 @@ Preconditions:
   strictly in order and each one that holds the slot frees it (the loop ends,
   or `/interrupt`) before it ends. `F11.goal-capacity` depends on the limit
   of 1.
-- The block below creates an unknown id `$NOPE`, six stubs and thirteen
+- The block below creates an unknown id `$NOPE`, seven stubs and fourteen
   conversations without an initial message (an initial message starts a run,
   and creating a conversation needs a free slot). Stubs: `qa-f11-no` always
   answers the verdict `{"score": 0.2, "complete": false, "missing":
@@ -127,11 +131,14 @@ Preconditions:
   `F11.goal-resume` rewrites it to a complete verdict; `qa-f11-judge` and
   `qa-f11-judge2` answer once, then fail with 500 (so the round succeeds
   and the judge fails); `qa-f11-slot` answers once, then hangs 60 s (a judge
-  call in flight); `qa-f11-park` hangs every call. Conversations: `G` on
+  call in flight); `qa-f11-park` hangs every call; `qa-f11-done` always
+  answers the verdict `{"score": 1.0, "complete": true, "missing": ""}`.
+  Conversations: `G` on
   DeepSeek flash with the `terminal` tool; `X` and `W` on `qa-f11-no`; `H`,
   `U`, `V`, `I` on `qa-f11-hang`; `E` on a provider that refuses
   connections (`127.0.0.1:9`); `J` on `qa-f11-judge`; `K` on `qa-f11-slot`;
-  `J2` on `qa-f11-judge2`; `D` and `R` on `qa-f11-park`. Every stub agent has
+  `J2` on `qa-f11-judge2`; `D` and `R` on `qa-f11-park`; `SN` on
+  `qa-f11-done`. Every stub agent has
   `tools: []` and `num_retries: 0`.
 
 ```sh
@@ -150,6 +157,8 @@ SLOT=$(control-agent-server fixture llm-stub --name qa-f11-slot --step reply:QA_
 SLOT_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$SLOT/v1\", \"num_retries\": 0}, \"tools\": []}"
 PARK=$(control-agent-server fixture llm-stub --name qa-f11-park --step hang:300 --print-path)
 PARK_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$PARK/v1\", \"num_retries\": 0}, \"tools\": []}"
+DONE=$(control-agent-server fixture llm-stub --name qa-f11-done --step 'reply:{"score": 1.0, "complete": true, "missing": ""}' --print-path)
+DONE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$DONE/v1\", \"num_retries\": 0}, \"tools\": []}"
 G=$(control-agent-server conversation start --tools terminal --no-autotitle --print-id)
 X=$(control-agent-server conversation start --body-json "{\"agent\": $NO_AGENT}" --no-autotitle --print-id)
 W=$(control-agent-server conversation start --body-json "{\"agent\": $NO_AGENT}" --no-autotitle --print-id)
@@ -163,7 +172,8 @@ K=$(control-agent-server conversation start --body-json "{\"agent\": $SLOT_AGENT
 J2=$(control-agent-server conversation start --body-json "{\"agent\": $JUDGE2_AGENT}" --no-autotitle --print-id)
 D=$(control-agent-server conversation start --body-json "{\"agent\": $PARK_AGENT}" --no-autotitle --print-id)
 R=$(control-agent-server conversation start --body-json "{\"agent\": $PARK_AGENT}" --no-autotitle --print-id)
-control-agent-server api GET /api/conversations/count --query status=idle --check . eq 13
+SN=$(control-agent-server conversation start --body-json "{\"agent\": $DONE_AGENT}" --no-autotitle --print-id)
+control-agent-server api GET /api/conversations/count --query status=idle --check . eq 14
 ```
 
 - **Invalid goal requests (`F11.goal-validation`).** Bad bodies on `X`,
@@ -527,13 +537,98 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   it the conversation is `paused`, the goal rows came back, and the last goal
   status is `interrupted` with `active: false`.
 
+- **A late subscriber reads the ended goal (`F11.goal-snapshot`).** `SN`'s
+  stub answers a complete verdict, so its loop ends after one round; a
+  socket opened afterwards gets the status in its first frame.
+  ```sh
+  control-agent-server ws start "/sockets/events/$SN" --name f11-sn --duration 120
+  control-agent-server api POST "/api/conversations/$SN/goal" --json '{"objective": "QA_F11 snapshot objective", "max_iterations": 2}' --expect 200
+  control-agent-server ws stop f11-sn --contains '"key": "goal", "value": {"active": false, "status": "complete"' --wait 60 --expect-min 1
+  SNAP=$(control-agent-server ws listen "/sockets/events/$SN" --count 1 --duration 10 --expect-kind ConversationStateUpdateEvent \
+    --save F11.goal-snapshot/snapshot | jq -r .saved)
+  jq -c '[.. | objects | select(.key? == "full_state")][0].value.goal' "$SNAP" | control-agent-server assert --check active eq false --check status eq complete \
+    --check iteration eq 1 --check max_iterations eq 2 --check objective eq 'QA_F11 snapshot objective' --check verdict.complete eq true
+  SNB="$AGENT_SERVER_VERIFY_RUN/server/workspace/conversations/${SN//-/}/base_state.json"
+  control-agent-server state cat "server/workspace/conversations/${SN//-/}/base_state.json" --max-chars 200 --check goal.status eq complete --check goal.active eq false
+  jq -n --slurpfile snap "$SNAP" --slurpfile base "$SNB" '{same: ([$snap[0] | .. | objects | select(.key? == "full_state")][0].value.goal == $base[0].goal)}' \
+    | control-agent-server assert --check same eq true
+  control-agent-server api GET "/api/conversations/$SN" --quiet --check goal missing --save F11.goal-snapshot/get
+  ```
+  The first frame of a new socket is the `full_state`
+  `ConversationStateUpdateEvent`, and its `goal` is the ended status
+  (`active: false`, `complete`, `iteration` 1 of 2, the objective and the
+  verdict `complete: true`), equal to `goal` in `base_state.json`. A client
+  that connects late needs no event replay or search to draw the goal
+  chip. `GET /api/conversations/{id}` carries no `goal`.
+- **A goal recorded by an older server is adopted after an upgrade (`F11.goal-legacy-adopt`).**
+  A second run starts on release v1.73.1, the last release that keeps the
+  goal status only in `key: "goal"` events, records an `interrupted` goal
+  there, and is restarted on this checkout over the same state. The release
+  is checked out as a worktree when the tag is local, otherwise cloned from
+  `origin` into the run.
+
+  Needs: `network`
+  ```sh
+  HERE="${AGENT_SERVER_VERIFY_CHECKOUT:-$PWD}"
+  mkdir -p "$AGENT_SERVER_VERIFY_RUN/fixtures"
+  OLD="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f11-v1.73.1"
+  git -C "$HERE" worktree add --detach "$OLD" v1.73.1 >/dev/null 2>&1 ||
+    git clone -q --depth 1 --branch v1.73.1 "$(git -C "$HERE" remote get-url origin)" "$OLD"
+  LG=$(control-agent-server launch --new --name f11-legacy --checkout "$OLD" --timeout 900 --print-run)
+  trap 'control-agent-server stop --run "$LG" >/dev/null; git -C "$HERE" worktree remove --force "$OLD" 2>/dev/null || rm -rf "$OLD"' EXIT
+  LP=$(control-agent-server fixture llm-stub --run "$LG" --name qa-f11-legacy --step hang:300 --print-path)
+  LP_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$LP/v1\", \"num_retries\": 0}, \"tools\": []}"
+  LC=$(control-agent-server conversation start --run "$LG" --body-json "{\"agent\": $LP_AGENT}" --no-autotitle --print-id)
+  control-agent-server api POST "/api/conversations/$LC/goal" --run "$LG" --json '{"objective": "QA_F11 legacy objective", "max_iterations": 3}' --expect 200
+  control-agent-server conversation wait "$LC" --run "$LG" --until running --timeout 30
+  control-agent-server api POST "/api/conversations/$LC/goal/stop" --run "$LG" --expect 200
+  control-agent-server api POST "/api/conversations/$LC/interrupt" --run "$LG" --expect 200
+  control-agent-server conversation wait "$LC" --run "$LG" --until paused --timeout 30
+  control-agent-server conversation events "$LC" --run "$LG" --key goal --contains '"active": false, "status": "interrupted"' --expect-count 1
+  control-agent-server conversation events "$LC" --run "$LG" --key goal --expect-count 2
+  control-agent-server state cat base_state.json --run "$LG" --conversation "$LC" --max-chars 200 --check goal missing
+  control-agent-server restart --run "$LG" --checkout "$HERE"
+  control-agent-server api GET "/api/conversations/$LC" --run "$LG" --quiet --check execution_status eq paused --check goal missing
+  control-agent-server state cat base_state.json --run "$LG" --conversation "$LC" --max-chars 200 --check goal missing
+  LSNAP=$(control-agent-server ws listen "/sockets/events/$LC" --run "$LG" --count 1 --duration 10 --expect-kind ConversationStateUpdateEvent \
+    --save F11.goal-legacy-adopt/snapshot | jq -r .saved)
+  jq -c '[.. | objects | select(.key? == "full_state")][0].value.goal' "$LSNAP" | control-agent-server assert --check active eq false --check status eq interrupted \
+    --check max_iterations eq 3 --check objective eq 'QA_F11 legacy objective'
+  control-agent-server state cat base_state.json --run "$LG" --conversation "$LC" --max-chars 200 --check goal.status eq interrupted --check goal.active eq false \
+    --check goal.objective eq 'QA_F11 legacy objective'
+  control-agent-server conversation events "$LC" --run "$LG" --key goal --expect-count 2
+  control-agent-server fixture llm-stub --run "$LG" --name qa-f11-legacy --step 'reply:{"score": 1.0, "complete": true, "missing": ""}'
+  control-agent-server ws start "/sockets/events/$LC" --run "$LG" --name f11-legacy --duration 120
+  control-agent-server api POST "/api/conversations/$LC/goal/resume" --run "$LG" --expect 200 --save F11.goal-legacy-adopt/resume
+  control-agent-server ws stop f11-legacy --run "$LG" --contains '"key": "goal", "value": {"active": false, "status": "complete"' --wait 60 --expect-min 1
+  control-agent-server conversation events "$LC" --run "$LG" --key goal --expect-count 4
+  control-agent-server state cat base_state.json --run "$LG" --conversation "$LC" --max-chars 200 --check goal.status eq complete
+  ```
+  On the release, the goal leaves two goal events (`running`, then
+  `interrupted`) and no `goal` in `base_state.json`. After the restart on
+  this checkout, a GET neither shows nor adopts it (`base_state.json`
+  still has none); the first socket connect loads the conversation, and
+  its `full_state` snapshot and `base_state.json` then carry the
+  `interrupted` status, with still two goal events (the adoption records
+  none). `/goal/resume` continues it to `complete` (two more events:
+  `running`, `complete`). The first launch of the release builds its
+  environment with `uv` (package index, minutes), and a checkout without
+  the tag clones it from `origin` (`network`).
+
 ## Gotchas
 
-- The goal's state exists only as `ConversationStateUpdateEvent` rows with
-  `key: "goal"` (the latest one is current); `ConversationInfo` has no goal
-  field. `events/search` and `events/count` filter `kind` by the
-  fully-qualified class path (F06), so read them with
+- The goal's history is the `ConversationStateUpdateEvent` rows with
+  `key: "goal"` (the latest one is current); the latest status is also
+  `goal` on the conversation state (`base_state.json`, the socket's
+  `full_state` snapshot), but `ConversationInfo` has no goal field, so a
+  GET never shows it. `events/search` and `events/count` filter `kind` by
+  the fully-qualified class path (F06), so read the rows with
   `conversation events <id> --key goal` or the socket.
+- A conversation saved by a server without `goal` on the state gets it
+  only when its event service first loads it (a socket connect does, a
+  GET does not), and only from a `key: "goal"` row among the last 500
+  events: an older status further back is not adopted, and `/goal/resume`
+  then answers `no_resumable_goal` (from source; not driven here).
 - `/goal`, `/goal/resume` and `/goal/stop` return before anything happens.
   Wait on the goal status (a `ws start` before the action, then
   `ws read --contains ... --wait`), not on `execution_status`: between rounds

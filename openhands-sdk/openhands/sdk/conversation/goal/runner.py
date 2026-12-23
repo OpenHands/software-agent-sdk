@@ -22,7 +22,7 @@ from openhands.sdk.conversation.goal.controller import (
     GoalOutcome,
 )
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
-from openhands.sdk.event.ask_user import find_pending_ask
+from openhands.sdk.event.user_input import find_pending_user_input
 from openhands.sdk.trajectory.capture import bind_capture
 
 
@@ -53,9 +53,9 @@ def run_goal(
         max_iterations: Hard cap on audit rounds before giving up.
     """
     controller = GoalController(objective, judge_llm, max_iterations=max_iterations)
-    pending = find_pending_ask(conversation.state.events)
+    pending = find_pending_user_input(conversation.state.events)
     if pending is not None:
-        return GoalAsked(ask_id=pending.ask_id, question=pending.question)
+        return GoalAsked(ask_id=pending.request_id, question=pending.message)
     conversation.send_message(controller.start(), sender=GOAL_LOOP_SENDER)
     while True:
         conversation.run()
