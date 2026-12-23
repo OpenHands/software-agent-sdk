@@ -134,6 +134,9 @@ INITIAL_STATE_PUSH_TIMEOUT_SECONDS = 0.5
 # join the agent once they are ready.
 MCP_STARTUP_BUDGET_SECONDS = 1.0
 _TITLE_CLOSE_GRACE_SECONDS = 1.0
+# How far back from the end of the log a conversation saved before
+# ConversationState.goal is searched for its last goal status, once per load.
+LEGACY_GOAL_STATUS_SCAN_LIMIT = 500
 
 
 logger = get_logger(__name__)
@@ -1614,6 +1617,10 @@ class EventService:
         if not self._external_lease_renewal:
             self._lease_task = asyncio.create_task(self._renew_lease_loop())
 
+        # Before the state-change hook is wired, so this one-time copy for
+        # conversations saved before ConversationState.goal is not re-published.
+        await self.run_state_op(self._adopt_legacy_goal_status)
+
         # Register state change callback to automatically publish updates
         self._conversation._state.set_on_state_change(
             self._state_change_callback(self._conversation)
@@ -2196,24 +2203,22 @@ class EventService:
             status: GoalStatusName,
             verdict: GoalVerdict | None = None,
         ) -> None:
-            # Persist + publish a goal-status update so a UI can render a chip.
-            # ConversationStateUpdateEvent is not LLM-convertible, so it never
-            # enters the agent's or the judge's context.
-            event = ConversationStateUpdateEvent(
-                key="goal",
-                value=GoalStatus(
-                    active=active,
-                    status=status,
-                    iteration=controller.iteration,
-                    max_iterations=controller.max_iterations,
-                    objective=controller.objective,
-                    verdict=verdict,
-                ).model_dump(),
-            )
+            # Save the status on the conversation state. The state-change hook
+            # persists and publishes it as a ConversationStateUpdateEvent with
+            # key="goal", so a UI can render a chip. That event is not
+            # LLM-convertible, so it never enters the agent's or judge's context.
+            status_payload = GoalStatus(
+                active=active,
+                status=status,
+                iteration=controller.iteration,
+                max_iterations=controller.max_iterations,
+                objective=controller.objective,
+                verdict=verdict,
+            ).model_dump()
 
             def _persist() -> None:
                 with conversation._state:
-                    conversation._on_event(event)
+                    conversation._state.goal = status_payload
 
             await self.run_state_op(_persist)
 
@@ -2313,22 +2318,52 @@ class EventService:
         return True
 
     def _last_goal_loop_status(self) -> dict | None:
-        """Return the most recent goal-status payload, or None if there is none."""
+        """Return the most recent goal-status payload, or None if there is none.
+
+        Read from ``ConversationState.goal``; the event log is never searched.
+        """
         conversation = self._conversation
         if conversation is None:
             return None
         with conversation._state:
-            events = conversation._state.events
-            # Walk back lazily: the latest goal status is usually near the end,
-            # so this avoids reading the whole log from disk.
-            for i in range(len(events) - 1, -1, -1):
-                event = events[i]
-                if (
-                    isinstance(event, ConversationStateUpdateEvent)
-                    and event.key == "goal"
+            return conversation._state.goal
+
+    def _adopt_legacy_goal_status(self) -> None:
+        """Copy a goal status from the log tail into a state saved without one.
+
+        Conversations saved before ``ConversationState.goal`` existed keep their
+        goal status only as ``key="goal"`` events. Look for one among the last
+        ``LEGACY_GOAL_STATUS_SCAN_LIMIT`` events, never the whole log, and save
+        it on the state. Runs before the state-change hook is wired, so the
+        copy is saved without publishing a duplicate event. A goal status older
+        than the window is not found: that conversation reads as having no
+        goal loop to resume.
+        """
+        conversation = self._conversation
+        if conversation is None:
+            return
+        state = conversation._state
+        try:
+            with state:
+                if state.goal is not None:
+                    return
+                events = state.events
+                end = len(events)
+                for i in range(
+                    end - 1, max(end - LEGACY_GOAL_STATUS_SCAN_LIMIT, 0) - 1, -1
                 ):
-                    return event.value if isinstance(event.value, dict) else None
-        return None
+                    event = events[i]
+                    if (
+                        isinstance(event, ConversationStateUpdateEvent)
+                        and event.key == "goal"
+                    ):
+                        if isinstance(event.value, dict):
+                            state.goal = event.value
+                        return
+        except Exception:
+            # Best effort: an unreadable log must not keep the conversation
+            # from loading.
+            logger.warning("Could not read a legacy goal status", exc_info=True)
 
     def _reconcile_stale_goal_status(self) -> None:
         """Mark a goal status persisted as active, but with no loop, interrupted."""
@@ -2339,18 +2374,14 @@ class EventService:
                 return
             stale = GoalStatus.model_validate(last)
         except Exception:
-            # Best effort: an unreadable log must not keep the conversation
+            # Best effort: a malformed status must not keep the conversation
             # from loading.
             logger.warning("Could not check the last goal status", exc_info=True)
             return
-        event = ConversationStateUpdateEvent(
-            key="goal",
-            value=stale.model_copy(
-                update={"active": False, "status": "interrupted", "verdict": None}
-            ).model_dump(),
-        )
         with conversation._state:
-            conversation._on_event(event)
+            conversation._state.goal = stale.model_copy(
+                update={"active": False, "status": "interrupted", "verdict": None}
+            ).model_dump()
 
     async def resume_goal_loop(
         self, *, judge_llm: LLM | None = None, max_iterations: int | None = None
