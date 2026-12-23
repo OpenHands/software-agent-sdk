@@ -338,21 +338,19 @@ def test_provider_connection_delete_rejects_active_settings_reference(client):
             "api_key": "sk-ant-old",
         },
     ).json()["id"]
-    client.post(
-        "/api/profiles/temporary-provider-profile",
+    patched = client.patch(
+        "/api/settings",
         json={
-            "llm": {
-                "model": "anthropic/claude-sonnet-4",
-                "provider_connection_id": connection_id,
-            },
-            "include_secrets": False,
+            "agent_settings_diff": {
+                "llm": {
+                    "model": "anthropic/claude-sonnet-4",
+                    "api_key": "sk-ant-old",
+                    "provider_connection_id": connection_id,
+                }
+            }
         },
     )
-    assert (
-        client.post("/api/profiles/temporary-provider-profile/activate").status_code
-        == 200
-    )
-    assert client.delete("/api/profiles/temporary-provider-profile").status_code == 200
+    assert patched.status_code == 200
 
     delete = client.delete(f"/api/llm/provider-connections/{connection_id}")
 
@@ -362,6 +360,213 @@ def test_provider_connection_delete_rejects_active_settings_reference(client):
         "/api/settings", headers={"X-Expose-Secrets": "plaintext"}
     ).json()
     assert settings["agent_settings"]["llm"]["api_key"] == "sk-ant-old"
+
+
+def test_delete_active_profile_clears_settings_and_unblocks_connection_delete(client):
+    """Deleting the active linked profile resets active LLM settings (#5498)."""
+    connection_id = client.post(
+        "/api/llm/provider-connections",
+        json={
+            "display_name": "DeepSeek",
+            "provider": "deepseek",
+            "api_key": "sk-deepseek-key",
+        },
+    ).json()["id"]
+    assert (
+        client.post(
+            "/api/settings/mcp/github",
+            json={"transport": "http", "url": "https://github.example/mcp"},
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/profiles/deepseek-flash",
+            json={
+                "llm": {
+                    "model": "deepseek/deepseek-chat",
+                    "provider_connection_id": connection_id,
+                },
+                "include_secrets": False,
+            },
+        ).status_code
+        == 201
+    )
+    assert client.post("/api/profiles/deepseek-flash/activate").status_code == 200
+
+    assert client.delete("/api/profiles/deepseek-flash").status_code == 200
+
+    settings = client.get(
+        "/api/settings", headers={"X-Expose-Secrets": "plaintext"}
+    ).json()
+    assert settings["active_profile"] is None
+    assert settings["llm_api_key_is_set"] is False
+    assert settings["agent_settings"]["llm"]["provider_connection_id"] is None
+    assert settings["agent_settings"]["llm"]["api_key"] is None
+    assert set(settings["agent_settings"]["mcp_config"].keys()) == {"github"}
+
+    delete = client.delete(f"/api/llm/provider-connections/{connection_id}")
+    assert delete.status_code == 200
+
+
+def test_delete_active_profile_via_json_alias_unblocks_connection_delete(client):
+    """Deleting the active linked profile via its .json alias clears LLM refs."""
+    connection_id = client.post(
+        "/api/llm/provider-connections",
+        json={
+            "display_name": "DeepSeek",
+            "provider": "deepseek",
+            "api_key": "sk-deepseek-key",
+        },
+    ).json()["id"]
+    assert (
+        client.post(
+            "/api/profiles/deepseek-flash",
+            json={
+                "llm": {
+                    "model": "deepseek/deepseek-chat",
+                    "provider_connection_id": connection_id,
+                },
+                "include_secrets": False,
+            },
+        ).status_code
+        == 201
+    )
+    assert client.post("/api/profiles/deepseek-flash/activate").status_code == 200
+
+    assert client.delete("/api/profiles/deepseek-flash.json").status_code == 200
+    assert (
+        client.delete(f"/api/llm/provider-connections/{connection_id}").status_code
+        == 200
+    )
+
+
+def test_delete_inactive_linked_profile_preserves_active_llm_and_guard(client):
+    """Deleting a non-active profile leaves active settings and guard intact."""
+    connection_id = client.post(
+        "/api/llm/provider-connections",
+        json={
+            "display_name": "DeepSeek",
+            "provider": "deepseek",
+            "api_key": "sk-deepseek-key",
+        },
+    ).json()["id"]
+    for name in ("active-linked", "inactive-linked"):
+        assert (
+            client.post(
+                f"/api/profiles/{name}",
+                json={
+                    "llm": {
+                        "model": "deepseek/deepseek-chat",
+                        "provider_connection_id": connection_id,
+                    },
+                    "include_secrets": False,
+                },
+            ).status_code
+            == 201
+        )
+    assert client.post("/api/profiles/active-linked/activate").status_code == 200
+
+    assert client.delete("/api/profiles/inactive-linked").status_code == 200
+
+    settings = client.get(
+        "/api/settings", headers={"X-Expose-Secrets": "plaintext"}
+    ).json()
+    assert settings["active_profile"] == "active-linked"
+    assert settings["agent_settings"]["llm"]["provider_connection_id"] == connection_id
+    assert settings["agent_settings"]["llm"]["api_key"] == "sk-deepseek-key"
+    assert (
+        client.delete(f"/api/llm/provider-connections/{connection_id}").status_code
+        == 409
+    )
+
+
+def test_delete_active_profile_with_acp_settings_keeps_acp_intact(client, store):
+    """Deleting the active LLM profile while on ACP settings emits no warning."""
+    store.save("my-llm", LLM(model="gpt-4o", api_key=SecretStr("sk-test")))
+    assert client.post("/api/profiles/my-llm/activate").status_code == 200
+    assert (
+        client.patch(
+            "/api/settings", json={"agent_settings_diff": {"agent_kind": "acp"}}
+        ).status_code
+        == 200
+    )
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="ACPAgentSettings.llm")
+        assert client.delete("/api/profiles/my-llm").status_code == 200
+
+    settings = client.get("/api/settings").json()
+    assert settings["active_profile"] is None
+    assert settings["agent_settings"]["agent_kind"] == "acp"
+
+
+def test_delete_active_profile_with_cipher_preserves_other_secrets(
+    temp_settings_dir, temp_profiles_dir, temp_agent_profiles_dir
+):
+    """Under encryption, resetting LLM on delete keeps unrelated secrets intact."""
+    config = Config(
+        static_files_path=None,
+        session_api_keys=[],
+        secret_key=SecretStr("test-secret-key-for-5498"),
+    )
+    encrypted_client = TestClient(create_app(config))
+    connection_id = encrypted_client.post(
+        "/api/llm/provider-connections",
+        json={
+            "display_name": "DeepSeek",
+            "provider": "deepseek",
+            "api_key": "sk-deepseek-secret",
+        },
+    ).json()["id"]
+    assert (
+        encrypted_client.post(
+            "/api/settings/mcp/private-mcp",
+            json={
+                "transport": "http",
+                "url": "https://mcp.example/sse",
+                "headers": {"Authorization": "Bearer mcp-secret-token"},
+            },
+        ).status_code
+        == 201
+    )
+    assert (
+        encrypted_client.post(
+            "/api/profiles/deepseek-flash",
+            json={
+                "llm": {
+                    "model": "deepseek/deepseek-chat",
+                    "provider_connection_id": connection_id,
+                },
+                "include_secrets": False,
+            },
+        ).status_code
+        == 201
+    )
+    assert (
+        encrypted_client.post("/api/profiles/deepseek-flash/activate").status_code
+        == 200
+    )
+    assert encrypted_client.delete("/api/profiles/deepseek-flash").status_code == 200
+
+    settings = encrypted_client.get(
+        "/api/settings", headers={"X-Expose-Secrets": "plaintext"}
+    ).json()
+    assert settings["active_profile"] is None
+    assert settings["agent_settings"]["llm"]["provider_connection_id"] is None
+    assert settings["agent_settings"]["llm"]["api_key"] is None
+    assert (
+        settings["agent_settings"]["mcp_config"]["private-mcp"]["headers"][
+            "Authorization"
+        ]
+        == "Bearer mcp-secret-token"
+    )
+    assert (
+        encrypted_client.delete(
+            f"/api/llm/provider-connections/{connection_id}"
+        ).status_code
+        == 200
+    )
 
 
 def test_provider_connection_delete_ignores_acp_settings(client):

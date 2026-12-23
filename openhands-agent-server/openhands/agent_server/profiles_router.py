@@ -141,20 +141,34 @@ def _set_active_profile_if_matches(
 ) -> bool:
     settings = settings_store.load() or PersistedSettings()
     active = settings.active_profile
+    canonical_old = canonical_profile_name(old_name)
     # ``foo.json`` addresses profile ``foo`` in the store, so compare store keys.
-    if active is None or canonical_profile_name(active) != canonical_profile_name(
-        old_name
-    ):
+    if active is None or canonical_profile_name(active) != canonical_old:
         return False
 
+    matched = False
+
     def update_active(settings: PersistedSettings) -> PersistedSettings:
+        nonlocal matched
+        # Re-check under the settings lock: another request may have activated
+        # a different profile since the read above.
+        current = settings.active_profile
+        if current is None or canonical_profile_name(current) != canonical_old:
+            return settings
+        matched = True
         settings.active_profile = (
             canonical_profile_name(new_name) if new_name is not None else None
         )
+        if new_name is None and isinstance(
+            settings.agent_settings, OpenHandsAgentSettings
+        ):
+            settings.agent_settings = settings.agent_settings.model_copy(
+                update={"llm": OpenHandsAgentSettings().llm}
+            )
         return settings
 
     settings_store.update(update_active)
-    return True
+    return matched
 
 
 @profiles_router.get("", response_model=ProfileListResponse)
