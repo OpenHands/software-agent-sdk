@@ -19,7 +19,8 @@ from uuid import uuid4
 import pytest
 from pydantic import SecretStr
 
-# Registers the project tools, which a worker's agent is built with.
+# Registers the tools a project worker's agent is built with.
+import openhands.tools.conversation_mentions  # noqa: F401
 import openhands.tools.project  # noqa: F401
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
