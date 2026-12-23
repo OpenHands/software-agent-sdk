@@ -64,5 +64,5 @@ Explicit selection only: user code reads/renders through these
 functions, composes a `Message` with a provenance header
 (`[MCP resource server=... uri=...]`), and sends it via
 `conversation.send_message`. The example
-(`examples/01_standalone_sdk/60_mcp_resources_prompts/`) demonstrates
+(`examples/01_standalone_sdk/63_mcp_resources_prompts/`) demonstrates
 the full flow against a local stdio server and needs no LLM.
