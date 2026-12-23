@@ -60,8 +60,8 @@ from openhands.sdk.event import (
     SecurityAnalysisEvent,
     SystemPromptEvent,
 )
-from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.event.error_classification import ErrorClassification, FailureKind
+from openhands.sdk.event.user_input import find_pending_user_input
 from openhands.sdk.git.exceptions import GitCommandError
 from openhands.sdk.git.utils import run_git_command
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
@@ -421,7 +421,7 @@ def test_pending_question_blocks_goal_resume_over_http(
         with httpx.Client(base_url=server_env["host"], timeout=15) as client:
             client.post(path, json={"objective": "Ship the fix"}).raise_for_status()
             assert interrupted.wait(15)
-            assert find_pending_ask(conversation.state.events) is not None
+            assert find_pending_user_input(conversation.state.events) is not None
             assert not marker.exists()
             response = client.post(f"{path}/resume")
             assert response.status_code == 400
@@ -429,7 +429,7 @@ def test_pending_question_blocks_goal_resume_over_http(
             conversation.send_message("Use the flag")
             client.post(f"{path}/resume").raise_for_status()
             assert completed.wait(15)
-            assert find_pending_ask(conversation.state.events) is None
+            assert find_pending_user_input(conversation.state.events) is None
             assert marker.exists()
     finally:
         conversation.close()

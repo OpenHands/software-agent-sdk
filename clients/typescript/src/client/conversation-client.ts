@@ -42,7 +42,12 @@ import {
   type ConversationTagPatch,
   validateConversationTagPatch,
 } from './conversation-tags';
-import type { AskUserAnswerEvent, ReactionEmoji, ReactionEvent } from '../events/types';
+import type {
+  ReactionEmoji,
+  ReactionEvent,
+  UserInputAnswer,
+  UserInputAnswerEvent,
+} from '../events/types';
 import type {
   AgentServerBatchEventsResponse,
   AgentServerLoadPluginResponse,
@@ -376,27 +381,26 @@ export class ConversationClient {
   }
 
   /**
-   * Answer the agent's pending `ask_user` question and run the agent: pick an
-   * option (`optionIndex`, from 0), give words (`text`), or both. The server
-   * answers 400 when `askId` is not the pending question (already answered by
-   * a tap or a chat reply) and 409 while the `ask_user` feature is off. A
-   * saved answer whose run could not start rejects with
+   * Answer the request waiting on the user (today: the agent's `ask_user`
+   * question) and run the agent. The answer has MCP elicitation's shape:
+   * `accept` with the filled form (for `ask_user`: `choice`, the picked
+   * label, and/or `words`), `decline` (the user skips it; the agent decides
+   * itself) or `cancel`. The server answers 400 when `requestId` is not the
+   * pending request (already answered on the card or in the chat) or the
+   * answer does not fit its form, and 409 while the `ask_user` feature is off.
+   * A saved answer whose run could not start rejects with
    * `RunNotStartedError`: retry {@link runConversation}, not the answer.
    */
-  async answerAskUser(
+  async answerUserInput(
     conversationId: string,
-    askId: string,
-    answer: { optionIndex?: number; text?: string },
+    requestId: string,
+    answer: UserInputAnswer,
     callOptions?: CallOptions
-  ): Promise<AskUserAnswerEvent> {
+  ): Promise<UserInputAnswerEvent> {
     try {
-      const response = await this.client.post<AskUserAnswerEvent>(
-        `/api/conversations/${conversationId}/ask_user/answer`,
-        {
-          ask_id: askId,
-          ...(answer.optionIndex === undefined ? {} : { option_index: answer.optionIndex }),
-          ...(answer.text === undefined ? {} : { text: answer.text }),
-        },
+      const response = await this.client.post<UserInputAnswerEvent>(
+        `/api/conversations/${conversationId}/user_input/${encodeURIComponent(requestId)}/answer`,
+        answer,
         callOptions
       );
       return response.data;

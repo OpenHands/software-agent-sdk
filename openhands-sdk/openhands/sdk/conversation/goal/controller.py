@@ -21,7 +21,7 @@ from openhands.sdk.event import (
     LLMConvertibleEvent,
     MessageEvent,
 )
-from openhands.sdk.event.ask_user import find_pending_ask
+from openhands.sdk.event.user_input import find_pending_user_input
 from openhands.sdk.llm import LLM
 from openhands.sdk.logger import get_logger
 
@@ -168,9 +168,9 @@ class GoalController:
         A vetoed Goal prompt raises :class:`GoalPromptBlocked` before the
         judge runs or the audit counter advances.
         """
-        pending = find_pending_ask(events)
+        pending = find_pending_user_input(events)
         if pending is not None:
-            return GoalAsked(ask_id=pending.ask_id, question=pending.question)
+            return GoalAsked(ask_id=pending.request_id, question=pending.message)
         _check_goal_prompt(events)
         verdict = self._audit(events)
         decision = _judge_decision(verdict, self.iteration)

@@ -35,11 +35,11 @@ from openhands.sdk.event import (
     HookExecutionEvent,
     ReactionEvent,
 )
-from openhands.sdk.event.ask_user import find_pending_ask_back
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID
+from openhands.sdk.event.user_input import find_pending_user_input_back
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.trajectory.capture import bind_capture
 
@@ -64,10 +64,10 @@ def _revision(events: Iterable[Event]) -> str | None:
 
 
 def _ask(events: Iterable[Event]) -> GoalAsked | None:
-    pending = find_pending_ask_back(events)
+    pending = find_pending_user_input_back(events)
     if pending is None:
         return None
-    return GoalAsked(ask_id=pending.ask_id, question=pending.question)
+    return GoalAsked(ask_id=pending.request_id, question=pending.message)
 
 
 def _settled_reason(status: Execution, events: tuple[Event, ...]) -> _StopReason | None:

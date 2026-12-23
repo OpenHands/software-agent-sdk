@@ -499,7 +499,10 @@ class ReactionRequest(BaseModel):
 
 
 class AskUserAnswerRequest(BaseModel):
-    """The user's answer to the agent's pending ``ask_user`` question."""
+    """The user's answer to the agent's pending ``ask_user`` question.
+
+    The deprecated route's body; new clients send a ``UserInputAnswer``.
+    """
 
     ask_id: EventID = Field(
         description="Id of the agent's `ask_user` call (its ActionEvent) answered."

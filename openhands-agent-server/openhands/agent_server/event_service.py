@@ -102,11 +102,6 @@ from openhands.sdk.event import (
     StreamingDeltaEvent,
     UserRejectObservation,
 )
-from openhands.sdk.event.ask_user import (
-    AskUserAnswerEvent,
-    PendingAsk,
-    find_pending_ask_back,
-)
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import (
     FULL_STATE_KEY,
@@ -114,6 +109,11 @@ from openhands.sdk.event.conversation_state import (
 )
 from openhands.sdk.event.error_classification import ErrorClassification, FailureKind
 from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
+from openhands.sdk.event.user_input import (
+    PendingUserInput,
+    UserInputAnswerEvent,
+    find_pending_user_input_back,
+)
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
 from openhands.sdk.io import LocalFileStore
@@ -124,6 +124,7 @@ from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
 from openhands.sdk.tool.registry import is_tool_available
 from openhands.sdk.trajectory.capture import bind_capture
+from openhands.sdk.user_input import UserInputAnswer
 from openhands.sdk.utils.async_utils import AsyncCallbackWrapper
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.files import atomic_write_text
@@ -2171,7 +2172,10 @@ class EventService:
             with conversation._state:
                 _require_confirmation_off(conversation._state)
                 _require_no_pending_actions(conversation._state.active_branch())
-                if find_pending_ask_back(conversation._state.walk_back()) is not None:
+                if (
+                    find_pending_user_input_back(conversation._state.walk_back())
+                    is not None
+                ):
                     raise ValueError("pending_ask")
                 state = conversation._state
                 return state.last_user_message_id in state.blocked_messages
@@ -2506,15 +2510,15 @@ class EventService:
             partial(conversation.react, emoji, target_event_id, removed=removed)
         )
 
-    async def answer_ask(
+    async def answer_user_input(
         self,
-        ask_id: str,
-        option_index: int | None = None,
-        text: str | None = None,
+        request_id: str,
+        answer: UserInputAnswer,
         *,
         sender: str | None = None,
-    ) -> AskUserAnswerEvent:
-        """Record the user's answer to a pending ``ask_user`` question and run.
+    ) -> UserInputAnswerEvent:
+        """Record the user's answer to the pending request for their input,
+        and run.
 
         ``sender`` is recorded on the message that carries the answer: a
         project's coordinator, when the user answered there, on its card
@@ -2522,12 +2526,12 @@ class EventService:
         The answer is the user's either way.
 
         Raises:
-            ValueError: The question is not pending, or the answer is invalid.
+            ValueError: The request is not pending, or the answer does not fit.
         """
         if not self._conversation:
             raise ServiceInactive()
-        answer, message = await self.run_state_op(
-            self._conversation.answer_ask, ask_id, option_index, text
+        event, message = await self.run_state_op(
+            self._conversation.answer_user_input, request_id, answer
         )
         await self.send_message(
             message,
@@ -2535,27 +2539,27 @@ class EventService:
             sender=sender,
             keep_goal_loop=sender is not None,
         )
-        return answer
+        return event
 
-    def pending_ask(self, before: str | None = None) -> PendingAsk | None:
-        """The agent's unanswered ``ask_user`` question, from the event log.
+    def pending_user_input(self, before: str | None = None) -> PendingUserInput | None:
+        """The request waiting on the user, from the event log.
 
-        With ``before``, the question that was pending just before that event
+        With ``before``, the request that was pending just before that event
         (the user's message or answer that closed it). Reads the log back
-        from the end only as far as the question or the user's latest message,
+        from the end only as far as the request or the user's latest message,
         without the state lock, as :meth:`_get_agent_final_response_sync` does.
         """
         if not self._conversation:
             raise ServiceInactive()
         state = self._conversation._state
         if before is None:
-            return find_pending_ask_back(state.walk_back())
+            return find_pending_user_input_back(state.walk_back())
         walk = state.walk_back(until=before)
         if not any(event.id == before for event in walk):
             return None  # not on the active branch
         events = state.events.walk_back(before)
         next(events)  # ``before`` itself
-        return find_pending_ask_back(events)
+        return find_pending_user_input_back(events)
 
     async def reject_pending_actions(self, reason: str):
         """Record the caller's rejection and reject all pending actions."""
