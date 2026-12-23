@@ -908,6 +908,51 @@ def test_local_and_remote_conversations_match(
     )
 
 
+@pytest.mark.parametrize(
+    ("complete", "limit", "expected"),
+    [(True, 2, "complete"), (False, 1, "capped"), (False, 2, "paused")],
+)
+def test_remote_goal_pause_during_last_tool(
+    server, scripted_llm, complete, limit, expected
+):
+    from openhands.sdk.conversation.goal import GoalOutcome, run_goal
+    from openhands.sdk.testing import TestLLM
+
+    turn = _echo_call("slow", BLOCK_TEXT)
+    finish = _tool_call("done", "finish", '{"message": "done"}')
+    assert turn.tool_calls and finish.tool_calls
+    turn.tool_calls.extend(finish.tool_calls)
+    scripted_llm.replies.extend([turn, _reply("unexpected correction")])
+    judge = TestLLM.from_messages([_reply(json.dumps({"complete": complete}))])
+    workspace = RemoteWorkspace(
+        host=server["host"], working_dir=str(server["workspace_path"])
+    )
+    TOOL_ENTERED.clear()
+    TOOL_RELEASED.clear()
+    with (
+        closing(
+            Conversation(agent=_agent(), workspace=workspace, visualizer=None)
+        ) as conversation,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        future = pool.submit(
+            run_goal, conversation, "Echo and finish.", judge, max_iterations=limit
+        )
+        try:
+            assert TOOL_ENTERED.wait(10)
+            conversation.pause()
+        finally:
+            TOOL_RELEASED.set()
+        if expected == "paused":
+            with pytest.raises(RuntimeError, match="Goal interrupted: paused"):
+                future.result(15)
+        else:
+            outcome = future.result(15)
+            assert isinstance(outcome, GoalOutcome) and outcome.status == expected
+        assert conversation.state.execution_status.value == "finished"
+        assert len(scripted_llm.sent) == judge.call_count == 1
+
+
 def test_every_public_conversation_member_is_covered() -> None:
     covered = set(COVERED_BY_EVERY_SCENARIO).union(
         *(scenario.covers for scenario in SCENARIOS.values())

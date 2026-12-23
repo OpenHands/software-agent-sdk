@@ -405,10 +405,8 @@ class RemoteEventsList(EventsListBase):
         # Initial fetch to sync existing events
         self._do_full_sync()
 
-    def _do_full_sync(self) -> None:
-        """Perform a full sync with the remote API."""
-        logger.debug(f"Performing full sync for conversation {self._conversation_id}")
-
+    def _fetch_events(self) -> list[Event]:
+        """Fetch every event before cache ordering or ACP card merging."""
         events = []
         page_id = None
 
@@ -430,7 +428,12 @@ class RemoteEventsList(EventsListBase):
             if not data.get("next_page_id"):
                 break
             page_id = data["next_page_id"]
+        return events
 
+    def _do_full_sync(self) -> None:
+        """Perform a full sync with the remote API."""
+        logger.debug(f"Performing full sync for conversation {self._conversation_id}")
+        events = self._fetch_events()
         self._cached_events = events
         self._cached_event_ids.update(e.id for e in events)
         logger.debug(f"Full sync completed, {len(events)} events cached")
@@ -1191,6 +1194,7 @@ class RemoteConversation(BaseConversation):
         self._cleanup_initiated = False
         self._terminal_status_queue: Queue[tuple[str, str | None]] = Queue()
         self._run_armed = threading.Event()
+        self._pause_requests = 0
 
         self._id = conversation_id
         # Register client tool action types locally so WebSocket/persisted
@@ -1881,6 +1885,7 @@ class RemoteConversation(BaseConversation):
         )
 
     def pause(self) -> None:
+        self._pause_requests += 1
         _send_request(
             self._client,
             "POST",
@@ -1888,6 +1893,7 @@ class RemoteConversation(BaseConversation):
         )
 
     def interrupt(self) -> None:
+        self._pause_requests += 1
         _send_request(
             self._client,
             "POST",
