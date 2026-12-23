@@ -60,7 +60,7 @@ Routes: none
   (`launch --new --share-conversations-from RUN`).
 - Persisted layout, read with `state ls|cat|grep`: per conversation
   `<conversations_path>/<id hex>/meta.json` (title, tags, encrypted secrets),
-  `base_state.json` (execution status, agent, encrypted secret registry),
+  `base_state.json` (execution status, agent, encrypted secret registry, the latest `/goal` status as `goal`),
   `events/` and, while it is loaded, `owner_lease.json`
   (`owner_instance_id`, `generation`, `expires_at`, `owner_host`,
   `owner_pid`) guarded by `.owner_lease.lock`; under `OH_PERSISTENCE_DIR`

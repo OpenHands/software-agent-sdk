@@ -48,7 +48,7 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.ws-streaming-deltas`: a streamed real-model reply emits transient `StreamingDeltaEvent` frames live; REST history and socket replay omit them.
 - `F06.search-timestamp-order`: after a tool-using run, `sort_order=TIMESTAMP` lists events in timestamp order, so a `timestamp__gte` or `resend_mode=since` cut at a listed event keeps every event listed after it.
 - `F06.send-resets-finished`: a message appended to a `finished` conversation sets it back to `idle` with a persisted `execution_status` update.
-- `F06.ws-snapshot`: the first frame after authentication is a transient `full_state` `ConversationStateUpdateEvent` that never appears in search; without `resend_mode` nothing else is replayed.
+- `F06.ws-snapshot`: the first frame after authentication is a transient `full_state` `ConversationStateUpdateEvent` that never appears in search; without `resend_mode` nothing else is replayed. Fields that are `null` are left out of the snapshot, so `goal` appears only once a `/goal` loop has run on the conversation; it then carries the latest goal status (`active`, `status`, `iteration`, `max_iterations`, `objective`, `verdict`), also after a restart. `GET /api/conversations/{id}` has no `goal` field.
 - `F06.ws-handshake`: the socket accepts first-frame, deprecated query and deprecated header keys; a wrong first-frame key, a first frame that is not an auth frame, or no auth frame within 10 s closes with 4001, a wrong deprecated query or header key is refused at the upgrade (HTTP 403), and an unknown conversation closes with 4004.
 - `F06.ws-delete-close`: deleting a conversation closes the sockets that follow it.
 - `F06.archived-history`: an archived conversation's history stays readable (search, count, get-one and batch-get return the same events), while `POST .../events` answers 404 `Conversation not found`, appends nothing, and the events and session sockets close with 4004; after unarchiving, a message is appended again.
@@ -64,6 +64,9 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.send-sender-conversation`: `POST .../events` with `sender_conversation_id` naming another existing conversation saves the user `MessageEvent` with `sender: "conversation:<sender id hex>"` and a first text part `[Sent by [<sender title>](conversation:<hex>), another conversation, not by the user. ...]` before the posted parts, the same in search, get-one and the socket replay; a message without the field has `sender: null` and no such line.
 - `F06.send-sender-errors`: a `sender_conversation_id` naming an unknown conversation (422 `Sender conversation not found`), the receiving conversation itself (422 `A conversation cannot message itself`) or a non-UUID (422 at `sender_conversation_id`) is refused and nothing is appended.
 
+- `F06.send-message-id`: `POST .../events` with a sender-chosen `message_id` (a UUID) saves the `MessageEvent` under that id. Sent again with the same `message_id`, also after a restart, it answers 200 and saves nothing, whatever its content; without the field, the same body sent twice is saved twice. A non-UUID is a 422 at `message_id`.
+- `F06.send-message-id-run`: sent again with `run: true`, a message whose first try was saved but refused a run slot (429) starts the run if the conversation is idle and the message is the latest event the agent reads. Once a run has handled it, sending it again starts none, even when a later message was saved with `run: false`. A paused conversation stays paused until `POST .../run`.
+
 - `F06.send-during-tool-call`: `POST .../events` to a conversation whose agent is inside a long tool call answers at once, before the tool call ends; the message is held in memory and saved to the log when the step ends (after its observations) or the run stops.
 
 ## How to get to it (agent POV)
@@ -77,7 +80,10 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
   model is a new conversation's `initial_message`. An optional
   `sender_conversation_id` (a conversation UUID) marks a message that another
   conversation's agent sends, not the user (projects: F36); it is left out of
-  the request schema's dumps while unset. The Python SDK `RemoteConversation.send_message()` and the
+  the request schema's dumps while unset. An optional `message_id` (a UUID the
+  sender chooses, `message_id=` in the Python SDK) becomes the id of the saved
+  event, so a sender that lost the response can send the message again. The
+  Python SDK `RemoteConversation.send_message()` and the
   TypeScript `RemoteConversation.sendMessage()` always send `run: false` and
   then call `POST /run` separately; `ConversationClient.sendEvent()` posts the
   body as given. Recipes drive the route directly (`api POST`), so the body
@@ -807,6 +813,52 @@ Preconditions:
   read is the positive control for the same sink query. Interrupting the
   holder frees the slot and the preset restores `deepseek-flash`.
 
+- **A refused message sent again (`F06.send-message-id-run`).** `HOLD` runs
+  again and takes the only run slot, so two real-model conversations are
+  refused their run, and `STOPPED` is then paused. The interrupt frees the
+  slot.
+
+  Requires: `F06.send-while-running`
+  ```sh
+  AGAIN=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  STOPPED=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  control-agent-server api POST "/api/conversations/$HOLD/run" --expect 200
+  AGAIN_MID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  AGAIN_BODY="{\"content\":[{\"type\":\"text\",\"text\":\"QA_F06_AGAIN: reply with one short word and use no tools.\"}],\"run\":true,\"message_id\":\"$AGAIN_MID\"}"
+  for _ in 1 2; do
+    control-agent-server api POST "/api/conversations/$AGAIN/events" --json "$AGAIN_BODY" --expect 429
+  done
+  control-agent-server api GET "/api/conversations/$AGAIN" --check execution_status eq idle
+  control-agent-server api POST "/api/conversations/$STOPPED/events" --json "$AGAIN_BODY" --expect 429
+  control-agent-server api POST "/api/conversations/$STOPPED/pause" --expect 200
+  control-agent-server api POST "/api/conversations/$HOLD/interrupt" --expect 200
+  control-agent-server conversation wait "$HOLD" --until paused --timeout 60
+  control-agent-server api POST "/api/conversations/$AGAIN/events" --json "$AGAIN_BODY" --expect 200 --until-ok 15 \
+    --save F06.send-message-id-run/started
+  control-agent-server conversation wait "$AGAIN" --until finished --timeout 120
+  control-agent-server api POST "/api/conversations/$AGAIN/events" \
+    --json '{"content":[{"type":"text","text":"QA_F06_LATER"}],"run":false}' --expect 200
+  for CID in "$AGAIN" "$STOPPED"; do
+    control-agent-server api POST "/api/conversations/$CID/events" --json "$AGAIN_BODY" --expect 200
+  done
+  sleep 10
+  control-agent-server api GET "/api/conversations/$AGAIN" --check execution_status eq idle
+  control-agent-server api GET "/api/conversations/$AGAIN/events/search" --query kind=MessageEvent \
+    --check items len-eq 3 --check items.0.id eq "$AGAIN_MID" --check items.2.source eq user \
+    --save F06.send-message-id-run/handled
+  control-agent-server api GET "/api/conversations/$STOPPED" --check execution_status eq paused
+  control-agent-server api GET "/api/conversations/$STOPPED/events/search" --query kind=MessageEvent \
+    --check items len-eq 1 --check items.0.id eq "$AGAIN_MID" --save F06.send-message-id-run/stopped
+  control-agent-server api POST "/api/conversations/$STOPPED/run" --expect 200
+  control-agent-server conversation wait "$STOPPED" --until finished --timeout 120
+  ```
+  Both refused tries on `AGAIN` answer 429 and leave one saved message. With
+  the slot free, the same request starts the run. Once that run has
+  finished, the request starts none, even with a later `run: false` message
+  waiting: ten seconds on, the log holds the message, one answer and the later
+  message. `STOPPED` is paused, so the same request answers 200 and it stays
+  paused, unanswered, until `POST /run`.
+
 - **Streamed deltas are transient (`F06.ws-streaming-deltas`).** A real
   streamed reply sends token deltas live, while REST history and a later
   socket replay contain only durable events.
@@ -884,6 +936,33 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$QA_TO/events/count" --query body=QA_F06_GHOST --check . eq 0
   ```
   All three are 422 and the receiving log keeps its count.
+- **A message sent again (`F06.send-message-id`).** `QA_TO` gets one message
+  twice under one id, before and after a restart.
+
+  Requires: `F06.send-sender-conversation`
+  ```sh
+  QA_MID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  QA_KEYED="{\"content\":[{\"type\":\"text\",\"text\":\"QA_F06_KEYED\"}],\"message_id\":\"$QA_MID\"}"
+  control-agent-server api POST "/api/conversations/$QA_TO/events" --json "$QA_KEYED" --expect 200 --save F06.send-message-id/first
+  N_KEYED=$(control-agent-server api GET "/api/conversations/$QA_TO/events/count" --field .)
+  control-agent-server api POST "/api/conversations/$QA_TO/events" --json "$QA_KEYED" --expect 200 \
+    --check success eq true --save F06.send-message-id/again
+  control-agent-server restart
+  control-agent-server api POST "/api/conversations/$QA_TO/events" --json "${QA_KEYED/QA_F06_KEYED/QA_F06_OTHER}" --expect 200
+  control-agent-server api GET "/api/conversations/$QA_TO/events/count" --check . eq "$N_KEYED"
+  control-agent-server api GET "/api/conversations/$QA_TO/events/$QA_MID" --expect 200 --check source eq user \
+    --check llm_message.content.0.text eq QA_F06_KEYED --save F06.send-message-id/saved
+  for _ in 1 2; do
+    control-agent-server api POST "/api/conversations/$QA_TO/events" \
+      --json '{"content":[{"type":"text","text":"QA_F06_UNKEYED"}]}' --expect 200
+  done
+  control-agent-server api GET "/api/conversations/$QA_TO/events/count" --query body=QA_F06_UNKEYED --check . eq 2
+  control-agent-server api POST "/api/conversations/$QA_TO/events" \
+    --json '{"content":[{"type":"text","text":"QA_F06_BADMID"}],"message_id":"qa-not-a-uuid"}' \
+    --expect 422 --check detail.0.loc contains message_id --check detail.0.type eq uuid_parsing
+  ```
+  All sends under `QA_MID` answer 200, but the log keeps one event, with that
+  id and the first text. Without an id every request is a new message.
 - **A message during a tool call (`F06.send-during-tool-call`).**
   Last bullet. A scripted model asks for `terminal` `sleep 40` on every
   call (a real model cannot be held inside a tool call on demand); once its
