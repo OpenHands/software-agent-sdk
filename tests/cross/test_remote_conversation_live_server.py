@@ -1330,6 +1330,9 @@ def test_remote_conversation_over_real_server(server_env, patched_llm):
     # Lifecycle inspection/reprovision is available without a Docker backend.
     runtime_url = f"{server_env['host']}/api/conversations/{conv.id}/runtime"
     with httpx.Client() as client:
+        info = client.get(f"{server_env['host']}/api/conversations/{conv.id}")
+        info.raise_for_status()
+        assert info.json()["run_active"] is False
         before = client.get(runtime_url)
         before.raise_for_status()
         assert before.json() == {
