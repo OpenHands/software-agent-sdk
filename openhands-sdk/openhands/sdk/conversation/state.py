@@ -1,6 +1,7 @@
 # state.py
 import json
 import threading
+from base64 import urlsafe_b64decode
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from enum import Enum
@@ -133,10 +134,23 @@ class InvalidExecutionStatusTransitionError(ValueError):
         self.reason = reason
 
 
+def _has_fernet_layout(value: str) -> bool:
+    """Whether ``value`` is laid out as a Fernet token: URL-safe base64 of a
+    version byte, a timestamp, an IV, whole cipher blocks and an HMAC. A
+    string that only starts like one is a value of the caller's own."""
+    if not (value.startswith(FERNET_TOKEN_PREFIX) and value.isascii()):
+        return False
+    try:
+        raw = urlsafe_b64decode(value)
+    except ValueError:
+        return False
+    return len(raw) >= 73 and (len(raw) - 57) % 16 == 0
+
+
 def _fernet_tokens(data: Any) -> Iterator[str]:
     """The strings in parsed JSON ``data`` that look like Fernet tokens."""
     if isinstance(data, str):
-        if data.startswith(FERNET_TOKEN_PREFIX):
+        if _has_fernet_layout(data):
             yield data
     elif isinstance(data, dict):
         for value in data.values():
@@ -152,7 +166,9 @@ def _saved_under_a_key_this_load_lacks(saved: Any, cipher: Cipher | None) -> boo
 
     One save writes every secret under one key, so a single readable token
     means the key is right: anything else that looks like a token is then a
-    value of the caller's own.
+    value of the caller's own. A token of another system kept as a plain
+    value counts as an encrypted one when the state holds nothing this
+    cipher reads.
     """
     tokens = list(_fernet_tokens(saved))
     if not tokens:
@@ -379,10 +395,16 @@ class ConversationState(OpenHandsModel):
         default_factory=FIFOLock
     )  # FIFO lock for thread safety
     _save_depth: int = PrivateAttr(default=0)  # context-manager nesting depth
-    # base_state.json held encrypted values this load could not read. Saving
-    # the state now writes them as missing, and the right key no longer
-    # brings them back.
+    # base_state.json holds encrypted values this load could not read. Saving
+    # the state writes them as missing, and the right key no longer brings
+    # them back. False again once the state has been saved.
     _loaded_undecrypted: bool = PrivateAttr(default=False)
+    # base_state.json held no encrypted value, so nothing in it shows whether
+    # the cipher of this load is the one the conversation was saved under.
+    _loaded_without_tokens: bool = PrivateAttr(default=False)
+    # Secrets are held in memory only, because registering them must not save
+    # a state this load could not read. The next save writes them.
+    _holds_unsaved_secrets: bool = PrivateAttr(default=False)
     _dirty: bool = PrivateAttr(default=False)  # pending unsaved field changes
     # The pending changes already failed to save and that error was raised once.
     _save_failure_raised: bool = PrivateAttr(default=False)
@@ -658,6 +680,9 @@ class ConversationState(OpenHandsModel):
         else:
             with self._write_guard():
                 fs.write(BASE_STATE, payload)
+        # The file now holds what this process has in memory, and no more.
+        self._loaded_undecrypted = False
+        self._holds_unsaved_secrets = False
 
     # ===== Factory: open-or-create (no load/save methods needed) =====
     @classmethod
@@ -744,6 +769,7 @@ class ConversationState(OpenHandsModel):
             state._loaded_undecrypted = _saved_under_a_key_this_load_lacks(
                 saved, cipher
             )
+            state._loaded_without_tokens = not any(_fernet_tokens(saved))
 
             # Restore the conversation with the same id
             if state.id != id:
