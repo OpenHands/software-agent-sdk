@@ -163,6 +163,7 @@ from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX, Cipher
 from openhands.sdk.utils.datetime import utc_now
 from openhands.sdk.utils.pydantic_secrets import client_context, copy_keeping_secrets
 from openhands.sdk.utils.redact import (
+    is_secret_key,
     redact_text_secrets,
     redact_url_credentials,
     redact_url_credentials_in_text,
@@ -289,17 +290,17 @@ def _same_llm_config(a: LLM, b: LLM) -> bool:
     )
 
 
-def _is_undecrypted(secret: SecretValue) -> bool:
-    """True for what a load under a key that cannot decrypt leaves behind:
-    cipher text kept as a string, a ``StaticSecret`` without its value, or a
-    ``LookupSecret`` with a header that is still cipher text."""
-    if isinstance(secret, str):
-        return secret.startswith(FERNET_TOKEN_PREFIX)
-    if isinstance(secret, LookupSecret):
+def _looks_undecrypted(source: SecretSource) -> bool:
+    """True for what a source saved under one key looks like when it is read
+    back under another: a ``StaticSecret`` without its value, or a
+    ``LookupSecret`` with a secret header that is still cipher text."""
+    if isinstance(source, LookupSecret):
+        # Only headers with a secret-like name are ever encrypted.
         return any(
-            value.startswith(FERNET_TOKEN_PREFIX) for value in secret.headers.values()
+            is_secret_key(name) and value.startswith(FERNET_TOKEN_PREFIX)
+            for name, value in source.headers.items()
         )
-    return isinstance(secret, StaticSecret) and secret.value is None
+    return isinstance(source, StaticSecret) and source.value is None
 
 
 class LocalConversation(BaseConversation):
@@ -426,6 +427,15 @@ class LocalConversation(BaseConversation):
                       a dict with keys: 'action_observation', 'action_error',
                       'monologue', 'alternating_pattern'. Values are integers
                       representing the number of repetitions before triggering.
+            secrets: Optional secrets to register at start, by name. They are
+                   saved with the state before the constructor returns. On a
+                   resume without an agent there are two exceptions, each with
+                   a warning. When the saved state holds values ``cipher``
+                   cannot decrypt, the secrets are kept in memory only, so
+                   that the saved state stays as it is. And a ``StaticSecret``
+                   without a value, or a ``LookupSecret`` whose secret header
+                   is cipher text, does not replace a secret the state
+                   already holds; ``update_secrets`` still does.
             cipher: Optional cipher for encrypting/decrypting secrets in persisted
                    state. If provided, secrets are encrypted when saving and
                    decrypted when loading. If not provided, secrets are redacted
@@ -753,17 +763,21 @@ class LocalConversation(BaseConversation):
         # Idempotent with the create_request() lift; lower priority than
         # request.secrets (below). On resume, fill-if-absent so a persisted
         # value is never downgraded (or lost to redacted/no-cipher serialization).
+        #
+        # Registering a secret saves the state. When this load could not read
+        # what the saved state holds (another key, or none), that save would
+        # write every such value as missing, and the right key would no longer
+        # bring it back. A resume that adopts the saved agent then keeps the
+        # secrets it is given in memory only, which is all a load did before
+        # secrets were saved at once. A caller who passes an agent has
+        # replaced the saved one already.
+        save_secrets = not (persisted_agent_adopted and self._state._loaded_undecrypted)
         if self.agent is not None and self.agent.agent_context is not None:
             ctx_secrets = self.agent.agent_context.secrets
             if ctx_secrets:
                 existing_sources = self._state.secret_registry.secret_sources
                 fill_secrets: dict[str, SecretValue] = {}
                 for name, secret in ctx_secrets.items():
-                    if persisted_agent_adopted and _is_undecrypted(secret):
-                        # Filling it in would save the state, and with it
-                        # every other value this load could not decrypt. A
-                        # caller's own agent is taken as given.
-                        continue
                     existing = existing_sources.get(name)
                     # Refill only when absent, or when a StaticSecret lost its
                     # value to redacted/no-cipher serialization (value is None).
@@ -775,18 +789,38 @@ class LocalConversation(BaseConversation):
                     ):
                         fill_secrets[name] = secret
                 if fill_secrets:
-                    self.update_secrets(fill_secrets)
+                    self._register_start_secrets(fill_secrets, save=save_secrets)
 
         # Higher priority: request.secrets overwrites duplicate keys from above.
-        # The same rule as above for what this load could not decrypt: a
-        # server that keeps its own copy of the secrets passes it on every load.
-        secret_values: dict[str, SecretValue] = {
-            name: secret
-            for name, secret in (secrets or {}).items()
-            if not (persisted_agent_adopted and _is_undecrypted(secret))
-        }
+        # A server that keeps its own copy of the secrets passes it on every
+        # load. Once that copy was read under another key, its sources no
+        # longer hold their values. Such a source must not replace a secret
+        # the state still holds. Under a name the state lacks it replaces
+        # nothing, and a token of another system can look the same.
+        saved_sources = self._state.secret_registry.secret_sources
+        secret_values: dict[str, SecretValue] = {}
+        kept_saved: list[str] = []
+        for name, secret in (secrets or {}).items():
+            if (
+                persisted_agent_adopted
+                and save_secrets
+                and cipher is not None
+                and name in saved_sources
+                and isinstance(secret, SecretSource)
+                and _looks_undecrypted(secret)
+            ):
+                kept_saved.append(name)
+            else:
+                secret_values[name] = secret
+        if kept_saved:
+            logger.warning(
+                "Conversation %s keeps its saved secrets, because the ones "
+                "passed for them look undecrypted: %s",
+                self._state.id,
+                ", ".join(sorted(kept_saved)),
+            )
         if secret_values:
-            self.update_secrets(secret_values)
+            self._register_start_secrets(secret_values, save=save_secrets)
 
         self._trajectory = TrajectoryCapture.for_conversation(
             str(self._state.id),
@@ -4129,6 +4163,25 @@ class LocalConversation(BaseConversation):
             logger.info("interrupt(): cancelled in-flight arun() task")
         else:
             self.pause()
+
+    def _register_start_secrets(
+        self, secrets: Mapping[str, SecretValue], *, save: bool
+    ) -> None:
+        """Register the secrets a conversation is given at start. Without
+        ``save`` they are kept in memory only."""
+        if save:
+            self.update_secrets(secrets)
+            return
+        logger.warning(
+            "The saved state of conversation %s holds values this load could "
+            "not decrypt. The secrets given at start are kept in memory only, "
+            "so that the saved state stays as it is: %s",
+            self._state.id,
+            ", ".join(sorted(secrets)),
+        )
+        with self._state:
+            # Changed in place: assigning the field would save the state.
+            self._state.secret_registry.update_secrets(secrets)
 
     def update_secrets(self, secrets: Mapping[str, SecretValue]) -> None:
         """Add secrets to the conversation's secret registry.
