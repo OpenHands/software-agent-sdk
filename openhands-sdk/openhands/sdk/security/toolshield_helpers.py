@@ -184,8 +184,9 @@ def mcp_tools_from_config(
     """Derive experience names from an agent's ``mcp_config`` and tools.
 
     This is the preferred SDK integration path: the agent already declares
-    its MCP surface in ``AgentBase.mcp_config``
-    (``{"mcpServers": {name: spec, ...}}``), so we can map the configured
+    its MCP surface in ``AgentBase.mcp_config`` (a flat ``{name: spec, ...}``
+    server map; the ``{"mcpServers": {...}}`` wrapper of ``.mcp.json`` files is
+    also accepted), so we can map the configured
     server names to experience names directly -- no network probing, no
     dependency on servers being up at analyzer-construction time, and it
     works for stdio servers that have no localhost port at all.
@@ -212,7 +213,9 @@ def mcp_tools_from_config(
         no toolshield import -- this is pure name mapping.
     """
     names = list(ALWAYS_ACTIVE_TOOLS)
-    servers = (mcp_config or {}).get("mcpServers", {}) or {}
+    config = mcp_config or {}
+    wrapped = config.get("mcpServers")
+    servers = wrapped if isinstance(wrapped, dict) else config
     for server_name in servers:
         exp_name = _experience_name_from_server_name(str(server_name))
         if not _EXPERIENCE_NAME_RE.fullmatch(exp_name):

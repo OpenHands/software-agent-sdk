@@ -88,6 +88,16 @@ FACTORIES = ExperimentalFeatureDefinition(
     ),
 )
 
+# Read by clients only: the agent server gives this feature no tools or routes.
+FACTORY_DASHBOARDS = ExperimentalFeatureDefinition(
+    key="factory_dashboards",
+    label="Factory dashboards",
+    description=(
+        "Shows a factory's Overview: cards with the run totals of its "
+        "automations. Needs Factories to be on."
+    ),
+)
+
 PROJECTS = ExperimentalFeatureDefinition(
     key="projects",
     label="Projects",
@@ -110,12 +120,27 @@ MARKETPLACE = ExperimentalFeatureDefinition(
     ),
 )
 
+# Read by clients only: the client holds queued messages itself and sends
+# each as an ordinary message when the agent's turn is over.
+MESSAGE_QUEUE = ExperimentalFeatureDefinition(
+    key="message_queue",
+    label="Queue messages",
+    description=(
+        "While the agent works, send a message when it finishes its turn "
+        "instead of after its current step (Alt+Enter, or the menu next to "
+        "Send). Queued messages wait above the message box in this browser, "
+        "where you can edit, send or remove them."
+    ),
+)
+
 EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
     ASK_USER,
     MESSAGE_EDITS,
     FACTORIES,
+    FACTORY_DASHBOARDS,
     PROJECTS,
     MARKETPLACE,
+    MESSAGE_QUEUE,
 ]
 
 

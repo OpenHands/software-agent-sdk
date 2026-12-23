@@ -208,15 +208,41 @@ export interface AskUserObservation {
   is_error: boolean;
 }
 
+/** A value in a filled form: text, a number, true/false, or picked labels. */
+export type UserInputAnswerValue = string | number | boolean | string[];
+
 /**
- * The user's answer to the agent's `ask_user` question, picked on its card.
+ * The user's answer to a request for their input, in MCP elicitation's
+ * shape. Only an `accept` carries `content`, keyed by the form's fields; for
+ * an `ask_user` question those are `choice` (the picked option's label) and
+ * `words` (the user's own words). `decline` means the user skipped it.
+ */
+export interface UserInputAnswer {
+  action: 'accept' | 'decline' | 'cancel';
+  content?: Record<string, UserInputAnswerValue> | null;
+}
+
+/**
+ * The user answered a pending request for their input on its card.
  *
- * The question is the agent's `ask_user` ActionEvent (`ask_id`). It stays
- * pending until a genuine user MessageEvent (source='user', no sender)
- * follows it; an ordinary chat reply counts too. This answer event alone
- * does not close the question: a crash before its following user message
- * is saved leaves it retryable. The agent reads that message, not this event.
- * Needs the `ask_user` feature.
+ * For an `ask_user` question, `request_id` is the agent's `ask_user`
+ * ActionEvent. The request stays pending until a genuine user MessageEvent
+ * (source='user', no sender) follows it; an ordinary chat reply counts too.
+ * This event alone does not close it: a crash before its following user
+ * message is saved leaves it retryable. The agent reads that message, not
+ * this event. Needs the `ask_user` feature.
+ */
+export interface UserInputAnswerEvent extends BaseEvent {
+  kind: 'UserInputAnswerEvent';
+  source: 'user';
+  /** The request answered */
+  request_id: EventID;
+  answer: UserInputAnswer;
+}
+
+/**
+ * An answer to an `ask_user` question saved by agent servers v1.64 to v1.71.
+ * Nothing writes it now; older conversations can still hold one.
  */
 export interface AskUserAnswerEvent extends BaseEvent {
   kind: 'AskUserAnswerEvent';
@@ -229,6 +255,24 @@ export interface AskUserAnswerEvent extends BaseEvent {
   option_label?: string | null;
   /** The user's own words, when they added any */
   text?: string | null;
+}
+
+/**
+ * Confirmation decision event - a caller's explicit approval or rejection of
+ * the tool calls that were waiting for confirmation.
+ *
+ * Informational history: it names exactly the calls the decision covered and
+ * says what the caller allowed, not what ran. Each call's `ObservationEvent`,
+ * `AgentErrorEvent` or `UserRejectObservation` (which carries a rejection's
+ * reason) shows what happened to it; an approved call may never run, for
+ * example when the run is stopped first. The LLM does not see this event.
+ */
+export interface ConfirmationDecisionEvent extends BaseEvent {
+  kind: 'ConfirmationDecisionEvent';
+  source: 'user';
+  decision: 'approved' | 'rejected';
+  /** The ActionEvent ids the decision covered, in order; not proof they ran */
+  action_ids: EventID[];
 }
 
 /**
@@ -253,7 +297,9 @@ export interface MessageEditEvent extends BaseEvent {
 export type ConversationEvent =
   | AgentServerEvent
   | ReactionEvent
+  | UserInputAnswerEvent
   | AskUserAnswerEvent
+  | ConfirmationDecisionEvent
   | MessageEditEvent
   | ConfirmationRequestEvent
   | ConfirmationResponseEvent
@@ -276,10 +322,24 @@ export function isReactionEvent(event: BaseEvent): event is ReactionEvent {
 }
 
 /**
- * Type guard to check if an event is an AskUserAnswerEvent
+ * Type guard to check if an event is a UserInputAnswerEvent
+ */
+export function isUserInputAnswerEvent(event: BaseEvent): event is UserInputAnswerEvent {
+  return event.kind === 'UserInputAnswerEvent';
+}
+
+/**
+ * Type guard for the answer event older servers saved (see AskUserAnswerEvent)
  */
 export function isAskUserAnswerEvent(event: BaseEvent): event is AskUserAnswerEvent {
   return event.kind === 'AskUserAnswerEvent';
+}
+
+/**
+ * Type guard to check if an event is a ConfirmationDecisionEvent
+ */
+export function isConfirmationDecisionEvent(event: BaseEvent): event is ConfirmationDecisionEvent {
+  return event.kind === 'ConfirmationDecisionEvent';
 }
 
 /**

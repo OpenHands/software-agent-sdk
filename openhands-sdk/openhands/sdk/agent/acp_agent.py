@@ -41,6 +41,7 @@ from collections.abc import (
     Sequence,
 )
 from concurrent.futures import Future
+from functools import cache
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple
 
@@ -198,8 +199,30 @@ _ACP_VERSION_RE = re.compile(r"v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)")
 
 _ACP_PROMPT_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0, 30.0)  # seconds
 
+ACP_LAST_PROMPT_USER_MESSAGE_ID = "acp_last_prompt_user_message_id"
+
+
+class ACPTransportClosedError(ConnectionError):
+    """The active ACP prompt lost its stdio transport."""
+
+
 # Exception types that indicate transient connection issues worth retrying
 _RETRIABLE_CONNECTION_ERRORS = (OSError, ConnectionError, BrokenPipeError, EOFError)
+
+
+class ACPAgentClosedError(RuntimeError):
+    """Raised when the ACP runtime is torn down while a prompt is in flight.
+
+    ``close()`` runs on whatever thread calls it, so it can land while another
+    thread is inside ``step()``/``astep()``. Subclasses ``RuntimeError`` so
+    callers that already handle the pre-session ``RuntimeError`` keep working.
+    """
+
+
+# Startup stages that run before any credential or session reaches the server,
+# so relaunching after a stall or transport drop there cannot duplicate state.
+_ACP_STARTUP_RETRY_STAGES: frozenset[str] = frozenset({"initialize"})
+_ACP_STARTUP_RETRIABLE_ERRORS = (TimeoutError, ConnectionError, EOFError)
 
 # ``npm run`` exports package/lifecycle configuration into descendants. ACP
 # providers launched through ``npx`` must not inherit that context, otherwise npm
@@ -1092,10 +1115,33 @@ def _extract_token_usage(
     return (0, 0, 0, 0, 0)
 
 
+@cache
+def _warn_unknown_acp_pricing(model: str) -> None:
+    """Warn once per model that ACP cost cannot be derived for it."""
+    logger.warning(
+        "No LiteLLM pricing for ACP model %r - cost stays 0 for this session",
+        model,
+    )
+
+
 def _estimate_cost_from_tokens(
-    model: str, input_tokens: int, output_tokens: int
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    reasoning_tokens: int = 0,
 ) -> float:
     """Estimate cost from token counts using LiteLLM's pricing database.
+
+    ACP reports every bucket separately (``Usage.total_tokens`` is documented as
+    the sum of all token types), unlike litellm/OpenAI where cached reads are
+    counted inside ``prompt_tokens``. So each bucket is priced and added rather
+    than discounted out of the input total.
+
+    Cache buckets fall back to the plain input rate only when the model has no
+    cache-specific rate at all; an explicit rate of 0 means free. Thought tokens
+    are billed as output.
 
     Returns 0.0 if pricing is unavailable for the model.
     """
@@ -1106,7 +1152,19 @@ def _estimate_cost_from_tokens(
         info = cost_map.get(model, {})
         input_cost = info.get("input_cost_per_token", 0) or 0
         output_cost = info.get("output_cost_per_token", 0) or 0
-        return input_tokens * input_cost + output_tokens * output_cost
+        if not input_cost and not output_cost:
+            if input_tokens or output_tokens or cache_read_tokens or cache_write_tokens:
+                _warn_unknown_acp_pricing(model)
+            return 0.0
+        cache_read_cost = info.get("cache_read_input_token_cost", input_cost)
+        cache_write_cost = info.get("cache_creation_input_token_cost", input_cost)
+        return (
+            input_tokens * input_cost
+            + output_tokens * output_cost
+            + cache_read_tokens * cache_read_cost
+            + cache_write_tokens * cache_write_cost
+            + reasoning_tokens * output_cost
+        )
     except Exception:
         return 0.0
 
@@ -1189,9 +1247,15 @@ class _NewSessionResponse(NewSessionResponse):
             return None
 
 
-# ``@final`` is typing-only; nothing but these two calls is overridden.
+# ``@final`` is typing-only; the SDK extends this adapter for ACP compatibility.
 class _ACPClientConnection(ClientSideConnection):  # pyright: ignore[reportGeneralTypeIssues]
-    """Restore the UNSTABLE model calls ACP 0.12 dropped; gemini-cli needs them."""
+    """Add connection state and legacy model RPCs to the ACP client."""
+
+    @property
+    def transport_closed(self) -> bool:
+        # ACP does not expose its terminal connection state publicly.
+        connection = self._conn
+        return connection._disconnected or connection._closed  # pyright: ignore[reportPrivateUsage]
 
     async def new_session(  # type: ignore[override]
         self,
@@ -1406,6 +1470,8 @@ def _classify_acp_turn_error(exc: BaseException) -> str:
     policy refusals get their own code, credential failures map to ``ACPAuthRequired``
     (so the client can offer re-auth), everything else is a generic ``ACPPromptError``.
     """
+    if isinstance(exc, ACPAgentClosedError):
+        return "ACPAgentClosed"
     if isinstance(exc, ACPFileCredentialSyncError):
         return "ACPPromptError"
     if isinstance(exc, ACPFileCredentialNeedsReauthError):
@@ -2046,6 +2112,9 @@ class ACPAgent(AgentBase):
             "new_session()/load_session(). Unlike acp_prompt_timeout, this "
             "is a hard deadline rather than an idle deadline, since startup "
             "has no intermediate progress signal to reset it against. "
+            "A stall or dropped connection before the server answers "
+            "initialize is retried once with a fresh subprocess, so startup "
+            "can take up to twice this value before failing. "
             "Prevents an indefinite hang when the ACP server blocks on "
             "authentication (e.g. an expired token) without ever raising."
         ),
@@ -2160,6 +2229,13 @@ class ACPAgent(AgentBase):
     _stdout_filter_task: Any = PrivateAttr(default=None)  # asyncio.Task
     _stderr_log_task: Any = PrivateAttr(default=None)  # asyncio.Task
     _closed: bool = PrivateAttr(default=False)
+    # Set together with ``_closed`` so a retry backoff wakes on ``close()``
+    # instead of sleeping out the full delay before noticing teardown.
+    _closed_event: threading.Event = PrivateAttr(default_factory=threading.Event)
+    _retry_waiters_lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+    _retry_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = (
+        PrivateAttr(default_factory=list)
+    )
     _working_dir: str = PrivateAttr(default="")
     _agent_name: str = PrivateAttr(
         default=""
@@ -2220,6 +2296,7 @@ class ACPAgent(AgentBase):
     _skills_root: Path | None = PrivateAttr(default=None)
     _additional_directories_supported: bool = PrivateAttr(default=False)
     _restart_session_on_next_turn: bool = PrivateAttr(default=False)
+    _startup_stage: str | None = PrivateAttr(default=None)
     # Stream identity for the turn in flight; see stream_context.py. Held on
     # the agent rather than threaded through the finalizers because the ACP
     # turn already resolves through four of them.
@@ -2317,9 +2394,7 @@ class ACPAgent(AgentBase):
         # gemini-cli: does not send UsageUpdate (cost derived from tokens below)
         # A reported cost is the agent's word even when it did not move: a
         # turn that cost nothing more must not get an estimate on top.
-        cost_recorded = False
         if usage_update is not None and usage_update.cost is not None:
-            cost_recorded = True
             last_cost = self._client._last_cost_by_session.get(session_id, 0.0)
             delta = usage_update.cost.amount - last_cost
             if delta > 0:
@@ -2327,11 +2402,22 @@ class ACPAgent(AgentBase):
             self._client._last_cost_by_session[session_id] = usage_update.cost.amount
             self._client._last_cost = usage_update.cost.amount
 
+        # Whether this session has *ever* reported provider cost (including an
+        # explicit 0). A turn that omits the cumulative update is still covered
+        # by the provider's ledger — an estimate there would double-count it —
+        # so only sessions that never reported provider cost derive from tokens.
+        provider_cost_seen = session_id in self._client._last_cost_by_session
+
         # -- Token usage recording --------------------------------------------
         input_tokens, output_tokens, cache_read, cache_write, reasoning = (
             _extract_token_usage(response)
         )
-        if input_tokens or output_tokens:
+        # Cache-only turns (0 input/output, cached read/write > 0) are real
+        # billed usage and must be recorded just like prompt/completion tokens.
+        has_token_usage = bool(
+            input_tokens or output_tokens or cache_read or cache_write or reasoning
+        )
+        if has_token_usage:
             metrics.add_token_usage(
                 prompt_tokens=input_tokens,
                 completion_tokens=output_tokens,
@@ -2348,14 +2434,19 @@ class ACPAgent(AgentBase):
         # gemini-cli: no UsageUpdate cost, so derive from token counts using
         # LiteLLM's model pricing database (same source the proxy uses).
         # claude-agent-acp, codex-acp: skipped since they reported a cost.
-        if not cost_recorded and (input_tokens or output_tokens) and self.acp_model:
+        if not provider_cost_seen and has_token_usage and self.acp_model:
             cost = _estimate_cost_from_tokens(
-                self.acp_model, input_tokens, output_tokens
+                self.acp_model,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
+                reasoning_tokens=reasoning,
             )
             if cost > 0:
                 metrics.add_cost(cost)
 
-        if not cost_recorded and not input_tokens and not output_tokens:
+        if not provider_cost_seen and not has_token_usage:
             # gemini-cli currently returns response.usage=None and
             # response.field_meta=None (ACP SDK strips _meta during
             # serialization). Tracked in google-gemini/gemini-cli#24280.
@@ -2473,6 +2564,10 @@ class ACPAgent(AgentBase):
         """
         return list(self._available_models or [])
 
+    def _listed_model_ids(self) -> set[str]:
+        """The model ids the live session advertised (empty when unknown)."""
+        return {m.model_id for m in self._available_models or []}
+
     @property
     def supports_runtime_model_switch(self) -> bool:
         """Whether a live, mid-conversation model switch will be attempted.
@@ -2514,6 +2609,78 @@ class ACPAgent(AgentBase):
             and self._session_id is not None
             and self._executor is not None
         )
+
+    def _require_executor(self) -> Any:
+        """Return the live executor, or raise if teardown already started.
+
+        Reads ``_executor`` once so a concurrent :meth:`close` cannot null it
+        out between the check and the call. ``_closed`` is set before teardown
+        begins, so it catches the window where the executor is still assigned
+        but its portal is going away.
+        """
+        executor = self._executor
+        if executor is None or self._closed:
+            raise ACPAgentClosedError(
+                "ACP agent was closed while a prompt was in flight"
+            )
+        return executor
+
+    def _wait_for_retry(self, delay: float) -> bool:
+        """Wait out a retry backoff, waking early if :meth:`close` runs.
+
+        Returns ``True`` when the agent was closed during (or before) the
+        wait. Without this, a ``close()`` landing in the backoff still waits
+        the full delay before the next attempt notices ``_closed``.
+        """
+        self._closed_event.wait(delay)
+        return self._closed
+
+    def _signal_closed(self) -> None:
+        """Mark the agent closed and wake retry backoffs in both paths."""
+        self._closed = True
+        self._closed_event.set()
+        with self._retry_waiters_lock:
+            waiters = list(self._retry_waiters)
+
+        def _wake(waiter: asyncio.Future[None]) -> None:
+            if not waiter.done():
+                waiter.set_result(None)
+
+        for loop, waiter in waiters:
+            try:
+                loop.call_soon_threadsafe(_wake, waiter)
+            except RuntimeError:
+                # The waiter's loop is already closed, taking the wait with it.
+                pass
+
+    async def _await_retry_delay(self, delay: float) -> bool:
+        """Async counterpart of :meth:`_wait_for_retry`.
+
+        Wakes when :meth:`close` runs from any thread, and stays cancellable
+        when the turn is interrupted. Avoids an executor thread so
+        ``asyncio.run()`` does not wait out the delay during executor
+        shutdown. Returns ``True`` when the agent was closed during (or
+        before) the wait.
+        """
+        if self._closed or self._closed_event.is_set():
+            return True
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[None] = loop.create_future()
+        entry = (loop, waiter)
+        with self._retry_waiters_lock:
+            self._retry_waiters.append(entry)
+        # Re-check after registering so a close racing with the append wakes us.
+        if self._closed or self._closed_event.is_set():
+            if not waiter.done():
+                waiter.set_result(None)
+        try:
+            await asyncio.wait_for(waiter, timeout=delay)
+            return True
+        except TimeoutError:
+            return self._closed or self._closed_event.is_set()
+        finally:
+            with self._retry_waiters_lock:
+                self._retry_waiters.remove(entry)
 
     def get_all_llms(self) -> Generator[LLM]:
         yield self.llm
@@ -2583,7 +2750,7 @@ class ACPAgent(AgentBase):
         self._resumed_existing_session = bool(prior_session_id)
 
         try:
-            self._start_acp_server(state)
+            self._start_acp_server_with_retry(state)
         except Exception as e:
             logger.error("Failed to start ACP server: %s", e)
             try:
@@ -3214,14 +3381,41 @@ class ACPAgent(AgentBase):
         return failures
 
     def _startup_timeout_message(self) -> str:
+        provider = detect_acp_provider_by_command(self.acp_command)
+        server = (
+            self.acp_server
+            or (provider.key if provider is not None else None)
+            or os.path.basename(self.acp_command[0])
+        )
         return (
             f"ACP startup timed out after {self.acp_startup_timeout:.0f}s "
+            f"during {self._startup_stage or 'startup'} (server: {server}) "
             "waiting for the ACP server to spawn, authenticate, and "
             "create/load a session"
         )
 
+    def _start_acp_server_with_retry(self, state: ConversationState) -> None:
+        """Start the ACP server, relaunching once after a pre-session failure."""
+        from openhands.sdk.utils.async_executor import AsyncExecutor
+
+        try:
+            self._start_acp_server(state)
+        except _ACP_STARTUP_RETRIABLE_ERRORS as e:
+            if self._startup_stage not in _ACP_STARTUP_RETRY_STAGES:
+                raise
+            logger.warning(
+                "ACP startup failed during %s; retrying once with a fresh "
+                "subprocess: %s",
+                self._startup_stage,
+                e,
+            )
+            self._cleanup()
+            self._executor = AsyncExecutor()
+            self._start_acp_server(state)
+
     def _start_acp_server(self, state: ConversationState) -> None:
         """Start the ACP subprocess and initialize the session."""
+        self._startup_stage = None
         client = _OpenHandsACPBridge()
         self._client = client
         # Bind the secret masker for the conversation's lifetime. It's derived
@@ -3360,6 +3554,7 @@ class ACPAgent(AgentBase):
             # filtering reader that skips non-JSON-RPC lines some
             # ACP servers (e.g. claude-code-acp v0.1.x) write to
             # stdout.
+            self._startup_stage = "spawn"
             start_new_session = _ACP_POSIX_PROCESS_GROUPS
             spawn_kwargs: dict[str, Any] = (
                 {"start_new_session": True} if start_new_session else {}
@@ -3412,6 +3607,7 @@ class ACPAgent(AgentBase):
             self._stderr_log_task = stderr_log_task
 
             # Initialize the protocol and discover server identity
+            self._startup_stage = "initialize"
             init_response = await conn.initialize(protocol_version=1)
             agent_name = ""
             agent_version = ""
@@ -3475,6 +3671,7 @@ class ACPAgent(AgentBase):
                             base_url = env.get(base_url_var)
                             if base_url:
                                 auth_kwargs["gateway"] = {"baseUrl": base_url}
+                    self._startup_stage = "authenticate"
                     try:
                         await asyncio.wait_for(
                             conn.authenticate(method_id=method_id, **auth_kwargs),
@@ -3537,6 +3734,7 @@ class ACPAgent(AgentBase):
                     effort_state = observed
 
             if prior_session_id is not None:
+                self._startup_stage = "session/load"
                 try:
                     load_response = await conn.load_session(
                         cwd=working_dir,
@@ -3596,6 +3794,7 @@ class ACPAgent(AgentBase):
                 session_meta = build_session_model_meta(
                     agent_name, self.acp_model, self.acp_effort
                 )
+                self._startup_stage = "session/new"
                 response = await conn.new_session(
                     cwd=working_dir,
                     additional_directories=self._skill_directories(),
@@ -3618,6 +3817,7 @@ class ACPAgent(AgentBase):
                 # applies the model (#3654) — via set_config_option for
                 # configOptions-based servers, else set_session_model; _meta is
                 # kept only as backward-compat for older claude CLIs.
+                self._startup_stage = "session/configure"
                 applied_model = await _maybe_set_session_model(
                     conn,
                     agent_name,
@@ -3639,6 +3839,7 @@ class ACPAgent(AgentBase):
                 # session would run on the server default while serialized state
                 # claims the switched model. ``_model_via_config_option`` was set
                 # from the load_session response above.
+                self._startup_stage = "session/configure"
                 applied_model = await _reapply_session_model_on_resume(
                     conn,
                     agent_name,
@@ -3920,17 +4121,17 @@ class ACPAgent(AgentBase):
         state: ConversationState,
         on_event: ConversationCallbackType,
     ) -> None:
-        """Restart ACP after a prompt failed to quiesce post-cancel."""
-        logger.warning("Restarting ACP session after cancelled prompt drain timeout")
-        self._clear_turn_callbacks()
-        self._cleanup()
-        self._initialized = False
-        # A local drain timeout means the cancelled prompt did not quiesce
-        # within our short grace window; it does not prove the ACP server lost
-        # its persisted session. Preserve the session id so the restarted
-        # subprocess can load_session() and retain conversation memory.
-        self.init_state(state, on_event=on_event)
-        self._restart_session_on_next_turn = False
+        """Replace a runtime that cannot safely accept another prompt."""
+        with self._file_credential_close_lock:
+            if self._closed:
+                raise RuntimeError("Cannot restart a closed ACP agent")
+            logger.info("Restarting ACP session before the next prompt")
+            self._clear_turn_callbacks()
+            self._cleanup()
+            self._initialized = False
+            # Keep the persisted session ID so the new process can load it.
+            self.init_state(state, on_event=on_event)
+            self._restart_session_on_next_turn = False
 
     async def _arestart_session_after_drain_timeout(
         self,
@@ -4036,7 +4237,14 @@ class ACPAgent(AgentBase):
         session_id = self._session_id
         usage_sync = self._client.prepare_usage_sync(session_id)
         record_gap("acp_unobserved")
-        response = await conn.prompt(session_id=session_id, prompt=prompt_blocks)
+        try:
+            response = await conn.prompt(session_id=session_id, prompt=prompt_blocks)
+        except (ConnectionError, EOFError) as exc:
+            if isinstance(exc, (BrokenPipeError, EOFError)) or (
+                isinstance(conn, _ACPClientConnection) and conn.transport_closed
+            ):
+                raise ACPTransportClosedError("Connection closed") from exc
+            raise
         if self._client.get_turn_usage_update(session_id) is None:
             try:
                 await asyncio.wait_for(usage_sync.wait(), timeout=_USAGE_UPDATE_TIMEOUT)
@@ -4331,6 +4539,18 @@ class ACPAgent(AgentBase):
         if prompt_future is not None:
             self._restart_session_on_next_turn = True
 
+    def _defer_transport_recovery(
+        self, state: ConversationState, prompt_id: str | None
+    ) -> None:
+        if self._closed:
+            return
+        self._restart_session_on_next_turn = True
+        if prompt_id is not None:
+            state.agent_state = {
+                **state.agent_state,
+                ACP_LAST_PROMPT_USER_MESSAGE_ID: prompt_id,
+            }
+
     def _clear_turn_callbacks(self) -> None:
         """Unwire per-turn bridge callbacks so trailing ``session_update``
         between turns is a no-op (fires on the portal thread with no
@@ -4374,27 +4594,31 @@ class ACPAgent(AgentBase):
     ) -> None:
         state = conversation.state
 
-        if self._restart_session_on_next_turn:
-            # If restart initialization fails, let the conversation transition
-            # to ERROR rather than reusing an ambiguous ACP session.
-            self._restart_session_after_drain_timeout(state, on_event)
-
         # Conversation implementations already attach per-turn AgentContext
         # extensions to MessageEvent.extended_content; MessageEvent.to_llm_message()
         # merges those extensions with the user text.
         prompt_blocks: list[Any] | None = None
+        prompt_message: MessageEvent | None = None
         for event in reversed(list(state.events)):
             if isinstance(event, MessageEvent) and event.source == "user":
+                if event.id == state.agent_state.get(ACP_LAST_PROMPT_USER_MESSAGE_ID):
+                    break
                 prompt_blocks = self._build_acp_prompt(event)
                 if prompt_blocks:
+                    prompt_message = event
                     conversation._signal_pickup([event.id])
                     break
-        if prompt_blocks is None:
+        if prompt_blocks is None or prompt_message is None:
             logger.warning("No user message found; finishing conversation")
             state.transition(
                 ConversationExecutionStatus.FINISHED, "no user message to prompt"
             )
             return
+
+        if self._restart_session_on_next_turn:
+            self._restart_session_after_drain_timeout(state, on_event)
+            prompt_blocks = self._build_acp_prompt(prompt_message)
+            assert prompt_blocks is not None
 
         self._reset_client_for_turn(
             on_token,
@@ -4424,11 +4648,22 @@ class ACPAgent(AgentBase):
 
             for attempt in range(max_retries + 1):
                 try:
-                    response = self._executor.run_async(_prompt)
+                    response = self._require_executor().run_async(_prompt)
                     break
+                except ACPTransportClosedError as e:
+                    if self._closed:
+                        raise ACPAgentClosedError(
+                            "ACP agent was closed while a prompt was in flight"
+                        ) from e
+                    self._defer_transport_recovery(state, prompt_message.id)
+                    raise
                 except TimeoutError:
                     raise
                 except _RETRIABLE_CONNECTION_ERRORS as e:
+                    if self._closed:
+                        raise ACPAgentClosedError(
+                            "ACP agent was closed while a prompt was in flight"
+                        ) from e
                     if attempt < max_retries:
                         delay = _ACP_PROMPT_RETRY_DELAYS[
                             min(attempt, len(_ACP_PROMPT_RETRY_DELAYS) - 1)
@@ -4441,7 +4676,10 @@ class ACPAgent(AgentBase):
                             delay,
                             e,
                         )
-                        time.sleep(delay)
+                        if self._wait_for_retry(delay):
+                            raise ACPAgentClosedError(
+                                "ACP agent was closed while waiting to retry a prompt"
+                            ) from e
                         self._cancel_inflight_tool_calls()
                         if self._stream is not None:
                             self._stream.new_attempt()
@@ -4460,6 +4698,7 @@ class ACPAgent(AgentBase):
                     if (
                         e.code in _RETRIABLE_SERVER_ERROR_CODES
                         and attempt < max_retries
+                        and not self._closed
                     ):
                         delay = _ACP_PROMPT_RETRY_DELAYS[
                             min(attempt, len(_ACP_PROMPT_RETRY_DELAYS) - 1)
@@ -4473,7 +4712,10 @@ class ACPAgent(AgentBase):
                             e.code,
                             e,
                         )
-                        time.sleep(delay)
+                        if self._wait_for_retry(delay):
+                            raise ACPAgentClosedError(
+                                "ACP agent was closed while waiting to retry a prompt"
+                            ) from e
                         self._cancel_inflight_tool_calls()
                         if self._stream is not None:
                             self._stream.new_attempt()
@@ -4568,8 +4810,13 @@ class ACPAgent(AgentBase):
         else:
             for event in reversed(list(state.events)):
                 if isinstance(event, MessageEvent) and event.source == "user":
+                    if event.id == state.agent_state.get(
+                        ACP_LAST_PROMPT_USER_MESSAGE_ID
+                    ):
+                        break
                     prompt_blocks = self._build_acp_prompt(event)
                     if prompt_blocks:
+                        prompt_message = event
                         conversation._signal_pickup([event.id])
                         break
         if prompt_blocks is None:
@@ -4594,12 +4841,14 @@ class ACPAgent(AgentBase):
                 self.acp_prompt_timeout,
                 len(prompt_blocks),
             )
-            portal = self._executor.portal
-
             response: PromptResponse | None = None
             max_retries = _ACP_PROMPT_MAX_RETRIES
             for attempt in range(max_retries + 1):
                 try:
+                    # Re-read per attempt, like step() does, so a teardown
+                    # between retries surfaces as a closed agent rather than
+                    # anyio's "portal is not running".
+                    portal = self._require_executor().portal
                     # Schedule the ACP prompt on the portal loop (where the
                     # connection lives); await the future back on the caller
                     # loop.  Shield the portal task from wait_for timeout so
@@ -4617,9 +4866,23 @@ class ACPAgent(AgentBase):
                         current_prompt_future
                     )
                     break
+                except ACPTransportClosedError as e:
+                    if self._closed:
+                        raise ACPAgentClosedError(
+                            "ACP agent was closed while a prompt was in flight"
+                        ) from e
+                    with state:
+                        self._defer_transport_recovery(
+                            state, prompt_message.id if prompt_message else None
+                        )
+                    raise
                 except TimeoutError:
                     raise
                 except _RETRIABLE_CONNECTION_ERRORS as e:
+                    if self._closed:
+                        raise ACPAgentClosedError(
+                            "ACP agent was closed while a prompt was in flight"
+                        ) from e
                     if attempt < max_retries:
                         delay = _ACP_PROMPT_RETRY_DELAYS[
                             min(attempt, len(_ACP_PROMPT_RETRY_DELAYS) - 1)
@@ -4632,7 +4895,10 @@ class ACPAgent(AgentBase):
                             delay,
                             e,
                         )
-                        await asyncio.sleep(delay)
+                        if await self._await_retry_delay(delay):
+                            raise ACPAgentClosedError(
+                                "ACP agent was closed while waiting to retry a prompt"
+                            ) from e
                         self._cancel_inflight_tool_calls()
                         if self._stream is not None:
                             self._stream.new_attempt()
@@ -4648,6 +4914,7 @@ class ACPAgent(AgentBase):
                     if (
                         e.code in _RETRIABLE_SERVER_ERROR_CODES
                         and attempt < max_retries
+                        and not self._closed
                     ):
                         delay = _ACP_PROMPT_RETRY_DELAYS[
                             min(attempt, len(_ACP_PROMPT_RETRY_DELAYS) - 1)
@@ -4661,7 +4928,10 @@ class ACPAgent(AgentBase):
                             e.code,
                             e,
                         )
-                        await asyncio.sleep(delay)
+                        if await self._await_retry_delay(delay):
+                            raise ACPAgentClosedError(
+                                "ACP agent was closed while waiting to retry a prompt"
+                            ) from e
                         self._cancel_inflight_tool_calls()
                         if self._stream is not None:
                             self._stream.new_attempt()
@@ -4914,9 +5184,22 @@ class ACPAgent(AgentBase):
         except ACPRequestError as e:
             # Server-internal failures (JSON-RPC -32603) are not the caller's
             # fault, and the prompt path already treats them as retriable. Let
-            # them propagate (-> 5xx) instead of mislabeling them as a 400.
+            # them propagate (-> 5xx) instead of mislabeling them as a 400 --
+            # unless the caller asked for a model the session does not list.
+            # claude-agent-acp passes such an id on to Claude Code and answers
+            # -32603 whenever Claude Code refuses it without a known error
+            # code, so for an unlisted id the -32603 is the refusal of the
+            # caller's choice, not a server fault.
             if e.code in _RETRIABLE_SERVER_ERROR_CODES:
-                raise
+                listed = self._listed_model_ids()
+                base_model, _ = _split_effort_suffix(self._agent_name, model)
+                if not listed or base_model in listed:
+                    raise
+                raise ValueError(
+                    f"ACP server rejected model {model!r}, which is not one of "
+                    f"the session's models ({', '.join(sorted(listed))}): "
+                    f"{_acp_error_detail(e)}"
+                ) from e
             # acp.exceptions.RequestError derives from Exception (not
             # RuntimeError); surface a true client/protocol rejection (invalid
             # model id, or method-not-found on a mis-detected server) as a
@@ -5038,7 +5321,7 @@ class ACPAgent(AgentBase):
             with self._file_credential_lock:
                 if self._closed and not self._file_credential_lifecycles:
                     return
-                self._closed = True
+                self._signal_closed()
             failures = self._shutdown_runtime(discard_bindings=True)
             if not self._has_runtime_resources():
                 self._unregister_atexit_cleanup()
@@ -5193,7 +5476,7 @@ class ACPAgent(AgentBase):
             with self._file_credential_lock:
                 self._file_credential_lifecycles = {}
                 self._file_credential_bindings = {}
-                self._closed = True
+                self._signal_closed()
 
     def __del__(self) -> None:
         try:
