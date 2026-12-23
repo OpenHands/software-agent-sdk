@@ -37,6 +37,7 @@ Routes: `POST /api/conversations/{conversation_id}/ask_agent`,
 - `F10.navigate-empty`: `{}` or `{"event_id": null}` selects the empty tree (`leaf_event_id` null, `head_is_empty` true on disk); the next appended event becomes a new root (`parent_id` `__root__`).
 - `F10.navigate-errors`: an unknown `event_id` is 404 `Unknown event_id: ...` and an unknown conversation 404, a missing body 422, a missing key 401; none of them moves HEAD.
 - `F10.navigate-final-response`: after navigating back before the agent's answer, `agent_final_response` reports the active branch (empty), not the abandoned answer.
+- `F10.navigate-resume-pending`: on a paused conversation, navigating back to a tool call (an `ActionEvent` whose result is on the abandoned branch) and then `POST /run` runs the call again, and the next model request carries that call (assistant `tool_calls`) together with its new result, never the result alone; a `finished` conversation does not resume on `/run`.
 - `F10.condense-llm`: on a finished DeepSeek conversation `POST /condense` answers 200 `{"success": true}` after recording one `CondensationRequest` and one `Condensation` with a summary, pushed live on the events socket; the status stays `finished`.
 - `F10.condense-no-condenser`: an agent without a request-handling condenser (condenser disabled, or `no_op`) gets an error naming the cause, and no `CondensationRequest` or other event is recorded.
 - `F10.condense-status`: that refusal is a client error (4xx), not a 500.
@@ -402,6 +403,44 @@ SIDE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key
   branch, not the abandoned answer (`OK`). The status stays `finished`, so
   `POST /run` right after such a navigate does nothing; send a new message to
   regenerate.
+- **Resume a tool call after navigating back (`F10.navigate-resume-pending`).**
+  `RC` runs on a stub whose first call asks for a `terminal` command and
+  whose second call hangs; interrupting it leaves it `paused` with the
+  command's observation recorded. HEAD then goes back to the
+  `ActionEvent`, so its result is on the abandoned branch, the stub is
+  rescripted to answer `QA_F10_RESUME_DONE`, and the conversation runs
+  again.
+
+  Needs: `tmux`
+  ```sh
+  RS=$(control-agent-server fixture llm-stub --name qa-f10-resume --step 'tool:terminal:{"command":"echo QA_F10_RESUMED"}' --step hang:300 --print-path)
+  RS_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$RS/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}"
+  RC=$(control-agent-server conversation start --body-json "{\"agent\": $RS_AGENT}" --no-autotitle --print-id)
+  control-agent-server conversation send "$RC" --text 'QA_F10 run the command'
+  control-agent-server sink read --name qa-f10-resume --expect-min 2 --wait 60
+  control-agent-server conversation events "$RC" --kinds ObservationEvent --contains QA_F10_RESUMED --expect-count 1
+  control-agent-server api POST "/api/conversations/$RC/interrupt" --expect 200 --quiet
+  control-agent-server conversation wait "$RC" --until paused --timeout 30
+  RA=$(control-agent-server api GET "/api/conversations/$RC/events/search" --query kind=$ACT --check items len-eq 1 --field items.0.id)
+  RCALL=$(control-agent-server api GET "/api/conversations/$RC/events/search" --query kind=$ACT --field items.0.tool_call_id)
+  control-agent-server api POST "/api/conversations/$RC/navigate" --json "{\"event_id\": \"$RA\"}" --expect 200 --quiet --check leaf_event_id eq "$RA" --save F10.navigate-resume-pending/navigate
+  control-agent-server fixture llm-stub --name qa-f10-resume --step reply:QA_F10_RESUME_DONE
+  control-agent-server api POST "/api/conversations/$RC/run" --expect 200 --check success eq true
+  control-agent-server conversation wait "$RC" --until finished --timeout 60
+  control-agent-server conversation events "$RC" --kinds ObservationEvent --contains QA_F10_RESUMED --expect-count 2 --save F10.navigate-resume-pending/observations
+  RREQ=$(control-agent-server sink read --name qa-f10-resume --expect-min 3 --save F10.navigate-resume-pending/requests | jq -r .saved)
+  jq -c --arg call "$RCALL" '.requests[-1].body.messages as $m | {calls: ([$m[] | select(.role == "assistant") | .tool_calls[]? | select(.id == $call)] | length),
+    results: ([$m[] | select(.role == "tool" and .tool_call_id == $call)] | length),
+    paired: ([range(1; $m | length) as $i | select($m[$i].role == "tool" and $m[$i].tool_call_id == $call and ([$m[$i - 1].tool_calls[]?.id] | index($call)) != null)] | length)}' "$RREQ" \
+    | control-agent-server assert --check calls eq 1 --check results eq 1 --check paired eq 1
+  ```
+  The command runs a second time (two `QA_F10_RESUMED` observations), the
+  conversation finishes, and the model request after the re-run carries
+  the assistant message with the call's `tool_calls` id immediately before
+  the tool message answering it: the active branch holds the call and its
+  new result, never an orphaned result. Only a paused (or idle)
+  conversation resumes this way: after navigating a `finished`
+  conversation back, `/run` does nothing (`F10.navigate-final-response`).
 - **Condense with DeepSeek (`F10.condense-llm`).** `A` uses the default
   `LLMSummarizingCondenser` on DeepSeek flash.
   ```sh

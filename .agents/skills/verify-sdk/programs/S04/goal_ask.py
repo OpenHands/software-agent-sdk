@@ -20,7 +20,8 @@ from sdk_verify import emit, make_llm, run_paths
 from openhands.sdk import Agent, Conversation, Tool
 from openhands.sdk.conversation.goal import GoalAsked, run_goal
 from openhands.sdk.event import MessageEvent
-from openhands.sdk.event.ask_user import find_pending_ask
+from openhands.sdk.event.user_input import find_pending_user_input
+from openhands.sdk.user_input import UserInputAnswer
 from openhands.tools.ask_user import AskUserTool
 
 
@@ -47,7 +48,7 @@ def conversation_for(llm):
 
 def pending(conversation):
     with conversation.state:
-        return find_pending_ask(conversation.state.active_branch())
+        return find_pending_user_input(conversation.state.active_branch())
 
 
 def user_messages(conversation, *, active: bool = False) -> list[dict]:
@@ -83,7 +84,7 @@ if MODE == "asked":
     first = run_goal(conversation, "Tidy the build machine.", judge, max_iterations=3)
     p = pending(conversation)
     out["first"] = outcome_of(first) | {
-        "ask_id_is_pending": p is not None and first.ask_id == p.ask_id,
+        "ask_id_is_pending": p is not None and first.ask_id == p.request_id,
         "agent_calls": agent_llm.call_count,
         "judge_calls": judge.call_count,
         "user_messages": user_messages(conversation),
@@ -95,7 +96,9 @@ if MODE == "asked":
         "judge_calls": judge.call_count,
         "user_messages": len(user_messages(conversation)),
     }
-    _, message = conversation.answer_ask(p.ask_id, 1)
+    _, message = conversation.answer_user_input(
+        p.request_id, UserInputAnswer(action="accept", content={"choice": "Keep them"})
+    )
     conversation.send_message(message)
     answered = run_goal(
         conversation, "Tidy the build machine.", judge, max_iterations=3

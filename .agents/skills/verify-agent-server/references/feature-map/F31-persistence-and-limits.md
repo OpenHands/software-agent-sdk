@@ -61,7 +61,7 @@ Routes: none
 - Persisted layout, read with `state ls|cat|grep`: per conversation
   `<conversations_path>/<id hex>/meta.json` (title, tags),
   `base_state.json` (execution status, agent, confirmation policy, security
-  analyzer, encrypted secret registry),
+  analyzer, encrypted secret registry, the latest `/goal` status as `goal`),
   `events/` and, while it is loaded, `owner_lease.json`
   (`owner_instance_id`, `generation`, `expires_at`, `owner_host`,
   `owner_pid`) guarded by `.owner_lease.lock`; under `OH_PERSISTENCE_DIR`
