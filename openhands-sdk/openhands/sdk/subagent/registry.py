@@ -154,8 +154,10 @@ def register_agent_if_absent(
 
 
 @lru_cache(maxsize=32)
-def _get_profile_store(profile_store_dir: str | None) -> LLMProfileStore:
-    return LLMProfileStore(profile_store_dir)
+def _get_profile_store(
+    profile_store_dir: str | None, cipher: "Cipher | None"
+) -> LLMProfileStore:
+    return LLMProfileStore(profile_store_dir, cipher=cipher)
 
 
 def agent_definition_to_factory(
@@ -220,7 +222,7 @@ def agent_definition_to_factory(
         # Load LLM profile if agent_def.model is different from
         # 'inherit' and empty string
         if agent_def.model and agent_def.model != "inherit":
-            store = _get_profile_store(agent_def.profile_store_dir)
+            store = _get_profile_store(agent_def.profile_store_dir, cipher)
             available_profiles = [name.removesuffix(".json") for name in store.list()]
             profile_name = agent_def.model.removesuffix(".json")
             if profile_name not in available_profiles:
@@ -229,7 +231,7 @@ def agent_definition_to_factory(
                     f"Available profiles: {available_profiles}"
                 )
 
-            llm = store.load(profile_name, cipher=cipher)
+            llm = store.load(profile_name)
 
         # the system prompt of the subagent is added as a suffix of the
         # main system prompt
@@ -256,14 +258,14 @@ def agent_definition_to_factory(
 
         # Sub-agents get a summarizing condenser by default (parity with the
         # top-level agent) so deep runs auto-compact instead of erroring on context
-        # overflow. The condenser LLM needs a distinct usage_id or its tokens get
-        # deduped out of conversation stats. A NoOpCondenser disables condensation.
+        # overflow. The condenser LLM needs a distinct usage_id or its tokens are
+        # reported together with the agent's. A NoOpCondenser disables condensation.
         if agent_def.condenser is not None:
             condenser = agent_def.condenser
             if isinstance(condenser, LLMSummarizingCondenser):
                 # Freshen per spawn: a distinct LLM with its own metrics (so
                 # sub-agents don't share/double-count condenser cost) and a
-                # usage_id distinct from the agent's, else its tokens get deduped.
+                # usage_id distinct from the agent's, so its tokens show apart.
                 cond_llm = condenser.llm
                 usage_id = (
                     cond_llm.usage_id

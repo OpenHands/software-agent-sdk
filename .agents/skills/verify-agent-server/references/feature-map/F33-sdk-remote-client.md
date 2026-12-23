@@ -15,7 +15,7 @@ runs a real SDK program through
 API afterwards, so an SDK that reports success while the server disagrees
 fails here.
 
-Source: `openhands-sdk/openhands/sdk/conversation/impl/remote_conversation.py`, `openhands-sdk/openhands/sdk/workspace/remote/`, `openhands-sdk/openhands/sdk/conversation/conversation.py`, `openhands-sdk/openhands/sdk/workspace/workspace.py`, `openhands-sdk/openhands/sdk/workspace/models.py`, `openhands-sdk/openhands/sdk/tool/client_tool.py`, `openhands-sdk/openhands/sdk/tool/registry.py`, `openhands-sdk/openhands/sdk/llm/utils/telemetry.py`
+Source: `openhands-sdk/openhands/sdk/conversation/impl/remote_conversation.py`, `openhands-sdk/openhands/sdk/workspace/remote/`, `openhands-sdk/openhands/sdk/conversation/conversation.py`, `openhands-sdk/openhands/sdk/workspace/workspace.py`, `openhands-sdk/openhands/sdk/workspace/__init__.py`, `openhands-sdk/openhands/sdk/workspace/models.py`, `openhands-sdk/openhands/sdk/tool/client_tool.py`, `openhands-sdk/openhands/sdk/tool/registry.py`, `openhands-sdk/openhands/sdk/llm/utils/telemetry.py`
 
 Needs: `llm`, `tmux`, `git`
 
@@ -23,7 +23,7 @@ Routes: none
 
 ## Sub-features
 
-- `F33.workspace-exec`: `Workspace(host=...)` returns a `RemoteWorkspace` whose `execute_command` returns the command's exit code, stdout and stderr, runs in the given `cwd`, gives up after `timeout` with exit `-1` and `timeout_occurred`; `alive` and `get_server_info()` match the server.
+- `F33.workspace-exec`: `Workspace(host=...)` returns a `RemoteWorkspace` (its `working_dir` given as a `str` or a `pathlib.Path`, stored as a string) whose `execute_command` returns the command's exit code, stdout and stderr, runs in the given `cwd`, gives up after `timeout` with exit `-1` and `timeout_occurred`; `alive` and `get_server_info()` match the server.
 - `F33.workspace-bad-key`: with a wrong `api_key`, `execute_command` and `file_upload` report a 401 failure instead of raising, creating a conversation raises a 401 `HTTPStatusError`, and the server records no command, file or conversation.
 - `F33.workspace-background`: `start_command` returns a command id at once, `get_command_output` shows no exit code while it runs, `stop_command` ends it (no later output), and stopping an unknown id is a no-op.
 - `F33.workspace-files`: `file_upload` (from a path or from bytes) and `file_download` round-trip a binary file byte for byte; a missing remote file or a relative destination reports `success: false` with the server's 404 or 400 and leaves no local file.
@@ -40,18 +40,21 @@ Routes: none
 - `F33.conversation-stats`: `conversation_stats` and `state.execution_status` read back the server's numbers (accumulated cost and prompt tokens of the agent's LLM).
 - `F33.conversation-stop-hook`: with a `Stop` hook that refuses the first stop (exit 2), a blocking `run()` returns only after the extra agent turn the hook forced: the server is `finished` when `run()` returns, and `state.events` already holds both stop `HookExecutionEvent`s (blocked, then allowed) and the hook's feedback, matching the server kind by kind.
 - `F33.client-tools`: `Conversation(client_tools=[ClientToolSpec(...)])` delivers the model's call to the callbacks as a typed `ClientAction_<name>` `ActionEvent`, the server acknowledges it with a `ClientToolObservation` and finishes, and a second program that attaches without `client_tools` replays those events.
+- `F33.agent-schema-metadata`: a `RemoteConversation` whose `Agent` sets `include_security_risk_prediction=False` and `include_action_summary=False` keeps both flags on the server, and the server's model requests then carry no `security_risk` or `summary` parameter in the tool schemas (built-in and client tools) and no risk-assessment section in the system prompt, while a default agent's requests carry all three.
 - `F33.conversation-streaming`: with a `stream=True` agent LLM, callbacks receive the run's `StreamingDeltaEvent` frames live and the server stores none of them.
 - `F33.conversation-token-callbacks`: `Conversation(token_callbacks=[...])` on a remote workspace calls the token callbacks with the run's streamed deltas.
 - `F33.conversation-streaming-state`: streamed deltas stay out of `state.events`, which keeps matching the server's stored events.
-- `F33.completion-logs`: an agent LLM with `log_completions=True` gets one log file per model call in its `log_completions_folder`, written by the client from the `LLMCompletionLogEvent`s the server streams and stores (the server writes no file).
+- `F33.completion-logs`: an agent LLM with `log_completions_to_file=True` gets one log file per model call in its `log_completions_folder`, written by the client from the `LLMCompletionLogEvent`s the server streams and stores (the server writes no file).
 - `F33.conversation-attach`: a second program reattaches by id with `RemoteConversation.attach()` or `Conversation(conversation_id=...)` and replays the same history without creating anything; `attach()` on an unknown id raises 404 while `Conversation(conversation_id=<new id>)` creates that id.
 - `F33.conversation-attach-large`: attaching to a conversation with more than 100 stored events pages through the whole history: `state.events` holds the server's events in the server's order (plus the one unpersisted socket snapshot), and the first reads of `state.confirmation_policy`, `state.security_analyzer`, `state.hook_config` and `state.agent` equal the server's.
 - `F33.conversation-state-reread`: reading `state.confirmation_policy`, `state.security_analyzer`, `state.agent` and `is_confirmation_mode_active` a second time gives the same answer as the first.
-- `F33.conversation-ask-title`: `ask_agent()` answers without adding events, `generate_title()` returns a title within `max_length` without adding events, and `set_title()` changes the server's title.
+- `F33.conversation-ask-title`: `ask_agent()` answers and `generate_title()` returns a title within `max_length` without adding any event but `stats` state updates (the ask's usage is reported under `ask-agent-llm`), and `set_title()` changes the server's title.
 - `F33.conversation-fork`: `fork(title=..., tags=...)` returns a `RemoteConversation` for a new server conversation with the same history, the title and the tags; `fork(agent=...)` is refused client-side.
 - `F33.conversation-fork-branch`: `fork(from_event_id=..., reset_metrics=False)` returns a fork whose history ends at that event (its HEAD) with the source's stats, and `navigate_to(None)` and `navigate_to(event_id)` move the fork's HEAD without changing its events.
+- `F33.http-error-reason`: an HTTP error a `RemoteConversation` call raises stays an `httpx.HTTPStatusError` (with `.response`) and names the server's reason in `str(exc)`: the `detail` of a 404 from `fork(from_event_id=<unknown>)` and of a 422 from `set_title("")`. Known bug #7479: the message has only the status and URL.
 - `F33.conversation-plugins-tag`: `Conversation(plugins=[PluginSource(...)])` with inline URL credentials stores the `plugins` tag with the credentials masked, and the token reaches no server state.
-- `F33.conversation-confirmation`: `set_confirmation_policy(AlwaysConfirm())` makes `run()` return at `waiting_for_confirmation`; `reject_pending_actions()` records a `UserRejectObservation`, never runs the action and leaves the conversation `idle`.
+- `F33.conversation-confirmation`: `set_confirmation_policy(AlwaysConfirm())` makes `run()` return at `waiting_for_confirmation`; `reject_pending_actions()` records a `UserRejectObservation` and a `rejected` `ConfirmationDecisionEvent` naming the action, never runs the action and leaves the conversation `idle`.
+- `F33.conversation-confirm-decisions`: through `RemoteConversation`, `respond_to_confirmation(True)` records one `approved` `ConfirmationDecisionEvent` naming exactly the waiting calls, runs them and returns at `finished` with the event already in `state.events`; `respond_to_confirmation(False, reason)` records one `rejected` decision ahead of a `UserRejectObservation` per call with the reason; answers with nothing pending, an approval by plain `run()` and an ordinary run record none; `RemoteConversation.attach` reloads both decisions unchanged. The model never receives the decision. Same promise: `S13.confirm-decision-approve`, `S13.confirm-decision-reject`, `S13.confirm-decision-none`, `S13.confirm-decision-reload` (except that `RemoteConversation.reject_pending_actions` records a rejection, which `LocalConversation`'s does not).
 - `F33.conversation-pause`: `pause()` from another thread during a blocking `run()` lets the tool step in flight finish, makes `run()` return with `paused` and a `PauseEvent`, and a later `run()` resumes to `finished`.
 - `F33.conversation-interrupt`: `interrupt()` from another thread while a blocking `run()` waits on a model call makes `run()` return at once without raising, at `paused` with one `InterruptEvent` and no `PauseEvent`, and a later `run()` reaches `finished`.
 - `F33.conversation-run-timeout`: `run(timeout=...)` raises `ConversationRunError` wrapping a `TimeoutError` on time while the server keeps running, and a second `run()` joins the run in flight (the server's 409 is not an error) and returns at `finished`.
@@ -62,6 +65,8 @@ Routes: none
 - `F33.ws-unavailable`: when the events socket cannot connect, `Conversation(...)` raises `WebSocketConnectionError` after `OPENHANDS_REMOTE_WS_READY_TIMEOUT` seconds (the conversation it created stays on the server); with `OPENHANDS_REMOTE_WS_READY_REQUIRED=false` it continues, and `run()` returns at `finished` through the REST fallback about 30 s after the server finished, with `state.events` matching the server.
 - `F33.conversation-reconnect`: a live `RemoteConversation` survives a server restart: its events socket reconnects, a new message runs to `finished`, and `state.events` again matches the server.
 - `F33.conversation-reconnect-callbacks`: an event the server records while a live `RemoteConversation`'s events socket is down reaches its callbacks once the socket is back, not only `state.events`.
+- `F33.credential-provider`: a `RemoteWorkspace(api_key_provider=...)` and the `RemoteConversation` built on it ask the provider for the credential on every request and every events-socket (re)connect, ahead of any static `api_key`: after `restart --rotate-key` the same objects keep running commands, reconnect their events socket and deliver messages once the provider returns the new key, while a workspace holding the old key statically gets 401; a provider that raises makes the call raise `CredentialProviderError` without sending it. Same promise: `S18.credential-provider`.
+- `F33.credential-provider-bearer`: with `auth_scheme="bearer"`, a provider minting short-lived JWTs keeps a workspace and its `RemoteConversation` working on a server that accepts only JWTs, past the first token's expiry: requests carry `Authorization: Bearer` with a fresh token, and the events socket authenticates (and re-authenticates after a dropped connection) with the first frame's `token`, while the expired token alone gets 401. Same promise: `S18.credential-provider`.
 - `F33.conversation-restart`: after a restart a new program reattaches to a finished conversation, sees the same history, and continues it to `finished`.
 - `F33.custom-tool-module`: a tool registered in the client process is sent as `tool_module_qualnames`, imported by a server started with `OH_EXTRA_PYTHON_PATH`, and runs on the server when the agent calls it; a client-registered module the server cannot import is only a logged warning; reattaching from a process without the module raises `ImportError` naming the tool.
 - `F33.custom-tool-module-unimportable`: a conversation whose agent names a tool from a module the server cannot import is rejected at create with a 422 naming the tool and the module, never a 500 on a later message.
@@ -77,6 +82,15 @@ Routes: none
   `runtime_conversation_id` the conversation-scoped variants plus
   `get_runtime_session_key` and `release_runtime`. `AsyncRemoteWorkspace`
   mirrors the command, file, git and server-info methods with `await`.
+  Credentials: `api_key` (static, sent as `X-Session-API-Key`), or
+  `api_key_provider` (a callable returning the credential to present now,
+  called per request and per socket connect, ahead of `api_key`) with
+  `auth_scheme` `"session_api_key"` (default) or `"bearer"`
+  (`Authorization: Bearer`, first-frame `token` on the socket); a failing
+  provider raises `CredentialProviderError` (`AuthScheme`,
+  `CredentialProvider` and `CredentialProviderError` are exported from
+  `openhands.sdk.workspace`; `F33.credential-provider`,
+  `F33.credential-provider-bearer`).
 - SDK conversation: `Conversation(agent=..., workspace=<RemoteWorkspace>, ...)`
   (factory; `delete_on_close` defaults to `True`) or `RemoteConversation(...)`
   (`delete_on_close` defaults to `False`), `RemoteConversation.create(workspace,
@@ -86,13 +100,13 @@ Routes: none
   `tags`, `max_iteration_per_run`; then `send_message`,
   `run(blocking=..., timeout=...)`, `pause`, `interrupt`,
   `set_confirmation_policy`, `set_security_analyzer`,
-  `reject_pending_actions`, `update_secrets`, `ask_agent`, `generate_title`,
+  `respond_to_confirmation`, `reject_pending_actions`, `update_secrets`, `ask_agent`, `generate_title`,
   `set_title`, `fork(title, tags, from_event_id, reset_metrics)`,
   `navigate_to`, `close`, and the read side `state` (`execution_status`,
   `events`, `confirmation_policy`, `security_analyzer`, `hook_config`,
   `agent`, `refresh_from_server()`) and `conversation_stats`. Agent-side
   options that change what the client sees: an LLM with `stream=True`
-  (`StreamingDeltaEvent` frames) or `log_completions=True` (completion log
+  (`StreamingDeltaEvent` frames) or `log_completions_to_file=True` (completion log
   files written by the client), and tools registered in the client process
   (sent as `tool_module_qualnames`). Not driven here: `condense` and
   `load_plugin`, one-call wrappers over routes F10 and F09 drive.
@@ -132,7 +146,7 @@ Preconditions:
   counts events by class without `ConversationStateUpdateEvent`, and
   `emit(name, ...)` prints one JSON line and keeps it as `$F33/<name>.json`
   for the shell checks. `Proxy()` is a loopback TCP forwarder to the run's
-  server for the socket-outage bullets: REST passes through, `block_ws`
+  server (or `upstream=` another one) for the socket-outage bullets: REST passes through, `block_ws`
   refuses event-socket upgrades with 403 (counted in `refused`), and
   `drop_sockets()` aborts the open event sockets as a network failure would.
   Each probe asserts with `assert`, so a failure exits non-zero and fails the
@@ -210,9 +224,9 @@ Preconditions:
   class Proxy:
       """Loopback TCP forwarder to the server that can refuse and drop event sockets."""
 
-      def __init__(self, block_ws=False):
+      def __init__(self, block_ws=False, upstream=URL):
           self.block_ws, self.refused, self.sockets = block_ws, 0, set()
-          self.upstream = urlparse(URL)
+          self.upstream = urlparse(upstream)
           self.loop = asyncio.new_event_loop()
           started = threading.Event()
 
@@ -289,12 +303,16 @@ Preconditions:
   control-agent-server exec --env PYTHONPATH="$F33" --save F33.workspace-exec/probe -- .venv/bin/python - <<'PY'
   import os
   import time
+  from pathlib import Path
   import f33
   from openhands.sdk.workspace import RemoteWorkspace, Workspace
 
   os.makedirs(os.path.join(f33.DIR, "exec"), exist_ok=True)
-  ws = Workspace(host=f33.URL, api_key=f33.KEY, working_dir=os.path.join(f33.DIR, "exec"))
+  ws = Workspace(host=f33.URL, api_key=f33.KEY, working_dir=Path(f33.DIR, "exec"))
   assert isinstance(ws, RemoteWorkspace), type(ws)
+  assert ws.working_dir == os.path.join(f33.DIR, "exec") and type(ws.working_dir) is str, repr(ws.working_dir)
+  direct = RemoteWorkspace(host=f33.URL, api_key=f33.KEY, working_dir=Path(f33.DIR, "exec"))
+  assert direct.working_dir == ws.working_dir and type(direct.working_dir) is str, repr(direct.working_dir)
   assert ws.alive and not RemoteWorkspace(host="http://127.0.0.1:9", working_dir="/tmp").alive
   r = ws.execute_command("echo qa-f33-out; echo qa-f33-err >&2; exit 3", cwd=ws.working_dir)
   assert (r.exit_code, r.stdout, r.stderr, r.timeout_occurred) == (3, "qa-f33-out\n", "qa-f33-err\n", False), r
@@ -313,8 +331,9 @@ Preconditions:
     --check items.2.exit_code eq 3 --check items.2.stderr contains qa-f33-err --check items.1.exit_code eq 0 \
     --check items.0.exit_code eq -1 --until-ok 15 --save F33.workspace-exec/server-outputs
   ```
-  The probe passes; the server's newest three commands are the SDK's, with
-  the `cwd` and `timeout` it sent, and their outputs carry exit codes `3`,
+  The probe passes (a `pathlib.Path` `working_dir`, through the factory and
+  `RemoteWorkspace` itself, is stored as the same string); the server's
+  newest three commands are the SDK's, with the `cwd` and `timeout` it sent, and their outputs carry exit codes `3`,
   `0` and `-1` (the server stopped `sleep 20` after 2 s too).
 - **Wrong session key (`F33.workspace-bad-key`).** The run's key works (the
   bullet above); a wrong one must change nothing.
@@ -911,6 +930,69 @@ Preconditions:
   the run finishes. A fresh process that never declared the tool replays the
   same action, typed, through both attach paths (the SDK registers the specs
   the server persisted before syncing events).
+- **Tool-schema metadata opt-out (`F33.agent-schema-metadata`).** Two
+  conversations, each with the same client tool, on two `llm-stub`
+  providers that answer `finish` at once: one agent with the defaults, one
+  with `Agent(include_security_risk_prediction=False, include_action_summary=False)`.
+  The stubs' request logs show the tool schemas and system prompt the server
+  sent to the model.
+  ```sh
+  META_ON=$(control-agent-server fixture llm-stub --name qa-f33-meta-on --step 'tool:finish:{"message":"qa-f33 meta on"}' --print-path)
+  META_OFF=$(control-agent-server fixture llm-stub --name qa-f33-meta-off --step 'tool:finish:{"message":"qa-f33 meta off"}' --print-path)
+  control-agent-server exec --env PYTHONPATH="$F33" --env META_ON="$META_ON" --env META_OFF="$META_OFF" \
+    --save F33.agent-schema-metadata/probe -- .venv/bin/python - <<'PY'
+  import os
+  import f33
+  from pydantic import SecretStr
+  from openhands.sdk import LLM, Agent, Conversation, Tool
+  from openhands.sdk.tool.client_tool import ClientToolSpec
+  from openhands.tools.terminal import TerminalTool
+
+  spec = ClientToolSpec(name="qa_f33_meta", description="Show a notification (qa-f33 meta client tool).",
+                        parameters={"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]})
+
+  def drive(name, stub, **flags):
+      llm = LLM(usage_id="qa-f33", model="openai/qa-stub", base_url=os.environ[stub] + "/v1",
+                api_key=SecretStr("qa-stub"), num_retries=0)
+      agent = Agent(llm=llm, tools=[Tool(name=TerminalTool.name)], **flags)
+      conv = Conversation(agent=agent, workspace=f33.workspace(name), visualizer=None, delete_on_close=False,
+                          client_tools=[spec])
+      conv.set_title(name)
+      conv.send_message("qa-f33 meta: call finish")
+      conv.run(timeout=120)
+      assert conv.state.execution_status.value == "finished", conv.state.execution_status
+      seen = conv.state.agent
+      return str(conv.id), seen.include_security_risk_prediction, seen.include_action_summary
+
+  on = drive("meta-on", "META_ON")
+  off = drive("meta-off", "META_OFF", include_security_risk_prediction=False, include_action_summary=False)
+  assert on[1:] == (True, True) and off[1:] == (False, False), (on, off)
+  f33.emit("meta", on=on[0], off=off[0])
+  PY
+  ON=$(jq -r .on "$F33/meta.json")
+  OFF=$(jq -r .off "$F33/meta.json")
+  control-agent-server api GET "/api/conversations/$OFF" --max-chars 300 --check agent.include_security_risk_prediction eq false \
+    --check agent.include_action_summary eq false --save F33.agent-schema-metadata/off
+  control-agent-server api GET "/api/conversations/$ON" --max-chars 300 --check agent.include_security_risk_prediction eq true \
+    --check agent.include_action_summary eq true --save F33.agent-schema-metadata/on
+  SCHEMA='[.body.tools[] | select(.function.name == "terminal") | .function.parameters.properties | has("security_risk"), has("summary")]
+    + [.body.tools[] | select(.function.name == "qa_f33_meta") | .function.parameters.properties | has("message"), has("summary")]
+    + [.body.messages[0].content | tostring | contains("<SECURITY_RISK_ASSESSMENT>")]'
+  test "$(head -n 1 "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f33-meta-on.jsonl" | jq -c "$SCHEMA")" = '[true,true,true,true,true]'
+  test "$(head -n 1 "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f33-meta-off.jsonl" | jq -c "$SCHEMA")" = '[false,false,true,false,false]'
+  control-agent-server conversation events "$ON" --kinds SystemPromptEvent --contains SECURITY_RISK_ASSESSMENT --expect-count 1
+  control-agent-server conversation events "$OFF" --kinds SystemPromptEvent --contains SECURITY_RISK_ASSESSMENT --expect-count 0
+  control-agent-server conversation events "$OFF" --kinds SystemPromptEvent --expect-count 1
+  ```
+  Both runs finish and `state.agent` (and the server's `GET`) keep the
+  flags. The default agent's first model request gives `terminal` the
+  `security_risk` and `summary` parameters, the client tool `summary` beside
+  its own `message`, and carries the `<SECURITY_RISK_ASSESSMENT>`
+  system-prompt section; the opted-out agent's request has neither
+  parameter on `terminal`, only `message` on the client tool and no such
+  section, and its stored
+  `SystemPromptEvent` has none either. `F08.schema-opt-out` drives the
+  same flags through REST.
 - **Streamed tokens (`F33.conversation-streaming`).** An agent LLM with
   `stream=True`, a token callback, and an event callback that keeps
   `StreamingDeltaEvent` frames. The token and `state.events` outcomes are
@@ -969,7 +1051,7 @@ Preconditions:
   The stored kinds agree, and `state.events` holds no `StreamingDeltaEvent`
   although the callback saw one per delta.
 - **Completion logs on the client (`F33.completion-logs`).** An agent LLM
-  with `log_completions=True` and a relative `log_completions_folder`. The
+  with `log_completions_to_file=True` and a relative `log_completions_folder`. The
   server replaces file logging with `LLMCompletionLogEvent`s; the client
   writes them under its own working directory, and the server's working
   directory (`<run>/server`) would show any file the server wrote itself.
@@ -982,7 +1064,7 @@ Preconditions:
   from openhands.sdk.event import LLMCompletionLogEvent
 
   seen = []
-  conv = Conversation(agent=f33.agent(log_completions=True, log_completions_folder="qa-f33-logs"), workspace=f33.workspace("logs"),
+  conv = Conversation(agent=f33.agent(log_completions_to_file=True, log_completions_folder="qa-f33-logs"), workspace=f33.workspace("logs"),
                       visualizer=None, delete_on_close=False, callbacks=[lambda e: isinstance(e, LLMCompletionLogEvent) and seen.append(e)])
   conv.set_title("qa-f33 logs")
   conv.send_message("Reply with one word: ready")
@@ -1165,7 +1247,9 @@ Preconditions:
 
   Requires: `F33.conversation-run`
   ```sh
+  STATE=openhands.sdk.event.conversation_state.ConversationStateUpdateEvent
   E0=$(control-agent-server api GET "/api/conversations/$CID/events/count" --field .)
+  S0=$(control-agent-server api GET "/api/conversations/$CID/events/count" --query kind=$STATE --field .)
   control-agent-server exec --env PYTHONPATH="$F33" --env CID="$CID" --save F33.conversation-ask-title/probe -- .venv/bin/python - <<'PY'
   import os
   import uuid
@@ -1182,12 +1266,21 @@ Preconditions:
   f33.emit("ask", answer=answer[:80], title=title)
   conv.close()
   PY
-  control-agent-server api GET "/api/conversations/$CID/events/count" --check . eq "$E0"
+  E1=$(control-agent-server api GET "/api/conversations/$CID/events/count" --field .)
+  S1=$(control-agent-server api GET "/api/conversations/$CID/events/count" --query kind=$STATE --field .)
+  test "$S1" -gt "$S0"
+  test "$((E1 - S1))" -eq "$((E0 - S0))"
+  control-agent-server api GET "/api/conversations/$CID/events/search" --query kind=$STATE --query sort_order=TIMESTAMP_DESC --query limit=1 --quiet \
+    --check items.0.key eq stats --check items.0.value.usage_to_metrics.ask-agent-llm.accumulated_token_usage.completion_tokens ge 1 \
+    --save F33.conversation-ask-title/stats-event
   control-agent-server api GET "/api/conversations/$CID" --check title eq 'qa-f33 title' --check execution_status eq finished \
     --save F33.conversation-ask-title/get
   ```
-  The answer and the generated title are non-empty; the event count is
-  unchanged and the server's title is the one set.
+  The answer and the generated title are non-empty. The only events added
+  are `ConversationStateUpdateEvent`s (the count of every other kind is
+  unchanged), and the newest one is a `stats` update whose
+  `usage_to_metrics` has an `ask-agent-llm` entry with the ask's tokens.
+  The server's title is the one set.
 - **Fork (`F33.conversation-fork`).**
 
   Requires: `F33.conversation-run`
@@ -1272,6 +1365,43 @@ Preconditions:
   `navigate_to(<message id>)` restores it (the SDK refreshes the cached
   state, since `leaf_event_id` is not pushed on the socket). The source is
   unchanged.
+- **Server reason in HTTP errors (`F33.http-error-reason`), known bug #7479.**
+  Two calls the server refuses with a reason in the body: a fork from an
+  event id the conversation does not have (404) and an empty title (422).
+  The probe catches each as `httpx.HTTPStatusError` and records the status,
+  the body and `str(exc)`, which is what callers log or report. No model
+  call.
+  ```sh
+  control-agent-server exec --env PYTHONPATH="$F33" --save F33.http-error-reason/probe -- .venv/bin/python - <<'PY'
+  import httpx
+  import f33
+  from openhands.sdk import Conversation
+
+  conv = Conversation(agent=f33.agent(), workspace=f33.workspace("reason"), visualizer=None, delete_on_close=False)
+  seen = {}
+  for name, call in (("fork", lambda: conv.fork(from_event_id="qa-f33-no-such-event")), ("title", lambda: conv.set_title(""))):
+      try:
+          call()
+          seen[name] = None
+      except httpx.HTTPStatusError as e:
+          seen[name] = {"status": e.response.status_code, "body": e.response.json(), "message": str(e)}
+  f33.emit("reason", cid=str(conv.id), **seen)
+  conv.close()
+  PY
+  control-agent-server assert --json "$F33/reason.json" --check fork.status eq 404 --check fork.body.detail eq 'Unknown from_event_id: qa-f33-no-such-event' \
+    --check title.status eq 422 --check title.body.detail.0.msg contains 'at least 1 character'
+  control-agent-server assert --json "$F33/reason.json" --check fork.message contains 'Unknown from_event_id: qa-f33-no-such-event' \
+    --check title.message contains 'at least 1 character'  # bug: value.fork.message contains '404 Not Found' && checks.0.actual not-contains 'Unknown from_event_id' && checks.1.actual not-contains 'at least 1 character'
+  ```
+  The server answers 404 `{"detail": "Unknown from_event_id:
+  qa-f33-no-such-event"}` and a 422 whose `detail` says the title needs at
+  least one character (positive control), and the SDK raises
+  `httpx.HTTPStatusError` for both. Expected: `str(exc)` carries that
+  reason. Known bug #7479 (reproduced 2026-12-12 at `e23ef9f`):
+  `_send_request` logs the body and re-raises httpx's own error, so
+  `str(exc)` is only `Client error '404 Not Found' for url '.../fork'` (and
+  the same for the 422), and the reason is visible only in the client log
+  or on `exc.response`.
 - **Plugin source with inline credentials (`F33.conversation-plugins-tag`).**
   The plugin is lazy-loaded on the first run, so a conversation that never
   runs shows only what the create stored. No network.
@@ -1329,11 +1459,74 @@ Preconditions:
   control-agent-server conversation events "$CONF" --kinds UserRejectObservation --contains 'qa-f33 rejected' --expect-count 1 \
     --save F33.conversation-confirmation/reject
   control-agent-server conversation events "$CONF" --kinds ObservationEvent --expect-count 0
+  control-agent-server conversation events "$CONF" --kinds ConfirmationDecisionEvent --contains '"rejected"' --expect-count 1 \
+    --save F33.conversation-confirmation/decision
   test ! -e "$F33/confirm/qa-f33-confirm.txt"
   ```
   `run()` returns at `waiting_for_confirmation` with the action pending; the
-  rejection is recorded with its reason, nothing executed, and the
+  rejection is recorded with its reason and as one `rejected`
+  `ConfirmationDecisionEvent` (the SDK's `reject_pending_actions` posts
+  to the server's `respond_to_confirmation` route), nothing executed, and the
   conversation is `idle`.
+- **Recorded confirmation decisions (`F33.conversation-confirm-decisions`).**
+  The verify-sdk program `S13/confirmation_decisions.py` in `remote` mode
+  drives the scenarios of `S13.confirm-decision-*` through
+  `RemoteConversation` on this server, one `llm-stub` per scenario with the
+  same steps as its local script: two parallel calls approved with
+  `respond_to_confirmation(True)` (then an accept and a reject with nothing
+  pending), two calls rejected with a reason (then a second reject and
+  `run()`), an ordinary run, an approval by plain `run()`,
+  `reject_pending_actions`, and `attach` to the first two.
+  ```sh
+  DFIN='tool:finish:{"message":"qa-f33 decisions"}'
+  D1=$(control-agent-server fixture llm-stub --name qa-f33-dec-approve --print-path \
+    --step 'tools:[{"tool":"terminal","args":{"command":"echo a > a.txt"}},{"tool":"terminal","args":{"command":"echo b > b.txt"}}]' --step "$DFIN")
+  D2=$(control-agent-server fixture llm-stub --name qa-f33-dec-reject --print-path \
+    --step 'tools:[{"tool":"terminal","args":{"command":"rm -rf victim"}},{"tool":"terminal","args":{"command":"echo r > r.txt"}}]' --step "$DFIN")
+  D3=$(control-agent-server fixture llm-stub --name qa-f33-dec-plain --print-path \
+    --step 'tool:terminal:{"command":"echo plain > plain.txt"}' --step "$DFIN")
+  D4=$(control-agent-server fixture llm-stub --name qa-f33-dec-run --print-path \
+    --step 'tool:terminal:{"command":"echo ran > ran.txt"}' --step "$DFIN")
+  D5=$(control-agent-server fixture llm-stub --name qa-f33-dec-rp --print-path \
+    --step 'tool:terminal:{"command":"echo rp > rp.txt"}' --step "$DFIN")
+  control-agent-server exec --timeout 600 --tail-chars 30000 --env OPENHANDS_SUPPRESS_BANNER=1 --env QA_DECISIONS_DIR="$F33/decisions" \
+    --env PYTHONPATH=.agents/skills/verify-sdk/programs --save F33.conversation-confirm-decisions/program \
+    -- .venv/bin/python .agents/skills/verify-sdk/programs/S13/confirmation_decisions.py remote "$D1" "$D2" "$D3" "$D4" "$D5" \
+    | jq -r .stdout_tail | grep '^{"ok"' | tail -n 1 > "$F33/decisions.json"
+  control-agent-server assert --json "$F33/decisions.json" \
+    --check approve.status_waiting eq waiting_for_confirmation --check approve.pending eq 2 \
+    --check approve.decisions len-eq 1 --check approve.decisions.0.decision eq approved --check approve.decisions.0.source eq user \
+    --check approve.decisions.0.covers_pending eq true --check approve.decision_before_observations eq true \
+    --check approve.ran eq true --check approve.files len-eq 2 --check approve.status eq finished \
+    --check approve.nothing_pending_new_decisions eq 0 --check approve.nothing_pending_rejections eq 0 \
+    --check reject.status eq idle --check reject.decisions len-eq 1 --check reject.decisions.0.decision eq rejected \
+    --check reject.decisions.0.covers_pending eq true --check reject.decision_before_rejections eq true \
+    --check reject.rejections len-eq 2 --check reject.rejections.0.reason eq "QA_S13 not safe" \
+    --check reject.rejections_cover_pending eq true --check reject.duplicate_new_decisions eq 0 \
+    --check reject.duplicate_new_rejections eq 0 --check reject.final eq finished --check reject.victim_kept eq true \
+    --check none.plain.status eq finished --check none.plain.decisions eq 0 --check none.run_approve.ran eq true \
+    --check none.run_approve.decisions eq 0 --check none.reject_pending.status eq idle \
+    --check none.reject_pending.decisions len-eq 1 --check none.reject_pending.decisions.0.decision eq rejected \
+    --check none.reject_pending.decisions.0.covers_pending eq true --check none.reject_pending.ran eq false \
+    --check reload.approve.same eq true --check reload.reject.same eq true
+  DA=$(jq -r .approve.cid "$F33/decisions.json")
+  DR=$(jq -r .reject.cid "$F33/decisions.json")
+  control-agent-server api GET "/api/conversations/$DA/events/search" --query kind=ConfirmationDecisionEvent \
+    --check items len-eq 1 --check items.0.decision eq approved --check items.0.action_ids len-eq 2 \
+    --save F33.conversation-confirm-decisions/approved
+  control-agent-server api GET "/api/conversations/$DR/events/search" --query kind=ConfirmationDecisionEvent \
+    --check items len-eq 1 --check items.0.decision eq rejected --check items.0.action_ids len-eq 2 \
+    --save F33.conversation-confirm-decisions/rejected
+  tail -n 1 "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f33-dec-approve.jsonl" \
+    | jq -c '{roles: [.body.messages[].role]}' | control-agent-server assert --check roles len-eq 5 --check roles.4 eq tool
+  ```
+  Every field matches the local run of `S13.confirm-decision-*` except
+  `reject_pending_actions`, which here records one `rejected` decision
+  covering the waiting call (it is a `respond_to_confirmation` request to
+  the server). The server's own history holds the same approval and
+  rejection, each naming both calls, and the approve stub's second request
+  (`system`, `user`, `assistant`, `tool`, `tool`) carries nothing for the
+  decision.
 - **Pause a blocking run (`F33.conversation-pause`).** `run()` blocks in a
   thread; the main thread pauses once the agent's first action arrives.
   ```sh
@@ -1801,6 +1994,207 @@ Preconditions:
   socket was back (`callback_got_message` is `true`). A server restart opens
   the same gap, and `F33.conversation-reconnect`'s client fills it the same
   way.
+- **A refreshable credential across a key rotation (`F33.credential-provider`).**
+  The program's token source is the run's current session key, read from
+  the file `restart --rotate-key` rewrites (`private/session_api_key`, as a
+  secrets manager or a token cache would hold it), so the provider returns
+  the old key before the rotation and the new one after it. The workspace
+  is built with a wrong static `api_key` beside the provider; a second
+  workspace holds the original key statically (the control). The probe runs
+  in the background, signals `cred-ready`, and continues once the shell has
+  rotated the key and created `cred-go`. No model call.
+  ```sh
+  rm -f "$F33/cred-ready" "$F33/cred-go"
+  control-agent-server exec --env PYTHONPATH="$F33" --env QA_F33_KEYFILE="$AGENT_SERVER_VERIFY_RUN/private/session_api_key" \
+    --save F33.credential-provider/probe -- .venv/bin/python - > "$F33/cred-exec.json" <<'PY' &
+  import os
+  import threading
+  import time
+  import f33
+  from openhands.sdk import Conversation
+  from openhands.sdk.event import ConversationStateUpdateEvent, MessageEvent
+  from openhands.sdk.workspace import CredentialProviderError, RemoteWorkspace
+
+  calls, fail = [], []
+
+
+  def provider():
+      calls.append(threading.current_thread().name)
+      if fail:
+          raise RuntimeError("qa-f33 token source down")
+      with open(os.environ["QA_F33_KEYFILE"]) as f:
+          return f.read().strip()
+
+
+  def wait(condition, seconds, why):
+      deadline = time.monotonic() + seconds
+      while not condition():
+          assert time.monotonic() < deadline, why
+          time.sleep(0.1)
+
+
+  def socket_calls():
+      return sum(name.startswith("asyncio") for name in calls)
+
+
+  os.makedirs(os.path.join(f33.DIR, "cred"), exist_ok=True)
+  ws = RemoteWorkspace(host=f33.URL, working_dir=os.path.join(f33.DIR, "cred"), api_key="qa-f33-not-the-key",
+                       api_key_provider=provider)
+  static = f33.workspace("cred")
+  seen = []
+  conv = Conversation(agent=f33.agent(), workspace=ws, visualizer=None, delete_on_close=False, callbacks=[seen.append])
+  updates = lambda: sum(isinstance(e, ConversationStateUpdateEvent) for e in seen)
+  users = lambda: [e.id for e in seen if isinstance(e, MessageEvent) and e.source == "user"]
+  r = ws.execute_command("echo qa-f33-cred-before", cwd=ws.working_dir)
+  assert (r.exit_code, r.stdout) == (0, "qa-f33-cred-before\n"), r
+  assert static.execute_command("true", cwd=static.working_dir).exit_code == 0
+  conv.send_message("qa-f33 cred before rotation")
+  wait(lambda: len(users()) == 1, 15, "the first message never reached the callback")
+  before_socket, before_updates = socket_calls(), updates()
+  assert before_socket >= 1, calls
+  open(os.path.join(f33.DIR, "cred-ready"), "w").write(str(conv.id))
+  wait(lambda: os.path.exists(os.path.join(f33.DIR, "cred-go")), 300, "no cred-go")
+  denied = static.execute_command("echo qa-f33-cred-static", cwd=static.working_dir)
+  assert denied.exit_code == -1 and "401" in denied.stderr, denied
+  r = ws.execute_command("echo qa-f33-cred-after", cwd=ws.working_dir)
+  assert (r.exit_code, r.stdout) == (0, "qa-f33-cred-after\n"), r
+  wait(lambda: updates() > before_updates and socket_calls() > before_socket, 90, "the socket never came back")
+  fail.append(True)
+  try:
+      conv.send_message("qa-f33 cred never sent")
+      refused = None
+  except CredentialProviderError as e:
+      refused = str(e)
+  fail.clear()
+  conv.send_message("qa-f33 cred after rotation")
+  wait(lambda: len(users()) == 2, 30, "the second message never reached the callback")
+  f33.emit("cred", cid=str(conv.id), refused=refused, socket_calls=[before_socket, socket_calls()],
+           calls=len(calls), users=users())
+  conv.close()
+  PY
+  PROBE=$!
+  for i in $(seq 240); do test -e "$F33/cred-ready" && break; sleep 0.5; done
+  test -e "$F33/cred-ready"
+  control-agent-server restart --rotate-key
+  control-agent-server api GET /api/conversations/count --auth previous --expect 401
+  touch "$F33/cred-go"
+  wait "$PROBE"
+  CRED=$(jq -r .cid "$F33/cred.json")
+  control-agent-server assert --json "$F33/cred.json" --check refused contains 'qa-f33 token source down' --check users len-eq 2
+  control-agent-server api GET "/api/conversations/$CRED/events/search" --query source=user --check items len-eq 2 \
+    --check items.1.id eq "$(jq -r '.users[1]' "$F33/cred.json")" --save F33.credential-provider/server-messages
+  control-agent-server api GET /api/bash/bash_events/search --query kind__eq=BashCommand --query sort_order=TIMESTAMP_DESC --query limit=1 \
+    --check items.0.command eq 'echo qa-f33-cred-after' --save F33.credential-provider/server-command
+  ```
+  Before the rotation the provider's key runs a command, creates the
+  conversation, opens its events socket (one provider call from the
+  socket's thread) and delivers a message to the callback. After
+  `restart --rotate-key` the old key is refused (`--auth previous` 401, and
+  the static workspace's command comes back as exit `-1` with 401), while
+  the same workspace and `RemoteConversation` objects keep working: the next
+  command runs, the events socket reconnects by asking the provider again
+  (state updates resume), and a message sent after the rotation reaches the
+  server and the callback. A provider that raises makes `send_message`
+  raise `CredentialProviderError` naming the cause, and nothing is sent: the
+  server stores exactly the two user messages.
+- **A short-lived JWT on a bearer-only server (`F33.credential-provider-bearer`).**
+  A second server (`--no-auth`, so it has no session key) accepts only JWTs
+  signed by a P-384 key made with `jwt key` (the program signs its own tokens with it), with no clock leeway. The
+  provider mints a token that lives 6 s on every call; a second workspace
+  holds the first token statically. The probe reaches the server through
+  `f33.Proxy(upstream=...)` so it can drop the events socket once the first
+  token has expired. No model call.
+  ```sh
+  control-agent-server jwt key qa-f33 --issuer https://qa-f33-issuer.example
+  cat > "$F33/qa_f33_jwt.py" <<'EOF'
+  """mint(KEY_FILE, ttl): what a client's own credential provider does with its signing key."""
+  import json
+  import time
+  from joserfc import jwk, jwt
+
+
+  def mint(key_file, ttl=6):
+      key = json.loads(open(key_file).read())
+      now = int(time.time())
+      claims = {"iss": key["issuer"], "aud": key["audience"], "sub": "qa-f33",
+                "scope": "api", "nbf": now - 1, "exp": now + ttl}
+      signing = jwk.import_key(key["private_jwk"])
+      return jwt.encode({"alg": key["alg"], "kid": key["kid"]}, claims, signing, algorithms=[key["alg"]])
+  EOF
+  JWTB=$(control-agent-server launch --new --no-auth --name f33-jwt --config-json '{"auth_token_leeway_seconds": 0}' \
+    --jwt-key qa-f33 --print-run)
+  trap 'control-agent-server stop --run "$JWTB" >/dev/null' EXIT
+  control-agent-server api GET /api/conversations/count --run "$JWTB" --auth none --expect 401
+  control-agent-server exec --env PYTHONPATH="$F33" --env QA_F33_JWT="$AGENT_SERVER_VERIFY_RUN/private/jwt/qa-f33.json" --env QA_F33_JWT_URL="$(jq -r .url "$JWTB/run.json")" \
+    --save F33.credential-provider-bearer/probe -- .venv/bin/python - <<'PY'
+  import os
+  import time
+  import f33
+  import qa_f33_jwt
+  from openhands.sdk import Conversation
+  from openhands.sdk.event import ConversationStateUpdateEvent, MessageEvent
+  from openhands.sdk.workspace import RemoteWorkspace
+
+  URL, KEYS = os.environ["QA_F33_JWT_URL"], os.environ["QA_F33_JWT"]
+  minted = []
+
+
+  def provider():
+      minted.append(qa_f33_jwt.mint(KEYS, ttl=6))
+      return minted[-1]
+
+
+  def wait(condition, seconds, why):
+      deadline = time.monotonic() + seconds
+      while not condition():
+          assert time.monotonic() < deadline, why
+          time.sleep(0.1)
+
+
+  proxy = f33.Proxy(upstream=URL)
+  path = os.path.join(f33.DIR, "bearer")
+  os.makedirs(path, exist_ok=True)
+  ws = RemoteWorkspace(host=proxy.url, working_dir=path, api_key_provider=provider, auth_scheme="bearer")
+  first = provider()
+  expires = time.time() + 6
+  static = RemoteWorkspace(host=URL, working_dir=path, api_key=first, auth_scheme="bearer")
+  assert static.execute_command("true", cwd=path).exit_code == 0
+  nokey = RemoteWorkspace(host=URL, working_dir=path).execute_command("true", cwd=path)
+  assert nokey.exit_code == -1 and "401" in nokey.stderr, nokey
+  seen = []
+  conv = Conversation(agent=f33.agent(), workspace=ws, visualizer=None, delete_on_close=False, callbacks=[seen.append])
+  updates = lambda: sum(isinstance(e, ConversationStateUpdateEvent) for e in seen)
+  users = lambda: [e.id for e in seen if isinstance(e, MessageEvent) and e.source == "user"]
+  assert len(proxy.sockets) == 1, proxy.sockets
+  conv.send_message("qa-f33 bearer one")
+  wait(lambda: len(users()) == 1, 15, "the first message never reached the callback")
+  time.sleep(max(0.0, expires - time.time()) + 2)
+  expired = static.execute_command("true", cwd=path)
+  assert expired.exit_code == -1 and "401" in expired.stderr, expired
+  r = ws.execute_command("echo qa-f33-bearer-after", cwd=path)
+  assert (r.exit_code, r.stdout) == (0, "qa-f33-bearer-after\n"), r
+  before = updates()
+  proxy.drop_sockets()
+  wait(lambda: updates() > before and len(proxy.sockets) == 1, 60, "the socket never came back")
+  conv.send_message("qa-f33 bearer two")
+  wait(lambda: len(users()) == 2, 30, "the second message never reached the callback")
+  f33.emit("bearer", cid=str(conv.id), minted=len(minted), distinct=len(set(minted)), users=users())
+  conv.close()
+  PY
+  TOK=$(control-agent-server jwt token qa-f33 --ttl 60 --print)
+  control-agent-server api GET "/api/conversations/$(jq -r .cid "$F33/bearer.json")/events/search" --run "$JWTB" \
+    --jwt "$TOK" --query source=user --check items len-eq 2 --save F33.credential-provider-bearer/server-messages
+  control-agent-server assert --json "$F33/bearer.json" --check users len-eq 2 --check distinct ge 3
+  unset TOK
+  control-agent-server stop --run "$JWTB"
+  ```
+  The static token works while it is fresh and gets 401 once its 6 s are
+  over (no credential is 401 too), while the provider-backed workspace and
+  `RemoteConversation` keep working: every request carries a newly minted
+  `Authorization: Bearer` token, the events socket authenticates with the
+  first frame's `token` field, and after the socket is dropped it reconnects
+  with a fresh token (an expired one would be closed with 4001, which the
+  client treats as fatal). The bearer-only server stores both user messages.
 - **Reattach after a restart and continue (`F33.conversation-restart`).**
 
   Requires: `F33.conversation-run`
@@ -2032,6 +2426,15 @@ Preconditions:
   conversation another program will reattach must pass
   `delete_on_close=False`. `close()` also runs from `__del__`, but not
   reliably at interpreter exit.
+- `RemoteConversation(...)` (and the `Conversation(...)` factory) has no
+  `autotitle` or `title_llm_profile` parameter and its start request sends
+  neither, so the server's defaults apply: `autotitle` is true and the
+  title comes from the agent's own LLM on the first user message, one extra
+  model call before the first step (open issue
+  [#7621](https://github.com/OpenHands/software-agent-sdk/issues/7621)).
+  Call `set_title()` before the first `send_message()` to skip it, as the
+  stub probes here do; the REST start request (`autotitle: false`) is the
+  only way to turn it off.
 - `RemoteWorkspace.execute_command` without `cwd` sends no `cwd`: the host
   bash service then uses the server process's directory (the run's `server/`),
   not `working_dir` (a runtime-scoped workspace uses the conversation's
@@ -2100,7 +2503,7 @@ Preconditions:
 - The server's auto-title runs on the agent's own LLM (unless the create
   names `title_llm_profile`) for the first user message of a conversation
   without a title. With an `llm-stub` agent it takes a scripted step,
-  racing the agent's first call; with `log_completions` it logs one more
+  racing the agent's first call; with `log_completions_to_file` it logs one more
   call, often after `run()` returned; its cost lands in the agent's
   `usage_to_metrics`. `RemoteConversation` sends no `autotitle` field, so
   call `set_title()` before the first message to keep a stub's script and
@@ -2125,10 +2528,11 @@ Preconditions:
   and they stay out of `state.events` (`F33.conversation-streaming-state`);
   `token_callbacks` passed to `Conversation(...)` receive the same deltas
   (`F33.conversation-token-callbacks`).
-- `log_completions=True` on a remote agent writes the log files on the
-  client (relative folders resolve against the client's working directory),
-  from `LLMCompletionLogEvent`s that the server also stores and serves like
-  any event.
+- `log_completions_to_file=True` on a remote agent writes the log files on
+  the client (relative folders resolve against the client's working
+  directory), from `LLMCompletionLogEvent`s that the server also stores and
+  serves like any event. The old `log_completions` key was removed in
+  v1.68.0; loading a payload that still has it maps it onto the field.
 - `fork()` returns a `RemoteConversation` built with the default visualizer
   and no callbacks, whatever the source used: rich panels go to stdout for
   the fork's events unless the program passes its own fork to a quieter
@@ -2137,5 +2541,12 @@ Preconditions:
   create request, so the server receives `https://****@host/...`: plugins
   that need credentials cannot be fetched by a remote server from an inline
   token (only the client-side `source` attribute keeps it).
+- `api_key_provider` is asked again on the next request and the next
+  socket connect, never on a 401: a request already refused is not retried
+  with a fresh credential. A socket attempt that authenticates with a stale
+  credential is closed with 4001, which the client treats as fatal and stops
+  reconnecting, so the provider must already return the new credential when
+  the socket reconnects. `get_secrets()` copies the credential in use
+  into each `LookupSecret`, so with short-lived tokens those copies expire.
 - Models refuse to print or copy a secret into a file; prove secret delivery
   with a hash prefix computed in the shell, as the secrets bullet does.

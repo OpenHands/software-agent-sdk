@@ -1,4 +1,5 @@
-import { HttpClient } from './http-client';
+import { HttpClient, type FetchLike, type CallOptions } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import type {
   ExposeSecretsMode as ApiExposeSecretsMode,
   ProfileDetailResponse,
@@ -22,9 +23,21 @@ import type {
 } from '../models/agent-server-api';
 import type { MCPServer, MCPServerPatch } from '../models/mcp-settings';
 
+/** An experimental feature and whether it is on (`GET /api/settings/experimental`). */
+export interface ExperimentalFeature {
+  key: string;
+  label: string;
+  description: string;
+  enabled: boolean;
+}
+
 export interface SettingsClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
+  /** Sends every HTTP request. Defaults to the global `fetch`. */
+  fetch?: FetchLike;
   timeout?: number;
 }
 
@@ -46,20 +59,51 @@ export class SettingsClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
+      fetch: options.fetch,
       timeout: options.timeout || 60000,
     });
   }
 
-  async getAgentSchema(): Promise<AgentServerSettingsSchema> {
-    const response = await this.client.get<AgentServerSettingsSchema>('/api/settings/agent-schema');
+  /** List the experimental features the user can turn on or off, and whether each is on. */
+  async listExperimentalFeatures(callOptions?: CallOptions): Promise<ExperimentalFeature[]> {
+    const response = await this.client.get<ExperimentalFeature[]>(
+      '/api/settings/experimental',
+      callOptions
+    );
+    return response.data;
+  }
+
+  /** Turn one experimental feature on or off. An unknown key is a 404. */
+  async updateExperimentalFeature(
+    key: string,
+    enabled: boolean,
+    callOptions?: CallOptions
+  ): Promise<ExperimentalFeature> {
+    const response = await this.client.patch<ExperimentalFeature>(
+      `/api/settings/experimental/${encodeURIComponent(key)}`,
+      { enabled },
+      callOptions
+    );
+    return response.data;
+  }
+
+  async getAgentSchema(callOptions?: CallOptions): Promise<AgentServerSettingsSchema> {
+    const response = await this.client.get<AgentServerSettingsSchema>(
+      '/api/settings/agent-schema',
+      callOptions
+    );
     return response.data;
   }
 
   async getSettings(
-    options: { exposeSecrets?: ExposeSecretsMode } = {}
+    options: { exposeSecrets?: ExposeSecretsMode } = {},
+    callOptions?: CallOptions
   ): Promise<AgentServerSettingsResponse> {
     const response = await this.client.get<AgentServerSettingsResponse>('/api/settings', {
       headers: options.exposeSecrets ? { 'X-Expose-Secrets': options.exposeSecrets } : undefined,
+      ...callOptions,
     });
     return response.data;
   }
@@ -76,11 +120,13 @@ export class SettingsClient {
     request: AgentServerSettingsPatchRequest
   ): Promise<AgentServerSettingsPatchResponse>;
   async updateSettings(
-    request: LegacySettingsUpdateRequest | AgentServerSettingsPatchRequest
+    request: LegacySettingsUpdateRequest | AgentServerSettingsPatchRequest,
+    callOptions?: CallOptions
   ): Promise<AgentServerSettingsPatchResponse> {
     const response = await this.client.patch<AgentServerSettingsPatchResponse>(
       '/api/settings',
-      request
+      request,
+      callOptions
     );
     return response.data;
   }
@@ -88,11 +134,13 @@ export class SettingsClient {
   /** Create one named MCP server without reading or resending the catalog. */
   async createMcpServer(
     settingsKey: string,
-    server: MCPServer
+    server: MCPServer,
+    callOptions?: CallOptions
   ): Promise<AgentServerSettingsPatchResponse> {
     const response = await this.client.post<AgentServerSettingsPatchResponse>(
       `/api/settings/mcp/${encodeURIComponent(settingsKey)}`,
-      server
+      server,
+      callOptions
     );
     return response.data;
   }
@@ -100,70 +148,93 @@ export class SettingsClient {
   /** Sparsely update one existing named MCP server. */
   async patchMcpServer(
     settingsKey: string,
-    patch: MCPServerPatch
+    patch: MCPServerPatch,
+    callOptions?: CallOptions
   ): Promise<AgentServerSettingsPatchResponse> {
     const response = await this.client.patch<AgentServerSettingsPatchResponse>(
       `/api/settings/mcp/${encodeURIComponent(settingsKey)}`,
-      patch
+      patch,
+      callOptions
     );
     return response.data;
   }
 
   /** Delete one existing named MCP server. */
-  async deleteMcpServer(settingsKey: string): Promise<AgentServerSettingsPatchResponse> {
+  async deleteMcpServer(
+    settingsKey: string,
+    callOptions?: CallOptions
+  ): Promise<AgentServerSettingsPatchResponse> {
     const response = await this.client.delete<AgentServerSettingsPatchResponse>(
-      `/api/settings/mcp/${encodeURIComponent(settingsKey)}`
+      `/api/settings/mcp/${encodeURIComponent(settingsKey)}`,
+      callOptions
     );
     return response.data;
   }
 
-  async listSecrets(options: { agentProfileId?: string } = {}): Promise<SecretsListResponse> {
+  async listSecrets(
+    options: { agentProfileId?: string } = {},
+    callOptions?: CallOptions
+  ): Promise<SecretsListResponse> {
     const response = await this.client.get<SecretsListResponse>('/api/settings/secrets', {
       params: options.agentProfileId ? { agent_profile_id: options.agentProfileId } : undefined,
+      ...callOptions,
     });
     return response.data;
   }
 
-  async upsertSecret(request: UpsertSecretRequest): Promise<UpsertSecretResponse> {
-    const response = await this.client.put<UpsertSecretResponse>('/api/settings/secrets', request);
+  async upsertSecret(
+    request: UpsertSecretRequest,
+    callOptions?: CallOptions
+  ): Promise<UpsertSecretResponse> {
+    const response = await this.client.put<UpsertSecretResponse>(
+      '/api/settings/secrets',
+      request,
+      callOptions
+    );
     return response.data;
   }
 
-  async getSecret(name: string): Promise<SecretValueResponse> {
+  async getSecret(name: string, callOptions?: CallOptions): Promise<SecretValueResponse> {
     const response = await this.client.get<SecretValueResponse>(
       `/api/settings/secrets/${encodeURIComponent(name)}`,
-      { responseType: 'text' }
+      { responseType: 'text', ...callOptions }
     );
     return response.data;
   }
 
-  async deleteSecret(name: string): Promise<DeleteSecretResponse> {
+  async deleteSecret(name: string, callOptions?: CallOptions): Promise<DeleteSecretResponse> {
     const response = await this.client.delete<DeleteSecretResponse>(
-      `/api/settings/secrets/${encodeURIComponent(name)}`
+      `/api/settings/secrets/${encodeURIComponent(name)}`,
+      callOptions
     );
     return response.data;
   }
 
-  async getConversationSchema(): Promise<AgentServerConversationSettingsSchema> {
+  async getConversationSchema(
+    callOptions?: CallOptions
+  ): Promise<AgentServerConversationSettingsSchema> {
     const response = await this.client.get<AgentServerConversationSettingsSchema>(
-      '/api/settings/conversation-schema'
+      '/api/settings/conversation-schema',
+      callOptions
     );
     return response.data;
   }
 
-  async listProfiles(): Promise<LLMProfileListResponse> {
-    const response = await this.client.get<LLMProfileListResponse>('/api/profiles');
+  async listProfiles(callOptions?: CallOptions): Promise<LLMProfileListResponse> {
+    const response = await this.client.get<LLMProfileListResponse>('/api/profiles', callOptions);
     return response.data;
   }
 
   async getProfile(
     name: string,
-    options: { exposeSecrets?: ExposeSecretsMode } = {}
+    options: { exposeSecrets?: ExposeSecretsMode } = {},
+    callOptions?: CallOptions
   ): Promise<LLMProfileDetailResponse> {
     const response = await this.client.get<LLMProfileDetailResponse>(
       `/api/profiles/${encodeURIComponent(name)}`,
       {
         headers: options.exposeSecrets ? { 'X-Expose-Secrets': options.exposeSecrets } : undefined,
+        ...callOptions,
       }
     );
     return response.data;
@@ -171,26 +242,37 @@ export class SettingsClient {
 
   async saveProfile(
     name: string,
-    request: SaveLLMProfileRequest
+    request: SaveLLMProfileRequest,
+    callOptions?: CallOptions
   ): Promise<LLMProfileMutationResponse> {
     const response = await this.client.post<LLMProfileMutationResponse>(
       `/api/profiles/${encodeURIComponent(name)}`,
-      request
+      request,
+      callOptions
     );
     return response.data;
   }
 
-  async deleteProfile(name: string): Promise<LLMProfileMutationResponse> {
+  async deleteProfile(
+    name: string,
+    callOptions?: CallOptions
+  ): Promise<LLMProfileMutationResponse> {
     const response = await this.client.delete<LLMProfileMutationResponse>(
-      `/api/profiles/${encodeURIComponent(name)}`
+      `/api/profiles/${encodeURIComponent(name)}`,
+      callOptions
     );
     return response.data;
   }
 
-  async renameProfile(name: string, newName: string): Promise<LLMProfileMutationResponse> {
+  async renameProfile(
+    name: string,
+    newName: string,
+    callOptions?: CallOptions
+  ): Promise<LLMProfileMutationResponse> {
     const response = await this.client.post<LLMProfileMutationResponse>(
       `/api/profiles/${encodeURIComponent(name)}/rename`,
-      { new_name: newName }
+      { new_name: newName },
+      callOptions
     );
     return response.data;
   }

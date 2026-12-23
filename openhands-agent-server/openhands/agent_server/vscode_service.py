@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
+from openhands.agent_server.config import Config
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils import sanitized_env
 
@@ -100,20 +101,6 @@ class VSCodeService:
                     await asyncio.gather(self._output_task, return_exceptions=True)
                     self._output_task = None
                 self.process = None
-
-    async def set_connection_token(self, connection_token: str) -> None:
-        """Restart a running server with a new connection token.
-
-        The editor adapter reads its token only at startup, so the server is
-        stopped and started again with the new one. A server that is not
-        running keeps its token, so ``get_vscode_url`` doesn't advertise a
-        server that isn't there (for example, in images without VSCode).
-        """
-        if not self.is_running() or connection_token == self.connection_token:
-            return
-        self.connection_token = connection_token
-        await self.stop()
-        await self.start()
 
     def get_vscode_url(
         self,
@@ -210,7 +197,8 @@ class VSCodeService:
         if self.process is None:
             return
         await self.process.wait()
-        while not await self._is_port_available():
+        # Nothing signals that node released the port; polling is the only way.
+        while not await self._is_port_available():  # noqa: ASYNC110
             await asyncio.sleep(0.1)
 
     def _proxy_script_path(self) -> Path:
@@ -296,34 +284,16 @@ class VSCodeService:
         raise RuntimeError("code-server exited or timed out before startup")
 
 
-# Global VSCode service instance
-_vscode_service: VSCodeService | None = None
-
-
-def get_vscode_service() -> VSCodeService | None:
-    """Get the global VSCode service instance.
+def create_vscode_service(config: Config) -> VSCodeService | None:
+    """Build the VSCode service ``config`` asks for, without starting it.
 
     Returns:
         VSCode service instance if enabled, None if disabled
     """
-    global _vscode_service
-    if _vscode_service is None:
-        from openhands.agent_server.config import (
-            get_default_config,
-        )
-
-        config = get_default_config()
-
-        if not config.enable_vscode:
-            logger.info("VSCode is disabled in configuration")
-            return None
-        else:
-            connection_token = None
-            if config.session_api_keys:
-                connection_token = config.session_api_keys[0]
-            _vscode_service = VSCodeService(
-                port=config.vscode_port,
-                connection_token=connection_token,
-                server_base_path=config.vscode_base_path,
-            )
-    return _vscode_service
+    if not config.enable_vscode:
+        logger.info("VSCode is disabled in configuration")
+        return None
+    return VSCodeService(
+        port=config.vscode_port,
+        server_base_path=config.vscode_base_path,
+    )

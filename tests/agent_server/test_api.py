@@ -2,23 +2,22 @@
 
 import asyncio
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import libtmux
 import pytest
 from fastapi.testclient import TestClient
 
-from openhands.agent_server import (
-    config as config_module,
-    conversation_service as conversation_service_module,
-)
 from openhands.agent_server.api import (
     _cleanup_stale_tmux_sessions,
     _default_server_tmux_tmpdir,
@@ -28,6 +27,12 @@ from openhands.agent_server.api import (
     create_app,
 )
 from openhands.agent_server.config import Config
+from openhands.agent_server.conversation_registry import ConversationRegistry
+from openhands.agent_server.server_context import (
+    ServerContext,
+    build_server_context,
+    server_context_of,
+)
 from openhands.tools.terminal.terminal.tmux_pane_pool import TmuxPanePool
 
 
@@ -204,7 +209,8 @@ def test_cleanup_stale_tmux_sessions_spares_live_sibling_socket(monkeypatch):
 
         # Legacy and non-OpenHands sockets share the directory.
         legacy = libtmux.Server(socket_name="openhands")
-        unrelated = libtmux.Server(socket_name="unrelated")
+        unrelated_socket = "unrelated"
+        unrelated = libtmux.Server(socket_name=unrelated_socket)
         legacy.new_session(session_name="test")
         unrelated.new_session(session_name="test")
         try:
@@ -238,10 +244,48 @@ def test_cleanup_stale_tmux_sessions_spares_live_sibling_socket(monkeypatch):
             assert not orphan_server.sessions
             assert not legacy.sessions
             assert unrelated.sessions
+
+            # The reclaimed sockets' files are removed, not just their
+            # sessions: another tmux server may already be gone entirely, and
+            # a persistent TMUX_TMPDIR must not accumulate its dead files.
+            uid_dir = Path(socket_dir) / f"tmux-{os.getuid()}"
+            assert not (uid_dir / orphan_socket).exists()
+            assert not (uid_dir / "openhands").exists()
+            assert (uid_dir / unrelated_socket).exists()
         finally:
             pool_a.close()
             legacy.cmd("kill-server")
             unrelated.cmd("kill-server")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="tmux requires Unix")
+def test_cleanup_stale_tmux_sessions_removes_socket_file_without_server(
+    monkeypatch,
+):
+    """A leftover socket file whose tmux server is gone must be unlinked.
+
+    Regression: a tmux server killed with SIGKILL never unlinks its own socket,
+    and cleanup used to only kill the sessions of a still-running server. With
+    a persistent, shared ``TMUX_TMPDIR`` (as on an Agent Canvas host) those dead
+    files accumulated forever, and the per-socket ``tmux`` probe made every
+    startup scan slower as the pile grew.
+    """
+    with tempfile.TemporaryDirectory(prefix="oh-dead-socket-", dir="/tmp") as root:
+        monkeypatch.setenv("TMUX_TMPDIR", root)
+        socket_dir = Path(root) / f"tmux-{os.getuid()}"
+        socket_dir.mkdir()
+        dead_path = socket_dir / f"openhands-{'a' * 32}"
+
+        # Bind and close without unlinking: the file remains, the listener is
+        # gone -- exactly what a SIGKILLed tmux server leaves behind.
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.bind(str(dead_path))
+        probe.close()
+        assert dead_path.is_socket()
+
+        _cleanup_stale_tmux_sessions()
+
+        assert not dead_path.exists()
 
 
 # Pause a real TmuxPanePool.initialize() inside the creation lock, after the
@@ -566,6 +610,11 @@ class TestRootRedirect:
         assert response.status_code == 200
 
 
+def _context_without_side_services() -> ServerContext:
+    """A context whose lifespan starts neither VSCode nor tool preload."""
+    return build_server_context(Config(enable_vscode=False, preload_tools=False))
+
+
 class TestServiceParallelization:
     """Test that services are started and stopped in parallel."""
 
@@ -603,17 +652,18 @@ class TestServiceParallelization:
                 return_value=mock_conversation_service,
             ),
             patch(
-                "openhands.agent_server.api.get_vscode_service",
-                return_value=mock_vscode_service,
-            ),
-            patch(
-                "openhands.agent_server.api.get_tool_preload_service",
+                "openhands.agent_server.api.ToolPreloadService",
                 return_value=mock_tool_preload_service,
             ),
         ):
             # Create a mock FastAPI app
             mock_app = AsyncMock()
-            mock_app.state = SimpleNamespace(config=Config())
+            mock_app.state = SimpleNamespace(
+                server_context=replace(
+                    build_server_context(Config()),
+                    vscode_service=mock_vscode_service,
+                )
+            )
 
             async with api_lifespan(mock_app):
                 pass
@@ -647,11 +697,7 @@ class TestServiceParallelization:
                 return_value=mock_conversation_service,
             ),
             patch(
-                "openhands.agent_server.api.get_vscode_service",
-                return_value=mock_vscode_service,
-            ),
-            patch(
-                "openhands.agent_server.api.get_tool_preload_service",
+                "openhands.agent_server.api.ToolPreloadService",
                 return_value=mock_tool_preload_service,
             ),
         ):
@@ -659,7 +705,10 @@ class TestServiceParallelization:
             mock_app = AsyncMock()
             mock_backend_manager = AsyncMock()
             mock_app.state = SimpleNamespace(
-                config=Config(),
+                server_context=replace(
+                    build_server_context(Config()),
+                    vscode_service=mock_vscode_service,
+                ),
                 canvas_extension_backend_manager=mock_backend_manager,
             )
 
@@ -682,21 +731,20 @@ class TestServiceParallelization:
                 "openhands.agent_server.api.ConversationService.get_instance",
                 return_value=mock_conversation_service,
             ),
-            patch("openhands.agent_server.api.get_vscode_service", return_value=None),
-            patch(
-                "openhands.agent_server.api.get_tool_preload_service", return_value=None
-            ),
         ):
             # Create a mock FastAPI app
             mock_app = AsyncMock()
-            mock_app.state = SimpleNamespace(config=Config())
+            mock_app.state = SimpleNamespace(
+                server_context=_context_without_side_services()
+            )
 
             # This should not raise any exceptions
             async with api_lifespan(mock_app):
                 pass
 
             # Verify conversation service was set up
-            assert mock_app.state.conversation_service == mock_conversation_service
+            context = mock_app.state.server_context
+            assert context.conversation_service == mock_conversation_service
 
     async def test_registry_starts_before_conversation_recovery(self):
         events = []
@@ -713,15 +761,13 @@ class TestServiceParallelization:
                 "openhands.agent_server.api.ConversationService.get_instance",
                 return_value=service,
             ),
-            patch("openhands.agent_server.api.get_vscode_service", return_value=None),
-            patch(
-                "openhands.agent_server.api.get_tool_preload_service",
-                return_value=None,
-            ),
         ):
             mock_app = AsyncMock()
             mock_app.state = SimpleNamespace(
-                config=Config(), conversation_registry=registry
+                server_context=replace(
+                    _context_without_side_services(),
+                    conversation_registry=cast(ConversationRegistry, registry),
+                )
             )
 
             async with api_lifespan(mock_app):
@@ -745,13 +791,11 @@ class TestServiceParallelization:
                 "openhands.agent_server.api.ConversationService.get_instance",
                 return_value=mock_conversation_service,
             ),
-            patch("openhands.agent_server.api.get_vscode_service", return_value=None),
-            patch(
-                "openhands.agent_server.api.get_tool_preload_service", return_value=None
-            ),
         ):
             mock_app = AsyncMock()
-            mock_app.state = SimpleNamespace(config=Config())
+            mock_app.state = SimpleNamespace(
+                server_context=_context_without_side_services()
+            )
             async with api_lifespan(mock_app):
                 assert os.environ["TMUX_TMPDIR"] == str(expected_tmux_tmpdir)
                 assert expected_tmux_tmpdir.is_dir()
@@ -773,13 +817,11 @@ class TestServiceParallelization:
                 "openhands.agent_server.api.ConversationService.get_instance",
                 return_value=mock_conversation_service,
             ),
-            patch("openhands.agent_server.api.get_vscode_service", return_value=None),
-            patch(
-                "openhands.agent_server.api.get_tool_preload_service", return_value=None
-            ),
         ):
             mock_app = AsyncMock()
-            mock_app.state = SimpleNamespace(config=Config())
+            mock_app.state = SimpleNamespace(
+                server_context=_context_without_side_services()
+            )
             async with api_lifespan(mock_app):
                 assert os.environ["TMUX_TMPDIR"] == str(user_tmux_tmpdir)
 
@@ -809,15 +851,14 @@ class TestServiceParallelization:
                 "openhands.agent_server.api.ConversationService.get_instance",
                 return_value=mock_conversation_service,
             ),
-            patch("openhands.agent_server.api.get_vscode_service", return_value=None),
-            patch(
-                "openhands.agent_server.api.get_tool_preload_service", return_value=None
-            ),
         ):
             mock_app = AsyncMock()
-            mock_app.state = SimpleNamespace(config=Config())
+            mock_app.state = SimpleNamespace(
+                server_context=_context_without_side_services()
+            )
             async with api_lifespan(mock_app):
-                assert os.environ[overridden] == "C.UTF-8"
+                encoding = subprocess.check_output(["locale", "charmap"], text=True)
+                assert encoding.strip() == "UTF-8"
 
             assert os.environ.get(overridden) == original
 
@@ -842,13 +883,11 @@ class TestServiceParallelization:
                 "openhands.agent_server.api.ConversationService.get_instance",
                 return_value=mock_conversation_service,
             ),
-            patch("openhands.agent_server.api.get_vscode_service", return_value=None),
-            patch(
-                "openhands.agent_server.api.get_tool_preload_service", return_value=None
-            ),
         ):
             mock_app = AsyncMock()
-            mock_app.state = SimpleNamespace(config=Config())
+            mock_app.state = SimpleNamespace(
+                server_context=_context_without_side_services()
+            )
             async with api_lifespan(mock_app):
                 assert os.environ["TMUX_TMPDIR"] == str(substitute)
 
@@ -881,13 +920,11 @@ class TestServiceParallelization:
                 "openhands.agent_server.api.ConversationService.get_instance",
                 return_value=mock_conversation_service,
             ),
-            patch("openhands.agent_server.api.get_vscode_service", return_value=None),
-            patch(
-                "openhands.agent_server.api.get_tool_preload_service", return_value=None
-            ),
         ):
             mock_app = AsyncMock()
-            mock_app.state = SimpleNamespace(config=Config())
+            mock_app.state = SimpleNamespace(
+                server_context=_context_without_side_services()
+            )
             with caplog.at_level("WARNING"):
                 async with api_lifespan(mock_app):
                     pass
@@ -912,13 +949,11 @@ class TestServiceParallelization:
                 "openhands.agent_server.api.ConversationService.get_instance",
                 return_value=mock_conversation_service,
             ),
-            patch("openhands.agent_server.api.get_vscode_service", return_value=None),
-            patch(
-                "openhands.agent_server.api.get_tool_preload_service", return_value=None
-            ),
         ):
             mock_app = AsyncMock()
-            mock_app.state = SimpleNamespace(config=Config())
+            mock_app.state = SimpleNamespace(
+                server_context=_context_without_side_services()
+            )
             async with api_lifespan(mock_app):
                 assert os.environ["TMUX_TMPDIR"] == str(expected_tmux_tmpdir)
 
@@ -1168,8 +1203,6 @@ def test_lifespan_conversation_service_uses_app_config_not_env(tmp_path, monkeyp
     """
     monkeypatch.setenv("OH_CONVERSATIONS_PATH", str(tmp_path / "env-conversations"))
     monkeypatch.setenv("OH_WEBHOOKS_0_BASE_URL", "http://env-webhook.invalid/hooks")
-    monkeypatch.setattr(config_module, "_default_config", None)
-    monkeypatch.setattr(conversation_service_module, "_conversation_service", None)
     config = Config(
         static_files_path=None,
         session_api_keys=[],
@@ -1179,6 +1212,7 @@ def test_lifespan_conversation_service_uses_app_config_not_env(tmp_path, monkeyp
 
     app = create_app(config)
     with TestClient(app):
-        service = app.state.conversation_service
+        service = server_context_of(app).conversation_service
+        assert service is not None
         assert service.conversations_dir == tmp_path / "conversations"
         assert service.webhook_specs == []

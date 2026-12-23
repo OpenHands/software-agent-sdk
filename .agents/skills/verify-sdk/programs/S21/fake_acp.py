@@ -16,7 +16,21 @@ Environment (inherited from the program through the SDK):
   FAKE_ACP_REQUIRE_KEY    session/new fails "Authentication required" unless
                           FAKE_ACP_KEY is set
   FAKE_ACP_INIT_SLEEP     seconds to stall in initialize
+  FAKE_ACP_INIT_STALL_ONCE  a marker path: with it set, only the first launch
+                          (the one that creates the marker) stalls in
+                          initialize for FAKE_ACP_INIT_SLEEP; later launches
+                          answer at once
   FAKE_ACP_LEGACY_MODELS  report models in the UNSTABLE `models` block
+  FAKE_ACP_CHILD          start a helper child process (`sleep 300`) at
+                          startup, as a CLI that spawns workers does; the
+                          start journal entry records its pid
+  FAKE_ACP_EFFORT         m1 also offers a reasoning-effort select (id
+                          `effort`, category `thought_level`, levels
+                          low/medium/high, default medium) that a model
+                          switch resets; m2 offers none. A server named
+                          codex-* always offers `reasoning_effort` this way.
+  FAKE_ACP_CURRENCY       ISO currency code of the reported cost (default USD)
+  FAKE_ACP_EXTRA_MODELS   comma-separated model ids to offer besides m1, m2
 
 What a prompt does depends on a tag in its first text block:
   (none)     thought, two tool calls (the first asks permission and streams
@@ -30,6 +44,12 @@ What a prompt does depends on a tag in its first text block:
              (internal error); the retry succeeds
   [fail]     fails with -32602 (not retriable, not an auth failure)
   [cancel]   starts a tool call and waits for session/cancel
+  [die]      the server process exits mid-turn (its stdio closes), as a CLI
+             that crashes does
+  [free]     the normal turn, but the cumulative cost reported does not move
+  [nocost]   the normal turn, but its usage_update carries no cost (as
+             gemini-cli reports) and its usage has every token bucket: 100
+             input, 50 output, 1000 cached read, 200 cached write, 30 thought
 A forked session (ask_agent) answers "Fork answer: <question>".
 """
 
@@ -46,6 +66,8 @@ JOURNAL = os.environ.get("FAKE_ACP_JOURNAL")
 SESSIONS = os.environ.get("FAKE_ACP_SESSIONS")
 NAME = os.environ.get("FAKE_ACP_NAME", "fake-acp")
 MODELS = ["m1", "m2"] + (["premium"] if os.environ.get("FAKE_ACP_KEY") else [])
+MODELS += [m for m in (os.environ.get("FAKE_ACP_EXTRA_MODELS") or "").split(",") if m]
+CURRENCY = os.environ.get("FAKE_ACP_CURRENCY") or "USD"
 if NAME.startswith("codex"):
     MODELS += ["gpt-5.5"]
 
@@ -55,6 +77,20 @@ pending: dict[int, list] = {}
 ids = itertools.count(1000)
 cancelled: set[str] = set()
 models: dict[str, str] = {}
+efforts: dict[str, str] = {}
+EFFORT_LEVELS = ("low", "medium", "high")
+DEFAULT_EFFORT = "medium"
+
+
+def effort_config_id(session_id: str) -> str | None:
+    """The reasoning-effort option the session's current model offers."""
+    if NAME.startswith("codex"):
+        return "reasoning_effort"
+    if os.environ.get("FAKE_ACP_EFFORT") and models.get(session_id, "m1") == "m1":
+        return "effort"
+    return None
+
+
 costs: dict[str, float] = {}
 attempts: dict[str, int] = {}
 forks: set[str] = set()
@@ -131,14 +167,16 @@ def model_options(session_id: str) -> list[dict]:
             "options": [{"value": m, "name": m.upper()} for m in MODELS],
         }
     ]
-    if NAME.startswith("codex"):
+    config_id = effort_config_id(session_id)
+    if config_id is not None:
         options.append(
             {
-                "id": "reasoning_effort",
+                "id": config_id,
                 "name": "Effort",
                 "type": "select",
-                "currentValue": "medium",
-                "options": [{"value": v, "name": v} for v in ("low", "medium", "high")],
+                "category": "thought_level",
+                "currentValue": efforts.get(session_id, DEFAULT_EFFORT),
+                "options": [{"value": v, "name": v.title()} for v in EFFORT_LEVELS],
             }
         )
     return options
@@ -155,7 +193,23 @@ def session_models(session_id: str) -> dict:
     return {"configOptions": model_options(session_id)}
 
 
-def finish_usage(session_id: str, cost: float = 0.25) -> dict:
+def finish_usage(session_id: str, cost: float | None = 0.25) -> dict:
+    if cost is None:  # a server that reports tokens but never a cost
+        notify(
+            session_id,
+            {"sessionUpdate": "usage_update", "used": 1200, "size": 200000},
+        )
+        return {
+            "stopReason": "end_turn",
+            "usage": {
+                "totalTokens": 1380,
+                "inputTokens": 100,
+                "outputTokens": 50,
+                "cachedReadTokens": 1000,
+                "cachedWriteTokens": 200,
+                "thoughtTokens": 30,
+            },
+        }
     costs[session_id] = costs.get(session_id, 0.0) + cost
     notify(
         session_id,
@@ -163,7 +217,7 @@ def finish_usage(session_id: str, cost: float = 0.25) -> dict:
             "sessionUpdate": "usage_update",
             "used": 1200,
             "size": 200000,
-            "cost": {"amount": round(costs[session_id], 6), "currency": "USD"},
+            "cost": {"amount": round(costs[session_id], 6), "currency": CURRENCY},
         },
     )
     return {
@@ -254,7 +308,9 @@ def normal_turn(session_id: str, n: int, tag: str) -> dict:
                 "content": text(f"listed 2 files. {secret}".strip()),
             },
         )
-    return finish_usage(session_id)
+    if tag == "[nocost]":
+        return finish_usage(session_id, cost=None)
+    return finish_usage(session_id, cost=0.0 if tag == "[free]" else 0.25)
 
 
 def prompt(request_id, params: dict) -> None:
@@ -275,6 +331,9 @@ def prompt(request_id, params: dict) -> None:
                 "[flaky]",
                 "[fail]",
                 "[cancel]",
+                "[die]",
+                "[free]",
+                "[nocost]",
             )
             if t in first_text
         ),
@@ -329,6 +388,9 @@ def prompt(request_id, params: dict) -> None:
                 request_id, error={"code": -32603, "message": "Internal error (flaky)"}
             )
             return
+        elif tag == "[die]":
+            journal("dying", session=session_id)
+            os._exit(1)
         elif tag == "[fail]":
             respond(
                 request_id,
@@ -366,6 +428,12 @@ def handle(message: dict) -> None:
     request_id = message.get("id")
     if method == "initialize":
         stall = float(os.environ.get("FAKE_ACP_INIT_SLEEP") or 0)
+        marker = os.environ.get("FAKE_ACP_INIT_STALL_ONCE")
+        if marker:
+            try:
+                os.close(os.open(marker, os.O_CREAT | os.O_EXCL))
+            except FileExistsError:
+                stall = 0
         journal("initialize", params=params, stall=stall)
         time.sleep(stall)
         methods = [
@@ -434,6 +502,15 @@ def handle(message: dict) -> None:
             return
         if config_id == "model":
             models[session_id] = value
+            efforts.pop(session_id, None)  # a model switch resets the effort
+        elif config_id == effort_config_id(session_id) and value in EFFORT_LEVELS:
+            efforts[session_id] = value
+        else:
+            respond(
+                request_id,
+                error={"code": -32602, "message": f"Unknown {config_id} {value}"},
+            )
+            return
         respond(request_id, {"configOptions": model_options(session_id)})
     elif method == "session/set_model":
         session_id, value = params.get("sessionId"), params.get("modelId")
@@ -481,8 +558,15 @@ def main() -> None:
         "CLAUDE_CODE_OAUTH_TOKEN",
     )
     codex_home = os.environ.get("CODEX_HOME")
+    child = None
+    if os.environ.get("FAKE_ACP_CHILD"):
+        import subprocess
+
+        child = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL)
     journal(
         "start",
+        pgid=os.getpgid(0),
+        child_pid=child.pid if child else None,
         argv=sys.argv[1:],
         cwd=os.getcwd(),
         env={k: os.environ[k] for k in watched if k in os.environ},

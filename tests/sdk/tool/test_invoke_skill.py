@@ -16,11 +16,11 @@ from openhands.sdk.skills import Skill
 from openhands.sdk.tool.builtins import (
     BUILT_IN_TOOL_CLASSES,
     BUILT_IN_TOOLS,
+    FinishAction,
     InvokeSkillAction,
     InvokeSkillObservation,
     InvokeSkillTool,
 )
-from openhands.sdk.tool.schema import Action
 from openhands.sdk.workspace.local import LocalWorkspace
 
 
@@ -336,7 +336,7 @@ def test_declared_resources_keyed_on_skill_name(skill_name: str):
 def _make_agent(skills: list[Skill]) -> Agent:
     llm = LLM(
         usage_id="agent",
-        model="anthropic/claude-sonnet-4-5-20250929",
+        model="anthropic/claude-sonnet-5-5",
         api_key=SecretStr("x"),
     )
     return Agent(llm=llm, tools=[], agent_context=AgentContext(skills=skills))
@@ -405,9 +405,5 @@ def test_invoke_skill_declared_resources_typed():
     res = tool.declared_resources(action)
     assert res.keys == ("skill:test-skill",)
 
-    class OtherAction(Action):
-        pass
-
-    other_action = OtherAction()
-    res_other = tool.declared_resources(other_action)
+    res_other = tool.declared_resources(FinishAction(message="done"))
     assert res_other.keys == ("skill:",)

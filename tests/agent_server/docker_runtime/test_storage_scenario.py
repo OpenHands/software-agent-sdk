@@ -16,12 +16,10 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 
-from openhands.agent_server import (
-    config as config_module,
-    conversation_service as service_module,
-)
 from openhands.agent_server.api import create_app
 from openhands.agent_server.docker_runtime.registry import DockerConversationRegistry
+from openhands.agent_server.server_context import server_context_of
+from tests.agent_server.conftest import client_context
 
 
 pytestmark = pytest.mark.docker_live
@@ -103,21 +101,22 @@ def server(tmp_path, monkeypatch) -> Callable[..., AbstractContextManager[TestCl
             **env,
         }.items():
             monkeypatch.setenv(name, value)
-        # Both are process-wide and would keep another test's paths.
-        monkeypatch.setattr(config_module, "_default_config", None)
-        monkeypatch.setattr(service_module, "_conversation_service", None)
         app = create_app()
+        registry = server_context_of(app).conversation_registry
+        assert isinstance(registry, DockerConversationRegistry)
         try:
             with TestClient(app) as client:
                 yield client
         finally:
-            app.state.conversation_registry.cleanup_stale_containers()
+            registry.cleanup_stale_containers()
 
     return start
 
 
 def _registry(client: TestClient) -> DockerConversationRegistry:
-    return client.app.state.conversation_registry  # type: ignore[attr-defined]
+    registry = client_context(client).conversation_registry
+    assert isinstance(registry, DockerConversationRegistry)
+    return registry
 
 
 def _start(client: TestClient, working_dir: Path | None = None) -> UUID:
@@ -298,7 +297,7 @@ def test_a_reclaimed_conversation_resumes_and_works(server):
         assert out.split() == ["print(1)", "init", "ok"]
 
 
-def test_an_archived_conversation_is_read_only_until_deleted(server):
+def test_an_expired_runtime_is_read_only_until_deleted(server):
     with server(OH_CONVERSATION_STORAGE_RETENTION_DAYS="1") as client:
         registry = _registry(client)
         old, recent = _start(client), _start(client)
@@ -311,9 +310,9 @@ def test_an_archived_conversation_is_read_only_until_deleted(server):
 
         _pass(client)
 
-        assert registry.is_archived(old)
+        assert registry.is_expired(old)
         assert not registry.provisioning.runtime_dir(old).exists()
-        assert not registry.is_archived(recent)
+        assert not registry.is_expired(recent)
         assert (_workspace(client, recent) / "main.py").is_file()
         # History stays readable; the runtime cannot come back.
         assert client.get(f"/api/conversations/{old}").status_code == 200
@@ -324,5 +323,5 @@ def test_an_archived_conversation_is_read_only_until_deleted(server):
         assert registry.get(old) is None
 
         assert client.delete(f"/api/conversations/{old}").status_code in (200, 204)
-        assert not registry.is_archived(old)
+        assert not registry.is_expired(old)
         assert not registry.conversation_dir(old).exists()

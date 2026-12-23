@@ -1,4 +1,6 @@
-import { HttpClient } from './http-client';
+import { HttpClient, type FetchLike, type CallOptions } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
+import { trimTrailingSlashes } from './url-utils';
 import type {
   AgentServerAppBackendSessionResponse,
   AgentServerCanvasBackendDataDeleteResponse,
@@ -12,6 +14,10 @@ import type {
 export interface CanvasExtensionsClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
+  /** Sends every HTTP request. Defaults to the global `fetch`. */
+  fetch?: FetchLike;
   timeout?: number;
   appBackendIngressUrl?: string;
 }
@@ -24,19 +30,28 @@ export class CanvasExtensionsClient {
   private readonly appBackendClient?: HttpClient;
 
   constructor(options: CanvasExtensionsClientOptions) {
-    this.host = options.host.replace(/\/+$/, '');
+    this.host = trimTrailingSlashes(options.host);
     this.apiKey = options.apiKey;
-    this.appBackendIngressUrl = options.appBackendIngressUrl?.replace(/\/+$/, '');
+    this.appBackendIngressUrl =
+      options.appBackendIngressUrl === undefined
+        ? undefined
+        : trimTrailingSlashes(options.appBackendIngressUrl);
     const timeout = options.timeout || 60000;
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
+      fetch: options.fetch,
       timeout,
     });
     if (this.appBackendIngressUrl) {
       this.appBackendClient = new HttpClient({
         baseUrl: this.appBackendIngressUrl,
         apiKey: this.apiKey,
+        apiKeyProvider: options.apiKeyProvider,
+        authScheme: options.authScheme,
+        fetch: options.fetch,
         timeout,
       });
     }
@@ -49,40 +64,50 @@ export class CanvasExtensionsClient {
   async setEnabled(
     name: string,
     enabled: boolean,
-    consent?: { revision: string; secret_refs?: string[] }
+    consent?: { revision: string; secret_refs?: string[] },
+    callOptions?: CallOptions
   ): Promise<{ name: string; enabled: boolean }> {
     const response = await this.client.patch<{ name: string; enabled: boolean }>(
       `/api/canvas-extensions/installed/${encodeURIComponent(name)}`,
-      { enabled, ...consent }
+      { enabled, ...consent },
+      callOptions
     );
     return response.data;
   }
 
-  async getBackendStatus(name: string): Promise<AgentServerCanvasBackendStatusResponse> {
+  async getBackendStatus(
+    name: string,
+    callOptions?: CallOptions
+  ): Promise<AgentServerCanvasBackendStatusResponse> {
     const response = await this.client.get<AgentServerCanvasBackendStatusResponse>(
-      this.backendPath(name)
+      this.backendPath(name),
+      callOptions
     );
     return response.data;
   }
 
   async prepareBackend(
     name: string,
-    revision: string
+    revision: string,
+    callOptions?: CallOptions
   ): Promise<AgentServerCanvasBackendPrepareResponse> {
     const response = await this.client.post<AgentServerCanvasBackendPrepareResponse>(
       this.backendPath(name, '/prepare'),
-      { revision }
+      { revision },
+      callOptions
     );
     return response.data;
   }
 
   async startBackend(
     name: string,
-    revision: string
+    revision: string,
+    callOptions?: CallOptions
   ): Promise<AgentServerCanvasBackendStartResponse> {
     const response = await this.client.post<AgentServerCanvasBackendStartResponse>(
       this.backendPath(name, '/start'),
-      { revision }
+      { revision },
+      callOptions
     );
     return response.data;
   }
@@ -90,43 +115,59 @@ export class CanvasExtensionsClient {
   async grantBackendSecrets(
     name: string,
     revision: string,
-    secretRefs: string[]
+    secretRefs: string[],
+    callOptions?: CallOptions
   ): Promise<AgentServerCanvasBackendStatusResponse> {
     const response = await this.client.post<AgentServerCanvasBackendStatusResponse>(
       this.backendPath(name, '/secret-grant'),
-      { revision, secret_refs: secretRefs }
+      { revision, secret_refs: secretRefs },
+      callOptions
     );
     return response.data;
   }
 
-  async revokeBackendSecrets(name: string): Promise<AgentServerCanvasBackendStatusResponse> {
+  async revokeBackendSecrets(
+    name: string,
+    callOptions?: CallOptions
+  ): Promise<AgentServerCanvasBackendStatusResponse> {
     const response = await this.client.delete<AgentServerCanvasBackendStatusResponse>(
-      this.backendPath(name, '/secret-grant')
+      this.backendPath(name, '/secret-grant'),
+      callOptions
     );
     return response.data;
   }
 
-  async stopBackend(name: string): Promise<AgentServerCanvasBackendStopResponse> {
+  async stopBackend(
+    name: string,
+    callOptions?: CallOptions
+  ): Promise<AgentServerCanvasBackendStopResponse> {
     const response = await this.client.post<AgentServerCanvasBackendStopResponse>(
-      this.backendPath(name, '/stop')
+      this.backendPath(name, '/stop'),
+      undefined,
+      callOptions
     );
     return response.data;
   }
 
   async getBackendLogs(
     name: string,
-    limitBytes = 64 * 1024
+    limitBytes = 64 * 1024,
+    callOptions?: CallOptions
   ): Promise<AgentServerCanvasBackendLogsResponse> {
     const response = await this.client.get<AgentServerCanvasBackendLogsResponse>(
       this.backendPath(name, '/logs'),
-      { params: { limit_bytes: limitBytes } }
+      { params: { limit_bytes: limitBytes }, ...callOptions }
     );
     return response.data;
   }
 
-  async deleteBackendData(name: string): Promise<AgentServerCanvasBackendDataDeleteResponse> {
+  async deleteBackendData(
+    name: string,
+    callOptions?: CallOptions
+  ): Promise<AgentServerCanvasBackendDataDeleteResponse> {
     const response = await this.client.delete<AgentServerCanvasBackendDataDeleteResponse>(
-      this.backendPath(name, '/data')
+      this.backendPath(name, '/data'),
+      callOptions
     );
     return response.data;
   }
@@ -141,23 +182,29 @@ export class CanvasExtensionsClient {
    */
   async createAppBackendSession(
     name: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    callOptions?: CallOptions
   ): Promise<AgentServerAppBackendSessionResponse> {
     const client = this.requireAppBackendClient();
     const response = await client.post<AgentServerAppBackendSessionResponse>(
       `/app-backends/${encodeURIComponent(name)}/session`,
       undefined,
-      { credentials: 'include', signal }
+      { credentials: 'include', signal, ...callOptions }
     );
     return response.data;
   }
 
-  async revokeAppBackendSession(name: string, signal?: AbortSignal): Promise<void> {
+  async revokeAppBackendSession(
+    name: string,
+    signal?: AbortSignal,
+    callOptions?: CallOptions
+  ): Promise<void> {
     const client = this.requireAppBackendClient();
     await client.delete(`/app-backends/${encodeURIComponent(name)}/session`, {
       credentials: 'include',
       acceptableStatusCodes: new Set([204]),
       signal,
+      ...callOptions,
     });
   }
 

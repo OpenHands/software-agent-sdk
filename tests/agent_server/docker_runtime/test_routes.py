@@ -1,7 +1,9 @@
 import asyncio
 import json
+import os
+import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 from uuid import uuid4
 
 import httpx
@@ -13,8 +15,13 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Match
 
-from openhands.agent_server.api import create_app
+from openhands.agent_server.api import add_domain_error_handler, create_app
 from openhands.agent_server.config import Config
+from openhands.agent_server.conversation_router import (
+    conversation_catalog_router,
+    get_conversation,
+)
+from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.docker_runtime import routers
 from openhands.agent_server.docker_runtime.provisioning import RuntimeProvisioningStore
 from openhands.agent_server.docker_runtime.registry import (
@@ -24,14 +31,37 @@ from openhands.agent_server.docker_runtime.registry import (
 from openhands.agent_server.docker_runtime.routers import (
     delete_conversation,
     docker_conversation_router,
+    docker_session_sockets_router,
+    docker_sockets_router,
     proxy_conversation,
 )
 from openhands.agent_server.event_router import event_read_router
-from openhands.agent_server.models import UpdateSecretsRequest
+from openhands.agent_server.models import (
+    ConversationInfo,
+    StoredConversation,
+    UpdateSecretsRequest,
+)
+from openhands.agent_server.persistence import PersistedSettings, ServerStores
+from openhands.agent_server.server_context import server_context_of
+from openhands.sdk import LLM, Agent
 from openhands.sdk.conversation.request import ConversationContainerOptions
+from openhands.sdk.conversation.state import ConversationState
 from openhands.sdk.git.utils import run_git_command
 from openhands.sdk.profiles.agent_profile import LaunchedAgentProfile
 from openhands.sdk.secret import LookupSecret
+from openhands.sdk.security.confirmation_policy import NeverConfirm
+from openhands.sdk.utils import utc_now
+from openhands.sdk.workspace import LocalWorkspace
+from tests.agent_server.conftest import install_test_context
+
+
+def _app_with(registry: DockerConversationRegistry, service: AsyncMock) -> FastAPI:
+    """An app whose server context holds ``registry`` and ``service``."""
+    app = FastAPI()
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=service
+    )
+    return app
 
 
 def test_docker_mode_replaces_local_conversation_execution_routes(tmp_path):
@@ -113,8 +143,14 @@ def test_root_conversation_proxy_preserves_canonical_path(tmp_path, monkeypatch)
         secret_key=SecretStr("outer-key"),
     )
     app = FastAPI()
-    app.state.conversation_registry = DockerConversationRegistry(config)
-    app.state.conversation_service = AsyncMock()
+    add_domain_error_handler(app)
+    install_test_context(
+        app,
+        conversation_registry=DockerConversationRegistry(
+            config, ServerStores.from_config(config)
+        ),
+        conversation_service=AsyncMock(),
+    )
     app.include_router(docker_conversation_router, prefix="/api")
     conversation_id = uuid4()
     captured = {}
@@ -156,9 +192,12 @@ def test_worktree_start_forwards_only_mounted_host_paths(
         secret_key=SecretStr("outer-key"),
     )
     app = FastAPI()
-    registry = DockerConversationRegistry(config)
-    app.state.conversation_registry = registry
-    app.state.conversation_service = AsyncMock()
+    add_domain_error_handler(app)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
+    service = AsyncMock()
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=service
+    )
     app.include_router(docker_conversation_router, prefix="/api")
     monkeypatch.setattr(
         registry,
@@ -212,10 +251,13 @@ def test_runtime_credentials_and_release_use_the_existing_sdk_contract(
         stopped.append(conversation_id)
 
     app = FastAPI()
-    registry = DockerConversationRegistry(config)
+    add_domain_error_handler(app)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     registry.stop = stop
-    app.state.conversation_registry = registry
-    app.state.conversation_service = AsyncMock()
+    service = AsyncMock()
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=service
+    )
     app.include_router(docker_conversation_router, prefix="/api")
     with TestClient(app) as client:
         response = client.post(
@@ -229,9 +271,7 @@ def test_runtime_credentials_and_release_use_the_existing_sdk_contract(
             == 204
         )
     assert stopped == [conversation_id]
-    app.state.conversation_service.refresh_persisted_conversation.assert_awaited_once_with(
-        conversation_id
-    )
+    service.refresh_persisted_conversation.assert_awaited_once_with(conversation_id)
 
 
 def test_runtime_release_prunes_cache_but_keeps_conversation_state(
@@ -242,7 +282,7 @@ def test_runtime_release_prunes_cache_but_keeps_conversation_state(
         conversations_path=tmp_path / "conversations",
         secret_key=SecretStr("outer-key"),
     )
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     conversation_id = uuid4()
     registry.provisioning.create(conversation_id)
     conversation_dir = registry.conversation_dir(conversation_id)
@@ -264,8 +304,11 @@ def test_runtime_release_prunes_cache_but_keeps_conversation_state(
     )
 
     app = FastAPI()
-    app.state.conversation_registry = registry
-    app.state.conversation_service = AsyncMock()
+    add_domain_error_handler(app)
+    service = AsyncMock()
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=service
+    )
     app.include_router(docker_conversation_router, prefix="/api")
     with TestClient(app) as client:
         response = client.delete(f"/api/conversations/{conversation_id}/runtime")
@@ -286,7 +329,7 @@ def test_runtime_info_marks_legacy_local_conversation_non_resumable(
         conversations_path=tmp_path / "conversations",
         secret_key=SecretStr("outer-key"),
     )
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     legacy_id = uuid4()
     legacy_dir = registry.conversation_dir(legacy_id)
     legacy_dir.mkdir(parents=True)
@@ -299,7 +342,8 @@ def test_runtime_info_marks_legacy_local_conversation_non_resumable(
     (docker_dir / "meta.json").write_text("{}")
 
     app = FastAPI()
-    app.state.conversation_registry = registry
+    add_domain_error_handler(app)
+    install_test_context(app, conversation_registry=registry)
     app.include_router(docker_conversation_router, prefix="/api")
     with TestClient(app) as client:
         legacy = client.get(f"/api/conversations/{legacy_id}/runtime")
@@ -319,6 +363,153 @@ def test_runtime_info_marks_legacy_local_conversation_non_resumable(
     }
 
 
+def test_archive_stops_runtime_and_unarchive_stays_cold(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistence"))
+    config = Config(
+        conversations_path=tmp_path / "conversations",
+        secret_key=SecretStr("outer-key"),
+    )
+    conversation_id = uuid4()
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
+    registry.provisioning.create(conversation_id)
+    transitions = []
+    registry.stop = AsyncMock(side_effect=lambda _: transitions.append("stop"))
+    archived_at = utc_now()
+    conversation = ConversationInfo(
+        id=conversation_id,
+        workspace=LocalWorkspace(working_dir="/workspace"),
+        agent=Agent(llm=LLM(model="test-model"), tools=[]),
+    )
+    service = AsyncMock()
+
+    async def set_archived(_, *, archived):
+        transitions.append("archive" if archived else "unarchive")
+        return (
+            conversation.model_copy(update={"archived_at": archived_at})
+            if archived
+            else conversation
+        )
+
+    service.set_conversation_archived.side_effect = set_archived
+
+    app = FastAPI()
+    add_domain_error_handler(app)
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=service
+    )
+    app.include_router(docker_conversation_router, prefix="/api")
+    with TestClient(app) as client:
+        archived = client.post(f"/api/conversations/{conversation_id}/archive")
+        unarchived = client.post(f"/api/conversations/{conversation_id}/unarchive")
+
+    assert archived.status_code == 200
+    assert archived.json()["archived_at"] == archived_at.isoformat().replace(
+        "+00:00", "Z"
+    )
+    assert unarchived.status_code == 200
+    assert unarchived.json()["archived_at"] is None
+    registry.stop.assert_awaited_once_with(conversation_id)
+    service.set_conversation_archived.assert_has_awaits(
+        [
+            call(conversation_id, archived=True),
+            call(conversation_id, archived=False),
+        ]
+    )
+    assert transitions == ["stop", "archive", "unarchive"]
+
+
+@pytest.mark.asyncio
+async def test_archive_keeps_metadata_written_by_stopping_runtime(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistence"))
+    config = Config(
+        conversations_path=tmp_path / "conversations",
+        secret_key=SecretStr("outer-key"),
+    )
+    conversation_id = uuid4()
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
+    registry.provisioning.create(conversation_id)
+    directory = registry.conversation_dir(conversation_id)
+    directory.mkdir(parents=True)
+    stored = StoredConversation(
+        id=conversation_id,
+        workspace=LocalWorkspace(working_dir="/workspace"),
+        confirmation_policy=NeverConfirm(),
+    )
+    (directory / "meta.json").write_text(stored.model_dump_json())
+    (directory / "base_state.json").write_text(
+        ConversationState(
+            id=conversation_id,
+            agent=Agent(llm=LLM(model="test-model"), tools=[]),
+            workspace=stored.workspace,
+            confirmation_policy=stored.confirmation_policy,
+        ).model_dump_json()
+    )
+
+    async def inner_runtime_shutdown(_):
+        runtime_stored = stored.model_copy(update={"title": "Title set by runtime"})
+        (directory / "meta.json").write_text(runtime_stored.model_dump_json())
+
+    registry.stop = AsyncMock(side_effect=inner_runtime_shutdown)
+
+    app = FastAPI()
+    add_domain_error_handler(app)
+    app.include_router(docker_conversation_router, prefix="/api")
+    async with ConversationService(
+        conversations_dir=config.conversations_path
+    ) as service:
+        install_test_context(
+            app, conversation_registry=registry, conversation_service=service
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                f"/api/conversations/{conversation_id}/archive"
+            )
+
+    assert response.status_code == 200
+    assert response.json()["title"] == "Title set by runtime"
+    persisted = json.loads((directory / "meta.json").read_text())
+    assert persisted["title"] == "Title set by runtime"
+    assert persisted["archived_at"] is not None
+
+
+def test_archived_conversation_cannot_start_a_runtime(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistence"))
+    config = Config(
+        conversations_path=tmp_path / "conversations",
+        secret_key=SecretStr("outer-key"),
+    )
+    conversation_id = uuid4()
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
+    registry.provisioning.create(conversation_id)
+    directory = registry.conversation_dir(conversation_id)
+    directory.mkdir(parents=True)
+    (directory / "meta.json").write_text('{"archived_at":"2026-08-14T00:00:00+00:00"}')
+
+    app = FastAPI()
+    add_domain_error_handler(app)
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=AsyncMock()
+    )
+    app.include_router(docker_conversation_router, prefix="/api")
+    with TestClient(app) as client:
+        start = client.post(
+            "/api/conversations", json={"conversation_id": str(conversation_id)}
+        )
+        reprovision = client.post(
+            f"/api/conversations/{conversation_id}/runtime/reprovision"
+        )
+        proxy = client.get(f"/api/conversations/{conversation_id}/run")
+
+    assert start.status_code == 409
+    assert reprovision.status_code == 409
+    assert proxy.status_code == 409
+    assert registry.get(conversation_id) is None
+
+
 def test_docker_event_history_reads_persistence_without_starting_a_container(
     tmp_path, monkeypatch
 ):
@@ -327,17 +518,18 @@ def test_docker_event_history_reads_persistence_without_starting_a_container(
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     registry.provisioning.create(conversation_id)
     registry.get_or_create = AsyncMock()
     event_service = SimpleNamespace(
         search_events=AsyncMock(return_value={"items": [], "next_page_id": None})
     )
     app = FastAPI()
-    app.state.conversation_registry = registry
-    app.state.conversation_service = SimpleNamespace(
-        get_persisted_event_service=AsyncMock(return_value=event_service),
-        get_event_service=AsyncMock(),
+    add_domain_error_handler(app)
+    service = AsyncMock()
+    service.get_persisted_event_service.return_value = event_service
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=service
     )
     app.include_router(event_read_router, prefix="/api")
 
@@ -348,10 +540,8 @@ def test_docker_event_history_reads_persistence_without_starting_a_container(
 
     assert response.status_code == 200
     assert response.json() == {"items": [], "next_page_id": None}
-    app.state.conversation_service.get_persisted_event_service.assert_awaited_once_with(
-        conversation_id
-    )
-    app.state.conversation_service.get_event_service.assert_not_awaited()
+    service.get_persisted_event_service.assert_awaited_once_with(conversation_id)
+    service.get_event_service.assert_not_awaited()
     registry.get_or_create.assert_not_awaited()
 
 
@@ -362,7 +552,7 @@ def test_delete_stops_runtime_before_removing_outer_owned_state(tmp_path, monkey
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     registry.provisioning.create(conversation_id)
     conversation_dir = registry.conversation_dir(conversation_id)
     conversation_dir.mkdir(parents=True)
@@ -372,17 +562,18 @@ def test_delete_stops_runtime_before_removing_outer_owned_state(tmp_path, monkey
     registry.stop = AsyncMock()
 
     app = FastAPI()
-    app.state.conversation_registry = registry
-    app.state.conversation_service = AsyncMock()
+    add_domain_error_handler(app)
+    service = AsyncMock()
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=service
+    )
     app.include_router(docker_conversation_router, prefix="/api")
     with TestClient(app) as client:
         response = client.delete(f"/api/conversations/{conversation_id}")
 
     assert response.status_code == 200
     registry.stop.assert_awaited_once_with(conversation_id)
-    app.state.conversation_service.refresh_persisted_conversation.assert_awaited_once_with(
-        conversation_id
-    )
+    service.refresh_persisted_conversation.assert_awaited_once_with(conversation_id)
     assert not conversation_dir.exists()
     assert not runtime_dir.exists()
 
@@ -407,7 +598,7 @@ def test_delete_unregisters_host_worktree_before_removing_runtime(
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     identity = registry.provisioning.create(
         conversation_id, workspace_path=repository
     ).model_copy(update={"worktree_repository_path": repository})
@@ -442,8 +633,11 @@ def test_delete_unregisters_host_worktree_before_removing_runtime(
     registry.stop = AsyncMock()
 
     app = FastAPI()
-    app.state.conversation_registry = registry
-    app.state.conversation_service = AsyncMock()
+    add_domain_error_handler(app)
+    service = AsyncMock()
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=service
+    )
     app.include_router(docker_conversation_router, prefix="/api")
     with TestClient(app) as client:
         response = client.delete(f"/api/conversations/{conversation_id}")
@@ -479,7 +673,7 @@ def test_cleanup_worktree_is_idempotent(tmp_path, monkeypatch):
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     identity = registry.provisioning.create(
         conversation_id, workspace_path=repository
     ).model_copy(update={"worktree_repository_path": repository})
@@ -525,7 +719,7 @@ def test_failed_delete_keeps_docker_ownership_until_state_is_removed(
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     registry.provisioning.create(conversation_id)
     conversation_dir = registry.conversation_dir(conversation_id)
     conversation_dir.mkdir(parents=True)
@@ -540,8 +734,11 @@ def test_failed_delete_keeps_docker_ownership_until_state_is_removed(
 
     monkeypatch.setattr(routers, "safe_rmtree", fail_conversation_delete)
     app = FastAPI()
-    app.state.conversation_registry = registry
-    app.state.conversation_service = AsyncMock()
+    add_domain_error_handler(app)
+    service = AsyncMock()
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=service
+    )
     app.include_router(docker_conversation_router, prefix="/api")
 
     with TestClient(app, raise_server_exceptions=False) as client:
@@ -559,7 +756,7 @@ async def test_delete_blocks_runtime_restart_while_container_stops(tmp_path):
         secret_key=SecretStr("outer-key"),
     )
     conversation_id = uuid4()
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     registry.provisioning.create(conversation_id)
     conversation_dir = registry.conversation_dir(conversation_id)
     conversation_dir.mkdir(parents=True)
@@ -572,23 +769,14 @@ async def test_delete_blocks_runtime_restart_while_container_stops(tmp_path):
         await allow_stop.wait()
 
     registry.stop = stop
-    request = Request(
-        {
-            "type": "http",
-            "method": "DELETE",
-            "path": f"/api/conversations/{conversation_id}",
-            "query_string": b"",
-            "headers": [],
-            "app": SimpleNamespace(
-                state=SimpleNamespace(
-                    conversation_registry=registry,
-                    conversation_service=AsyncMock(),
-                )
-            ),
-        }
-    )
 
-    deletion = asyncio.create_task(delete_conversation(conversation_id, request))
+    deletion = asyncio.create_task(
+        delete_conversation(
+            conversation_id,
+            conversation_registry=registry,
+            conversation_service=AsyncMock(),
+        )
+    )
     await stop_started.wait()
     with pytest.raises(RuntimeError, match="Conversation is being deleted"):
         await registry.get_or_create(conversation_id)
@@ -607,7 +795,7 @@ async def test_secret_updates_are_materialized_and_profile_scoped(
         conversations_path=tmp_path / "conversations",
         secret_key=SecretStr("outer-key"),
     )
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     conversation_id = uuid4()
     identity = registry.provisioning.create(conversation_id).model_copy(
         update={
@@ -660,6 +848,7 @@ async def test_secret_updates_are_materialized_and_profile_scoped(
             "more_body": False,
         }
 
+    service = AsyncMock()
     request = Request(
         {
             "type": "http",
@@ -667,24 +856,23 @@ async def test_secret_updates_are_materialized_and_profile_scoped(
             "path": f"/api/conversations/{conversation_id}/secrets",
             "query_string": b"",
             "headers": [(b"content-type", b"application/json")],
-            "app": SimpleNamespace(
-                state=SimpleNamespace(
-                    conversation_registry=registry,
-                    conversation_service=AsyncMock(),
-                )
-            ),
+            "app": _app_with(registry, service),
         },
         receive,
     )
-    await proxy_conversation(conversation_id, "secrets", request)
+    await proxy_conversation(
+        conversation_id,
+        "secrets",
+        request,
+        conversation_registry=registry,
+        conversation_service=service,
+    )
 
     forwarded = UpdateSecretsRequest.model_validate_json(captured["body"])
     assert set(forwarded.secrets) == {"ALLOWED"}
     assert forwarded.secrets["ALLOWED"].get_value() == "resolved-ALLOWED"
     assert looked_up == ["http://outer/api/settings/secrets/ALLOWED"]
-    request.app.state.conversation_service.refresh_persisted_conversation.assert_awaited_once_with(
-        conversation_id
-    )
+    service.refresh_persisted_conversation.assert_awaited_once_with(conversation_id)
 
 
 def _docker_start_app(
@@ -696,10 +884,13 @@ def _docker_start_app(
         workspace_path=tmp_path / "workspaces",
         secret_key=SecretStr("outer-key"),
     )
-    registry = DockerConversationRegistry(config)
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     app = FastAPI()
-    app.state.conversation_registry = registry
-    app.state.conversation_service = AsyncMock()
+    add_domain_error_handler(app)
+    service = AsyncMock()
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=service
+    )
     app.include_router(docker_conversation_router, prefix="/api")
     return app, registry
 
@@ -775,9 +966,9 @@ def test_a_successful_start_returns_the_inner_status_and_releases_its_lease(
     assert response.status_code == 201
     assert response.json()["id"] == str(conversation_id)
     assert not registry.has_active_leases(conversation_id)
-    app.state.conversation_service.refresh_persisted_conversation.assert_awaited_once_with(
-        conversation_id
-    )
+    service = server_context_of(app).conversation_service
+    assert isinstance(service, AsyncMock)
+    service.refresh_persisted_conversation.assert_awaited_once_with(conversation_id)
 
 
 def test_a_symlinked_conversation_dir_is_rejected(tmp_path, monkeypatch):
@@ -849,3 +1040,227 @@ def test_invalid_container_options_are_rejected(tmp_path, monkeypatch):
 
     assert response.status_code == 422
     assert registry.provisioning.load_optional(conversation_id) is None
+
+
+@pytest.mark.asyncio
+async def test_expiration_is_independent_of_archive_and_unarchive(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistence"))
+    config = Config(
+        conversations_path=tmp_path / "conversations",
+        workspace_path=tmp_path / "workspaces",
+        secret_key=SecretStr("outer-key"),
+        conversation_storage_retention_days=1,
+    )
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
+    conversation_id = uuid4()
+    identity = registry.provisioning.create(conversation_id)
+    workspace = identity.workspace_path
+    (workspace / "main.py").write_text("print('retained until expiry')")
+    directory = registry.conversation_dir(conversation_id)
+    directory.mkdir(parents=True)
+    stored = StoredConversation(
+        id=conversation_id,
+        workspace=LocalWorkspace(working_dir=str(workspace)),
+        confirmation_policy=NeverConfirm(),
+    )
+    (directory / "meta.json").write_text(stored.model_dump_json())
+    state = directory / "base_state.json"
+    state.write_text(
+        ConversationState(
+            id=conversation_id,
+            agent=Agent(llm=LLM(model="test-model"), tools=[]),
+            workspace=stored.workspace,
+            confirmation_policy=stored.confirmation_policy,
+        ).model_dump_json()
+    )
+    old = time.time() - 2 * 86400
+    os.utime(state, (old, old))
+
+    def reject_container_start(_):
+        pytest.fail("expired runtime must never start a container")
+
+    monkeypatch.setattr(registry, "_build_container", reject_container_start)
+    app = FastAPI()
+    add_domain_error_handler(app)
+    app.include_router(conversation_catalog_router, prefix="/api")
+    app.add_api_route("/api/conversations/{conversation_id}", get_conversation)
+    app.include_router(event_read_router, prefix="/api")
+    app.include_router(docker_conversation_router, prefix="/api")
+    service = ConversationService(conversations_dir=config.conversations_path)
+    registry.configure_service(service)
+    async with service:
+        install_test_context(
+            app, conversation_registry=registry, conversation_service=service
+        )
+        await registry.reclaimer.run_pass()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            info = (await client.get(f"/api/conversations/{conversation_id}")).json()
+            assert info["archived_at"] is None
+            assert info["runtime_info"]["can_resume"] is False
+            assert info["runtime_info"]["runtime_error"]["code"] == "runtime_expired"
+            assert not workspace.exists()
+            active = (await client.get("/api/conversations/search")).json()["items"]
+            assert [item["id"] for item in active] == [str(conversation_id)]
+
+            archived = await client.post(
+                f"/api/conversations/{conversation_id}/archive"
+            )
+            assert archived.status_code == 200
+            assert archived.json()["archived_at"] is not None
+            assert (await client.get("/api/conversations/search")).json()["items"] == []
+            archived_items = (
+                await client.get("/api/conversations/search", params={"archived": True})
+            ).json()["items"]
+            assert [item["id"] for item in archived_items] == [str(conversation_id)]
+
+            restored = await client.post(
+                f"/api/conversations/{conversation_id}/unarchive"
+            )
+            assert restored.status_code == 200
+            assert restored.json()["archived_at"] is None
+            assert restored.json()["runtime_info"] == info["runtime_info"]
+            for path in ("runtime/resume", "runtime/reprovision"):
+                response = await client.post(
+                    f"/api/conversations/{conversation_id}/{path}"
+                )
+                assert response.status_code == 410
+                assert "expired" in response.json()["detail"].lower()
+            history = await client.get(
+                f"/api/conversations/{conversation_id}/events/search"
+            )
+            assert history.status_code == 200
+            assert not workspace.exists()
+            assert (
+                await client.delete(f"/api/conversations/{conversation_id}")
+            ).status_code == 200
+            assert (
+                await client.get(f"/api/conversations/{conversation_id}")
+            ).status_code == 404
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    ("feature", "tail", "body"),
+    [
+        ("ask_user", "user_input/a/answer", {"action": "decline"}),
+        ("ask_user", "ask_user/answer", {"ask_id": "a", "option_index": 0}),
+    ],
+)
+def test_features_follow_the_host_switch_before_reaching_the_runtime(
+    tmp_path, monkeypatch, enabled, feature, tail, body
+):
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistence"))
+    config = Config(
+        conversations_path=tmp_path / "conversations",
+        secret_key=SecretStr("outer-key"),
+    )
+
+    def apply(settings: PersistedSettings) -> PersistedSettings:
+        settings.experimental_features = {feature: enabled}
+        return settings
+
+    stores = ServerStores.from_config(config)
+    stores.settings.update(apply)
+    app = FastAPI()
+    add_domain_error_handler(app)
+    install_test_context(
+        app,
+        conversation_registry=DockerConversationRegistry(config, stores),
+        conversation_service=AsyncMock(),
+    )
+    app.include_router(docker_conversation_router, prefix="/api")
+    conversation_id = uuid4()
+    forwarded = []
+
+    async def container(*_args):
+        return SimpleNamespace(host="http://inner", api_key="inner-key")
+
+    async def proxy(*_args, **kwargs):
+        forwarded.append(kwargs["upstream_path"])
+        return Response()
+
+    monkeypatch.setattr(
+        "openhands.agent_server.docker_runtime.routers._container", container
+    )
+    monkeypatch.setattr(
+        "openhands.agent_server.docker_runtime.routers.proxy_http", proxy
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/conversations/{conversation_id}/{tail}", json=body
+        )
+
+    if enabled:
+        assert response.status_code == 200
+        assert forwarded == [f"/api/conversations/{conversation_id}/{tail}"]
+    else:
+        assert response.status_code == 409
+        assert forwarded == []
+
+
+@pytest.fixture
+def docker_socket_app(tmp_path, monkeypatch, es384):
+    config = Config(
+        conversations_path=tmp_path / "conversations",
+        secret_key=SecretStr("outer-secret"),
+        session_api_keys=["outer-key"],
+        auth_public_keys=[es384.public_key_config()],
+    )
+    app = FastAPI()
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
+    install_test_context(
+        app, conversation_registry=registry, conversation_service=AsyncMock()
+    )
+    app.include_router(docker_sockets_router)
+    app.include_router(docker_session_sockets_router)
+    bridged = []
+
+    async def container(*_args):
+        return SimpleNamespace(host="http://inner", api_key="inner-key")
+
+    async def bridge(websocket, workspace, *, upstream_path):
+        bridged.append(upstream_path)
+        await websocket.close()
+
+    monkeypatch.setattr(routers, "_container", container)
+    monkeypatch.setattr(routers, "bridge_websocket", bridge)
+    return TestClient(app), bridged
+
+
+def test_docker_events_socket_bridges_after_jwt_first_message(docker_socket_app, es384):
+    client, bridged = docker_socket_app
+    conversation_id = uuid4()
+
+    with client.websocket_connect(f"/sockets/events/{conversation_id}") as ws:
+        ws.send_json({"type": "auth", "token": es384.token()})
+        ws.receive()
+
+    assert bridged == [f"/sockets/events/{conversation_id}"]
+
+
+def test_docker_events_socket_rejects_bad_jwt_without_reaching_the_container(
+    docker_socket_app, es384
+):
+    client, bridged = docker_socket_app
+
+    with client.websocket_connect(f"/sockets/events/{uuid4()}") as ws:
+        ws.send_json({"type": "auth", "token": es384.token(scope="init")})
+        assert ws.receive()["code"] == 4001
+
+    assert bridged == []
+
+
+def test_docker_session_socket_accepts_session_key_first_message(docker_socket_app):
+    client, bridged = docker_socket_app
+    conversation_id = uuid4()
+
+    with client.websocket_connect(f"/sockets/session/{conversation_id}") as ws:
+        ws.send_json({"type": "auth", "session_api_key": "outer-key"})
+        ws.receive()
+
+    assert bridged == [f"/sockets/session/{conversation_id}"]
