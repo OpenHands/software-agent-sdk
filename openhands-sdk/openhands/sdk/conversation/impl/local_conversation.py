@@ -12,7 +12,7 @@ from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
 
-from openhands.sdk.agent.acp_agent import ACPAgent
+from openhands.sdk.agent.acp_agent import ACP_LAST_PROMPT_USER_MESSAGE_ID, ACPAgent
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.stream_context import StreamProgressCallbackType
 from openhands.sdk.context.condenser import CondenserBase, LLMSummarizingCondenser
@@ -52,6 +52,8 @@ from openhands.sdk.event import (
     AgentErrorEvent,
     Condensation,
     CondensationRequest,
+    ConfirmationDecision,
+    ConfirmationDecisionEvent,
     Event,
     EventID,
     InterruptEvent,
@@ -170,7 +172,6 @@ from openhands.sdk.workspace import LocalWorkspace
 
 logger = get_logger(__name__)
 
-ACP_LAST_PROMPT_USER_MESSAGE_ID = "acp_last_prompt_user_message_id"
 ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
 ACP_SUPERSEDE_INFLIGHT_PROMPT = "acp_supersede_inflight_prompt"
 _RUNTIME_MCP_TIMEOUT_SECS = 30
@@ -603,6 +604,8 @@ class LocalConversation(BaseConversation):
         # for their results. They join the log once every call is answered:
         # nothing may sit between a tool call and its result. In memory only.
         self._pending_reactions: list[ReactionEvent] = []
+        # The thread and events of a batch being settled (see _settled_batch).
+        self._settling: tuple[int, list[Event]] | None = None
 
         def _flush_pending_reactions(e):
             if not self._pending_reactions or not isinstance(e, ObservationBaseEvent):
@@ -651,7 +654,21 @@ class LocalConversation(BaseConversation):
             self._visualizer = None
 
         # Compose the base callback chain (visualizer -> default -> user callbacks)
-        base_callback = BaseConversation.compose_callbacks(composed_list)
+        notify_all = BaseConversation.compose_callbacks(composed_list)
+        self._settled_observers: list[ConversationCallbackType] = (
+            [self._visualizer.on_event] if self._visualizer else []
+        ) + callback_list
+
+        def base_callback(e: Event) -> None:
+            settling = self._settling
+            if settling is None or settling[0] != threading.get_ident():
+                notify_all(e)
+                return
+            _default_callback(e)
+            settling[1].append(e)
+            _track_last_user_message(e)
+            _flush_pending_reactions(e)
+
         self._base_callback = base_callback  # Store for _ensure_plugins_loaded
 
         # Defer all hook setup to _ensure_plugins_loaded() for consistency
@@ -3781,32 +3798,149 @@ class LocalConversation(BaseConversation):
             else None
         )
 
+    def respond_to_confirmation(
+        self, accept: bool, reason: str = "User rejected the action"
+    ) -> None:
+        """Answer the tool calls waiting for confirmation with your decision.
+
+        Records the decision with :meth:`decide_pending_actions`. Accepting
+        then runs the conversation, as :meth:`run` does, and returns when that
+        run returns. Rejecting gives each waiting call a
+        ``UserRejectObservation`` with ``reason`` and leaves the conversation
+        idle, without running it.
+        """
+        self.decide_pending_actions(accept, reason)
+        if accept:
+            self.run()
+
+    def decide_pending_actions(
+        self, approve: bool, reason: str = "User rejected the action"
+    ) -> ConfirmationDecisionEvent | None:
+        """Record a caller's decision on the tool calls waiting for confirmation.
+
+        Saves a :class:`ConfirmationDecisionEvent` naming exactly the waiting
+        calls. It records what the caller allowed, not what ran: the calls'
+        own observations and errors show that. A rejection then rejects the
+        same calls as :meth:`reject_pending_actions` does. An approval only
+        records the decision; the next ``run()`` executes the calls, as
+        without it. Returns the saved event, or ``None`` when no call is
+        waiting for confirmation or this exact batch's approval is already
+        recorded.
+
+        For a rejection, callbacks see the decision only once it and every
+        rejection are appended to the event log and the in-memory status has
+        changed.
+        """
+        with self._state:
+            pending = ConversationState.get_unmatched_actions(
+                self._state.active_branch()
+            )
+            event: ConfirmationDecisionEvent | None = None
+            if (
+                pending
+                and self._state.execution_status
+                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+                and not (approve and self._approval_recorded(pending))
+            ):
+                event = ConfirmationDecisionEvent(
+                    decision=(
+                        ConfirmationDecision.APPROVED
+                        if approve
+                        else ConfirmationDecision.REJECTED
+                    ),
+                    action_ids=[action.id for action in pending],
+                )
+                event = cast(
+                    ConfirmationDecisionEvent, self._state._stamp_parent_id(event)
+                )
+            if approve:
+                if event is not None:
+                    self._on_event(event)
+            else:
+                self._reject_actions(pending, reason, decision=event)
+            return event
+
+    def _approval_recorded(self, pending: list[ActionEvent]) -> bool:
+        """Whether an approval of exactly ``pending`` follows those calls."""
+        action_ids = [action.id for action in pending]
+        unseen = set(action_ids)
+        for event in self._state.walk_back():
+            if (
+                isinstance(event, ConfirmationDecisionEvent)
+                and event.decision == ConfirmationDecision.APPROVED
+                and event.action_ids == action_ids
+            ):
+                return True
+            unseen.discard(event.id)
+            if not unseen:
+                return False
+        return False
+
     def reject_pending_actions(self, reason: str = "User rejected the action") -> None:
         """Reject all pending actions from the agent.
 
         This is a non-invasive method to reject actions between run() calls.
-        Also clears the agent_waiting_for_confirmation flag.
+        Also clears the agent_waiting_for_confirmation flag. It records no
+        :class:`ConfirmationDecisionEvent`, as it also serves automatic
+        rejections; use :meth:`respond_to_confirmation` for a caller's
+        explicit rejection.
         """
-        pending_actions = ConversationState.get_unmatched_actions(
-            self._state.active_branch()
-        )
-
         with self._state:
-            # Always clear the agent_waiting_for_confirmation flag
-            if (
-                self._state.execution_status
-                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
-            ):
-                self._state.transition(
-                    ConversationExecutionStatus.IDLE, "pending actions rejected"
-                )
+            self._reject_actions(
+                ConversationState.get_unmatched_actions(self._state.active_branch()),
+                reason,
+            )
 
-            if not pending_actions:
+    @contextlib.contextmanager
+    def _settled_batch(self) -> Iterator[None]:
+        """Append the block's events at once; announce them when it completes.
+
+        Must be called while holding ``self._state``. Each event is appended
+        to the event log as it is emitted. Event callbacks and the visualizer
+        see none of the block's events, including state updates published
+        through ``_on_event``, until the block completes: by then every event
+        record is appended and the in-memory state reflects the whole batch.
+        The base-state snapshot (for example ``execution_status``) is still
+        written later, when the state lock is released, as usual.
+
+        This is not a transaction. An event that fails to append raises at
+        once; records appended before it stay in the log, and none of the
+        block is announced. A nested block joins the outer batch. Callbacks
+        run after the batch is released, so they may emit events as usual.
+        """
+        thread = threading.get_ident()
+        if self._settling is not None and self._settling[0] == thread:
+            yield
+            return
+        batch: list[Event] = []
+        self._settling = (thread, batch)
+        try:
+            yield
+        finally:
+            self._settling = None
+        for event in batch:
+            for observer in self._settled_observers:
+                observer(event)
+
+    def _reject_actions(
+        self,
+        pending: Sequence[ActionEvent],
+        reason: str,
+        decision: ConfirmationDecisionEvent | None = None,
+    ) -> None:
+        """Record ``decision``, reject ``pending`` and leave confirmation.
+
+        Must be called while holding ``self._state``. Every event record is
+        appended before any callback sees one (see :meth:`_settled_batch`),
+        and the in-memory status changes last, once each call has its
+        rejection.
+        """
+        with self._settled_batch():
+            if decision is not None:
+                self._on_event(decision)
+            if not pending:
                 logger.warning("No pending actions to reject")
-                return
-
-            for action_event in pending_actions:
-                # Create rejection observation
+            for action_event in pending:
                 rejection_event = UserRejectObservation(
                     action_id=action_event.id,
                     tool_name=action_event.tool_name,
@@ -3822,6 +3956,13 @@ class LocalConversation(BaseConversation):
                 )
                 self._on_event(rejection_event)
                 logger.info(f"Rejected pending action: {action_event} - {reason}")
+            if (
+                self._state.execution_status
+                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+            ):
+                self._state.transition(
+                    ConversationExecutionStatus.IDLE, "pending actions rejected"
+                )
 
     def _emit_orphaned_action_errors(self) -> None:
         """Emit ``AgentErrorEvent`` for actions that have no observation.

@@ -61,8 +61,8 @@ def confirm_in_console(pending_actions) -> bool:
 def run_until_finished(conversation: BaseConversation, confirmer: Callable) -> None:
     """
     Drive the conversation until FINISHED.
-    If WAITING_FOR_CONFIRMATION, ask the confirmer;
-    on reject, call reject_pending_actions().
+    If WAITING_FOR_CONFIRMATION, ask the confirmer and pass its answer to
+    respond_to_confirmation(), which runs on approval and rejects otherwise.
     Preserves original error if agent waits but no actions exist.
     """
     while conversation.state.execution_status != ConversationExecutionStatus.FINISHED:
@@ -76,10 +76,12 @@ def run_until_finished(conversation: BaseConversation, confirmer: Callable) -> N
                     "⚠️ Agent is waiting for confirmation but no pending actions "
                     "were found. This should not happen."
                 )
-            if not confirmer(pending):
-                conversation.reject_pending_actions("User rejected the actions")
-                # Let the agent produce a new step or finish
-                continue
+            conversation.respond_to_confirmation(
+                accept=confirmer(pending), reason="User rejected the actions"
+            )
+            # Re-check the status: an approval has run; after a rejection the
+            # next run() lets the agent produce a new step or finish.
+            continue
 
         print("▶️  Running conversation.run()…")
         conversation.run()
@@ -140,6 +142,9 @@ print(
     "sets execution_status=WAITING_FOR_CONFIRMATION"
 )
 print("- User confirmation is handled via a single reusable function")
-print("- Rejection uses conversation.reject_pending_actions() and the loop continues")
+print(
+    "- conversation.respond_to_confirmation() records the decision; "
+    "approval runs, rejection lets the loop continue"
+)
 print("- Simple responses work normally without actions")
 print("- Confirmation policy is toggled with conversation.set_confirmation_policy()")

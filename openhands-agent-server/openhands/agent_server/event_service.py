@@ -135,6 +135,9 @@ INITIAL_STATE_PUSH_TIMEOUT_SECONDS = 0.5
 # join the agent once they are ready.
 MCP_STARTUP_BUDGET_SECONDS = 1.0
 _TITLE_CLOSE_GRACE_SECONDS = 1.0
+# How far back from the end of the log a conversation saved before
+# ConversationState.goal is searched for its last goal status, once per load.
+LEGACY_GOAL_STATUS_SCAN_LIMIT = 500
 
 
 logger = get_logger(__name__)
@@ -329,6 +332,7 @@ class EventService:
     _gateway_run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _active_gateway_runs: int = field(default=0, init=False)
     _callback_wrapper: AsyncCallbackWrapper | None = field(default=None, init=False)
+    _error_events_emitted: int = field(default=0, init=False)
     _lease: ConversationLease | None = field(default=None, init=False)
     _lease_generation: int | None = field(default=None, init=False)
     _lease_task: asyncio.Task | None = field(default=None, init=False)
@@ -919,6 +923,10 @@ class EventService:
                     )
         except Exception:
             logger.exception("Failed to mark the conversation as ERROR")
+
+    def _count_error_event(self, event: Event) -> None:
+        if isinstance(event, ConversationErrorEvent):
+            self._error_events_emitted += 1
 
     def _publish_error_event_sync(self, exc: BaseException) -> None:
         """Emit a ConversationErrorEvent so the UI sees the failure detail.
@@ -1559,7 +1567,7 @@ class EventService:
             plugins=self.stored.plugins,
             persistence_dir=str(self.conversations_dir),
             conversation_id=self.stored.id,
-            callbacks=[self._callback_wrapper],
+            callbacks=[self._count_error_event, self._callback_wrapper],
             token_callbacks=([_token_streaming_callback] if streaming_enabled else []),
             stream_callbacks=[_publish_stream_progress],
             max_iteration_per_run=self.stored.max_iterations,
@@ -1609,6 +1617,10 @@ class EventService:
 
         if not self._external_lease_renewal:
             self._lease_task = asyncio.create_task(self._renew_lease_loop())
+
+        # Before the state-change hook is wired, so this one-time copy for
+        # conversations saved before ConversationState.goal is not re-published.
+        await self.run_state_op(self._adopt_legacy_goal_status)
 
         # Register state change callback to automatically publish updates
         self._conversation._state.set_on_state_change(
@@ -1751,6 +1763,7 @@ class EventService:
         *,
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
+        approve_pending_actions: bool = False,
     ):
         """Run the conversation asynchronously in the background.
 
@@ -1761,6 +1774,13 @@ class EventService:
         subclasses) or whose agent only implements sync ``step()`` (no
         ``astep()`` override), the synchronous ``run()`` is executed
         in the thread pool as before.
+
+        With ``approve_pending_actions``, the caller's approval of the tool calls
+        waiting for confirmation is recorded once the run has a slot, so a run
+        refused as already running, for capacity, or by a pause, interrupt or
+        close that landed first records nothing. A stop that lands while the
+        approval is being recorded still wins: nothing runs, though the
+        approval, decided before that stop, stays in the history.
 
         Raises:
             ServiceInactive: If the service is inactive.
@@ -1811,30 +1831,39 @@ class EventService:
             # yields its permit and a competitor claims it. Only the first run
             # of a chain acquires capacity; the permit is returned once the
             # whole chain (plus any pin, e.g. a live /goal loop) is done.
-            owner = self._run_session_slot
-            new_owner = owner is None
-            if owner is None:
-                owner = (
-                    run_slot.share()
-                    if run_slot is not None
-                    else await RunSlot.acquire(
-                        self._run_semaphore, wait=wait_for_capacity
-                    )
-                )
+            session = self._run_session_slot
+            if session is not None:
+                held = session.share()
+                if run_slot is not None:
+                    # A reservation offered on top of an already-held session
+                    # is redundant; return it so it is not leaked.
+                    run_slot.release()
             elif run_slot is not None:
-                # A reservation offered on top of an already-held session is
-                # redundant; return it so it is not leaked.
-                run_slot.release()
-            if (
-                self._closing
-                or self._explicit_interrupt_generation != request_generation
-            ):
-                if new_owner:
-                    owner.release()
-                return
-            if new_owner:
-                self._run_session_slot = owner
-            slot = owner.share()
+                held = run_slot.share()
+            else:
+                held = await RunSlot.acquire(
+                    self._run_semaphore, wait=wait_for_capacity
+                )
+
+            def stopped() -> bool:
+                return (
+                    self._closing
+                    or self._explicit_interrupt_generation != request_generation
+                )
+
+            # ``held`` keeps the permit alive until the run below takes its own
+            # handles, even if the session permit is returned while the
+            # approval is being recorded, and is returned on every exit.
+            with held:
+                if stopped():
+                    return
+                if approve_pending_actions:
+                    await self.run_state_op(conversation.decide_pending_actions, True)
+                    if stopped():
+                        return
+                if self._run_session_slot is None:
+                    self._run_session_slot = held.share()
+                slot = held.share()
 
             worker: asyncio.Future | None = None
             heartbeat_stop: asyncio.Event | None = None
@@ -1855,6 +1884,7 @@ class EventService:
 
             async def _run_and_publish():
                 nonlocal worker, heartbeat_stop
+                error_events_before = self._error_events_emitted
                 try:
                     # Prefer the native async path when available so the event
                     # loop is free during LLM I/O.  Fall back to thread-pool
@@ -1933,12 +1963,19 @@ class EventService:
                     # _publish_state_update() surfaces the failure instead of a
                     # misleading non-error state.
                     #
-                    # Also surface the detail to the UI (issue #16686). A
-                    # ConversationRunError means run()/arun() already emitted its
-                    # own event, so skip it there to avoid duplicating the error.
-                    if not isinstance(exc, ConversationRunError):
+                    # Also surface the detail to the UI (issue #16686), unless
+                    # the run already emitted its own ConversationErrorEvent:
+                    # run()/arun() do so before raising ConversationRunError, and
+                    # ACPAgent.init_state does so before re-raising.
+                    if (
+                        not isinstance(exc, ConversationRunError)
+                        and self._error_events_emitted == error_events_before
+                    ):
                         await self.run_state_op(self._publish_error_event_sync, exc)
-                    elif exc.conversation_error is None:
+                    elif (
+                        isinstance(exc, ConversationRunError)
+                        and exc.conversation_error is None
+                    ):
                         # run() could not record its error (e.g. the disk is
                         # full). Notify subscribers without persisting it.
                         await self._pub_sub(
@@ -2170,24 +2207,22 @@ class EventService:
             status: GoalStatusName,
             verdict: GoalVerdict | None = None,
         ) -> None:
-            # Persist + publish a goal-status update so a UI can render a chip.
-            # ConversationStateUpdateEvent is not LLM-convertible, so it never
-            # enters the agent's or the judge's context.
-            event = ConversationStateUpdateEvent(
-                key="goal",
-                value=GoalStatus(
-                    active=active,
-                    status=status,
-                    iteration=controller.iteration,
-                    max_iterations=controller.max_iterations,
-                    objective=controller.objective,
-                    verdict=verdict,
-                ).model_dump(),
-            )
+            # Save the status on the conversation state. The state-change hook
+            # persists and publishes it as a ConversationStateUpdateEvent with
+            # key="goal", so a UI can render a chip. That event is not
+            # LLM-convertible, so it never enters the agent's or judge's context.
+            status_payload = GoalStatus(
+                active=active,
+                status=status,
+                iteration=controller.iteration,
+                max_iterations=controller.max_iterations,
+                objective=controller.objective,
+                verdict=verdict,
+            ).model_dump()
 
             def _persist() -> None:
                 with conversation._state:
-                    conversation._on_event(event)
+                    conversation._state.goal = status_payload
 
             await self.run_state_op(_persist)
 
@@ -2287,22 +2322,52 @@ class EventService:
         return True
 
     def _last_goal_loop_status(self) -> dict | None:
-        """Return the most recent goal-status payload, or None if there is none."""
+        """Return the most recent goal-status payload, or None if there is none.
+
+        Read from ``ConversationState.goal``; the event log is never searched.
+        """
         conversation = self._conversation
         if conversation is None:
             return None
         with conversation._state:
-            events = conversation._state.events
-            # Walk back lazily: the latest goal status is usually near the end,
-            # so this avoids reading the whole log from disk.
-            for i in range(len(events) - 1, -1, -1):
-                event = events[i]
-                if (
-                    isinstance(event, ConversationStateUpdateEvent)
-                    and event.key == "goal"
+            return conversation._state.goal
+
+    def _adopt_legacy_goal_status(self) -> None:
+        """Copy a goal status from the log tail into a state saved without one.
+
+        Conversations saved before ``ConversationState.goal`` existed keep their
+        goal status only as ``key="goal"`` events. Look for one among the last
+        ``LEGACY_GOAL_STATUS_SCAN_LIMIT`` events, never the whole log, and save
+        it on the state. Runs before the state-change hook is wired, so the
+        copy is saved without publishing a duplicate event. A goal status older
+        than the window is not found: that conversation reads as having no
+        goal loop to resume.
+        """
+        conversation = self._conversation
+        if conversation is None:
+            return
+        state = conversation._state
+        try:
+            with state:
+                if state.goal is not None:
+                    return
+                events = state.events
+                end = len(events)
+                for i in range(
+                    end - 1, max(end - LEGACY_GOAL_STATUS_SCAN_LIMIT, 0) - 1, -1
                 ):
-                    return event.value if isinstance(event.value, dict) else None
-        return None
+                    event = events[i]
+                    if (
+                        isinstance(event, ConversationStateUpdateEvent)
+                        and event.key == "goal"
+                    ):
+                        if isinstance(event.value, dict):
+                            state.goal = event.value
+                        return
+        except Exception:
+            # Best effort: an unreadable log must not keep the conversation
+            # from loading.
+            logger.warning("Could not read a legacy goal status", exc_info=True)
 
     def _reconcile_stale_goal_status(self) -> None:
         """Mark a goal status persisted as active, but with no loop, interrupted."""
@@ -2313,18 +2378,14 @@ class EventService:
                 return
             stale = GoalStatus.model_validate(last)
         except Exception:
-            # Best effort: an unreadable log must not keep the conversation
+            # Best effort: a malformed status must not keep the conversation
             # from loading.
             logger.warning("Could not check the last goal status", exc_info=True)
             return
-        event = ConversationStateUpdateEvent(
-            key="goal",
-            value=stale.model_copy(
-                update={"active": False, "status": "interrupted", "verdict": None}
-            ).model_dump(),
-        )
         with conversation._state:
-            conversation._on_event(event)
+            conversation._state.goal = stale.model_copy(
+                update={"active": False, "status": "interrupted", "verdict": None}
+            ).model_dump()
 
     async def resume_goal_loop(
         self, *, judge_llm: LLM | None = None, max_iterations: int | None = None
@@ -2382,7 +2443,7 @@ class EventService:
     async def respond_to_confirmation(self, request: ConfirmationResponseRequest):
         if request.accept:
             try:
-                await self.run()
+                await self.run(approve_pending_actions=True)
             except ConversationAlreadyRunning:
                 # A no-op success.
                 logger.debug("Confirmation accepted but conversation already running")
@@ -2460,10 +2521,12 @@ class EventService:
         return find_pending_user_input_back(events)
 
     async def reject_pending_actions(self, reason: str):
-        """Reject all pending actions and publish updated state."""
+        """Record the caller's rejection and reject all pending actions."""
         if not self._conversation:
             raise ServiceInactive()
-        await self.run_state_op(self._conversation.reject_pending_actions, reason)
+        await self.run_state_op(
+            self._conversation.decide_pending_actions, False, reason
+        )
 
     async def pause(self):
         if self._conversation:

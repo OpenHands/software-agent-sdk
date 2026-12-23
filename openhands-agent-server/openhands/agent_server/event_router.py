@@ -587,7 +587,7 @@ async def answer_ask_user(
     Saves the same `UserInputAnswerEvent` as the `user_input` route and
     returns it in this route's older shape.
 
-    Deprecated since v1.72.0 and scheduled for removal in v1.77.0.
+    Deprecated since v1.74.0 and scheduled for removal in v1.79.0.
     Use ``POST /conversations/{conversation_id}/user_input/{request_id}/answer``
     instead.
     """

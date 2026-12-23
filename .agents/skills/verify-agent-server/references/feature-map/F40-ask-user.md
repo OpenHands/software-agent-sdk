@@ -41,7 +41,7 @@ Source: `openhands-tools/openhands/tools/ask_user/`, `openhands-sdk/openhands/sd
 
 Needs: `llm`
 
-Routes: `POST /api/conversations/{conversation_id}/user_input/{request_id}/answer`, `POST /api/conversations/{conversation_id}/ask_user/answer` (deprecated since v1.72.0, removal in v1.77.0: `{ask_id, option_index?, text?}`, saves the same `UserInputAnswerEvent` and returns it as an `AskUserAnswerEvent`)
+Routes: `POST /api/conversations/{conversation_id}/user_input/{request_id}/answer`, `POST /api/conversations/{conversation_id}/ask_user/answer` (deprecated since v1.74.0, removal in v1.79.0: `{ask_id, option_index?, text?}`, saves the same `UserInputAnswerEvent` and returns it as an `AskUserAnswerEvent`)
 
 ## Sub-features
 

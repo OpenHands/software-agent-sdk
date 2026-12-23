@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import logging
 import os
 import signal
 import sys
@@ -30,6 +31,8 @@ import openhands.sdk.agent.acp_file_credentials as acp_file_credentials_module
 import openhands.sdk.utils.files as files_module
 from openhands.sdk.agent.acp_agent import (
     ACPAgent,
+    ACPAgentClosedError,
+    ACPTransportClosedError,
     _acp_error_detail,
     _acp_error_indicates_auth,
     _apply_acp_model,
@@ -57,6 +60,7 @@ from openhands.sdk.agent.acp_agent import (
     _stringify_acp_error_data,
     _strip_inherited_npm_env,
     _warn_auth_selection_failure,
+    _warn_unknown_acp_pricing,
     _with_codex_base_url,
 )
 from openhands.sdk.agent.acp_file_credentials import (
@@ -4579,7 +4583,7 @@ class TestACPCancelInflightToolCalls:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             agent.step(conversation, on_event=events.append)
 
         assert call_count == 2
@@ -6187,7 +6191,7 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             agent.step(conversation, on_event=events.append)
 
         assert call_count == 2
@@ -6275,7 +6279,7 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             with pytest.raises(ConnectionError, match="Persistent connection failure"):
                 agent.step(conversation, on_event=events.append)
 
@@ -6309,7 +6313,7 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             agent.step(conversation, on_event=events.append)
 
         assert call_count == 2
@@ -6374,13 +6378,400 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             with pytest.raises(ACPRequestError, match="Internal Server Error"):
                 agent.step(conversation, on_event=events.append)
 
         # Default max retries is 3, so 4 total attempts
         assert call_count == 4
         assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+    def test_close_during_prompt_aborts_without_retry_delay(self, tmp_path):
+        """``close()`` landing mid-prompt aborts now instead of sleeping.
+
+        Killing the subprocess surfaces as a retriable connection error, so
+        without the ``_closed`` check the turn waits out a full retry delay
+        before failing — defeating the point of closing to abort the turn.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        call_count = 0
+
+        def _fake_run_async(_coro, **_kwargs):
+            nonlocal call_count
+            call_count += 1
+            # What close() does on the other thread: _closed is set before
+            # teardown, then the runtime references are dropped.
+            agent._closed = True
+            agent._executor = None
+            raise ConnectionError("Connection closed")
+
+        mock_executor = MagicMock()
+        mock_executor.run_async = _fake_run_async
+        agent._executor = mock_executor
+
+        with patch.object(ACPAgent, "_wait_for_retry") as mock_wait:
+            with pytest.raises(ACPAgentClosedError):
+                agent.step(conversation, on_event=events.append)
+
+        assert call_count == 1
+        mock_wait.assert_not_called()
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
+
+    def test_close_during_retry_backoff_aborts_immediately(self, tmp_path):
+        """``close()`` during backoff wakes the wait instead of sleeping out.
+
+        With a 30 s retry delay configured, a close landing between attempts
+        must finish the turn immediately rather than waiting for the delay to
+        elapse before the next attempt notices teardown.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        call_count = 0
+
+        def _fake_run_async(_coro, **_kwargs):
+            nonlocal call_count
+            # ``close()`` also routes conn.close through run_async; only the
+            # prompt attempts count as retry attempts.
+            if getattr(_coro, "__name__", "") == "_prompt":
+                call_count += 1
+                raise ConnectionError("Connection reset by peer")
+            return None
+
+        mock_executor = MagicMock()
+        mock_executor.run_async = _fake_run_async
+        agent._executor = mock_executor
+
+        real_wait = agent._wait_for_retry
+        in_backoff = threading.Event()
+        errors: list[BaseException] = []
+
+        def _signalling_wait(delay):
+            in_backoff.set()
+            return real_wait(delay)
+
+        def _run():
+            try:
+                agent.step(conversation, on_event=events.append)
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        with (
+            patch.object(ACPAgent, "_wait_for_retry", side_effect=_signalling_wait),
+            patch("openhands.sdk.agent.acp_agent._ACP_PROMPT_RETRY_DELAYS", (30.0,)),
+        ):
+            worker = threading.Thread(target=_run, daemon=True)
+            worker.start()
+            assert in_backoff.wait(5.0), "prompt never reached retry backoff"
+            started = time.monotonic()
+            agent.close()
+            worker.join(timeout=5.0)
+            elapsed = time.monotonic() - started
+
+        assert not worker.is_alive()
+        assert elapsed < 5.0
+        assert call_count == 1
+        assert len(errors) == 1
+        assert isinstance(errors[0], ACPAgentClosedError)
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
+
+    def test_step_after_teardown_reports_closed_agent(self, tmp_path):
+        """A torn-down executor is reported as a closed agent, not a None deref."""
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+
+        agent._client = _OpenHandsACPBridge()
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+        agent._executor = None
+
+        with pytest.raises(ACPAgentClosedError):
+            agent.step(conversation, on_event=lambda _: None)
+
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+    def test_astep_after_teardown_reports_closed_agent(self, tmp_path):
+        """Async path guards the executor read the same way as :meth:`step`."""
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+
+        agent._client = _OpenHandsACPBridge()
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+        agent._executor = None
+
+        with pytest.raises(ACPAgentClosedError):
+            asyncio.run(agent.astep(conversation, on_event=lambda _: None))
+
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+    def test_step_transport_closed_after_close_reports_closed_agent(self, tmp_path):
+        """A transport drop racing with close() keeps the closed-agent code.
+
+        ``ACPTransportClosedError`` is a ``ConnectionError`` with its own
+        handler ahead of the retry branch, so without a ``_closed`` guard
+        there a close landing mid-prompt would surface as a generic
+        ``ACPPromptError`` / "Connection closed" instead of ``ACPAgentClosed``.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        agent._client = _OpenHandsACPBridge()
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        def _fake_run_async(_coro, **_kwargs):
+            agent._closed = True
+            raise ACPTransportClosedError("Connection closed")
+
+        mock_executor = MagicMock()
+        mock_executor.run_async = _fake_run_async
+        agent._executor = mock_executor
+
+        with pytest.raises(ACPAgentClosedError):
+            agent.step(conversation, on_event=events.append)
+
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
+
+    def test_astep_transport_closed_after_close_reports_closed_agent(self, tmp_path):
+        """Async path keeps ``ACPAgentClosed`` when close races a transport drop."""
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        agent._client = _OpenHandsACPBridge()
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        class _TransportClosedPortal:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                agent._closed = True
+                failed: Future = Future()
+                failed.set_exception(ACPTransportClosedError("Connection closed"))
+                return failed
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _TransportClosedPortal()
+        agent._executor = mock_executor
+
+        with pytest.raises(ACPAgentClosedError):
+            asyncio.run(agent.astep(conversation, on_event=events.append))
+
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
+
+    def test_close_during_astep_aborts_without_retry_delay(self, tmp_path):
+        """Async retry loop also stops as soon as teardown starts."""
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        call_count = 0
+
+        class _ClosingPortal:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                nonlocal call_count
+                call_count += 1
+                agent._closed = True
+                agent._executor = None
+                failed: Future = Future()
+                failed.set_exception(ConnectionError("Connection closed"))
+                return failed
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _ClosingPortal()
+        agent._executor = mock_executor
+
+        with pytest.raises(ACPAgentClosedError):
+            asyncio.run(agent.astep(conversation, on_event=events.append))
+
+        assert call_count == 1
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+    def test_close_during_astep_retry_backoff_aborts_immediately(self, tmp_path):
+        """Async retry backoff wakes on close instead of sleeping out the delay."""
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        class _FailingPortal:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                failed: Future = Future()
+                failed.set_exception(ConnectionError("Connection reset by peer"))
+                return failed
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _FailingPortal()
+        agent._executor = mock_executor
+
+        real_wait = agent._await_retry_delay
+        entered: list[asyncio.Event] = []
+
+        async def _run():
+            entered.append(asyncio.Event())
+
+            async def _signalling_wait(delay):
+                entered[0].set()
+                return await real_wait(delay)
+
+            with patch.object(
+                ACPAgent, "_await_retry_delay", side_effect=_signalling_wait
+            ):
+                task = asyncio.create_task(
+                    agent.astep(conversation, on_event=events.append)
+                )
+                await asyncio.wait_for(entered[0].wait(), 5.0)
+                started = time.monotonic()
+                agent.close()
+                with pytest.raises(ACPAgentClosedError):
+                    await task
+                return time.monotonic() - started
+
+        with patch("openhands.sdk.agent.acp_agent._ACP_PROMPT_RETRY_DELAYS", (30.0,)):
+            elapsed = asyncio.run(_run())
+
+        assert elapsed < 5.0
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
+
+    def test_astep_interrupt_during_retry_backoff_returns_promptly(self, tmp_path):
+        """Cancelling the async turn in backoff must not hold asyncio.run().
+
+        ``asyncio.run()`` shuts down the loop's default executor before it
+        returns; parking the backoff in ``asyncio.to_thread`` kept that
+        shutdown waiting for the rest of the delay after interrupt.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        class _Portal:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                future: Future = Future()
+                if getattr(fn, "__name__", "") == "_cancel":
+                    future.set_result(None)
+                else:
+                    future.set_exception(ConnectionError("Connection reset by peer"))
+                return future
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _Portal()
+        agent._executor = mock_executor
+
+        real_wait = agent._await_retry_delay
+        entered: list[asyncio.Event] = []
+
+        async def _run():
+            entered.append(asyncio.Event())
+
+            async def _signalling_wait(delay):
+                entered[0].set()
+                return await real_wait(delay)
+
+            with patch.object(
+                ACPAgent, "_await_retry_delay", side_effect=_signalling_wait
+            ):
+                task = asyncio.create_task(
+                    agent.astep(conversation, on_event=events.append)
+                )
+                await asyncio.wait_for(entered[0].wait(), 5.0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        with patch("openhands.sdk.agent.acp_agent._ACP_PROMPT_RETRY_DELAYS", (30.0,)):
+            started = time.monotonic()
+            asyncio.run(_run())
+            elapsed = time.monotonic() - started
+
+        assert elapsed < 5.0
+
+    def test_astep_reports_closed_agent_when_teardown_lands_between_retries(
+        self, tmp_path
+    ):
+        """The async path re-reads the executor per attempt, like ``step``.
+
+        Teardown that lands after a retriable failure leaves a dead portal
+        behind; reading it once up front would surface anyio's "portal is not
+        running" as a generic prompt error instead of a closed agent.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        call_count = 0
+
+        class _PortalTornDownAfterFirstAttempt:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                nonlocal call_count
+                call_count += 1
+                agent._executor = None
+                failed: Future = Future()
+                failed.set_exception(ConnectionError("Connection reset by peer"))
+                return failed
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _PortalTornDownAfterFirstAttempt()
+        agent._executor = mock_executor
+
+        with patch(
+            "openhands.sdk.agent.acp_agent._ACP_PROMPT_RETRY_DELAYS", (0.0, 0.0, 0.0)
+        ):
+            with pytest.raises(ACPAgentClosedError):
+                asyncio.run(agent.astep(conversation, on_event=events.append))
+
+        assert call_count == 1
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -6480,6 +6871,311 @@ class TestEstimateCostFromTokens:
             assert (
                 _estimate_cost_from_tokens("gemini-3-flash-preview", 1000, 500) == 0.0
             )
+
+    def test_cache_and_reasoning_tokens_are_priced(self):
+        """Cache and thought buckets are additive in ACP, so they add cost.
+
+        ``Usage.total_tokens`` is documented as the sum of all token types, so
+        ``cached_read_tokens`` is not contained in ``input_tokens`` the way
+        litellm/OpenAI report it.
+        """
+        mock_cost_map = {
+            "gemini-3-flash-preview": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 6e-07,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            cost = _estimate_cost_from_tokens(
+                "gemini-3-flash-preview",
+                1000,
+                500,
+                cache_read_tokens=900,
+                cache_write_tokens=50,
+                reasoning_tokens=30,
+            )
+
+        assert cost == pytest.approx(
+            1000 * 5e-07 + 500 * 3e-06 + 900 * 1e-07 + 50 * 6e-07 + 30 * 3e-06
+        )
+
+    def test_cache_tokens_fall_back_to_input_rate(self):
+        """Models without cache-specific rates price cache tokens as input."""
+        mock_cost_map = {
+            "some-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            cost = _estimate_cost_from_tokens(
+                "some-model", 0, 0, cache_read_tokens=100, cache_write_tokens=100
+            )
+
+        assert cost == pytest.approx(200 * 5e-07)
+
+    def test_explicit_zero_cache_rate_is_free(self):
+        """A rate of 0 means free, not missing.
+
+        ``deepseek/deepseek-chat`` and 30 other entries in litellm's cost map
+        set ``cache_creation_input_token_cost`` to 0, and 17 do the same for
+        ``cache_read_input_token_cost``.
+        """
+        mock_cost_map = {
+            "free-cache-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 0.0,
+                "cache_creation_input_token_cost": 0.0,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            cost = _estimate_cost_from_tokens(
+                "free-cache-model",
+                100,
+                0,
+                cache_read_tokens=1000,
+                cache_write_tokens=1000,
+            )
+
+        assert cost == pytest.approx(100 * 5e-07)
+
+    def test_unknown_model_warns(self, caplog):
+        """An unpriced model is surfaced instead of silently recording $0."""
+        _warn_unknown_acp_pricing.cache_clear()
+        with caplog.at_level(logging.WARNING):
+            assert _estimate_cost_from_tokens("unpriced-model-abc", 100, 50) == 0.0
+
+        assert any(
+            "unpriced-model-abc" in record.message for record in caplog.records
+        ), caplog.text
+
+    def test_unknown_model_warns_only_once_per_model(self, caplog):
+        """The warning does not repeat on every turn for the same model."""
+        _warn_unknown_acp_pricing.cache_clear()
+        with caplog.at_level(logging.WARNING):
+            _estimate_cost_from_tokens("unpriced-model-def", 100, 50)
+            _estimate_cost_from_tokens("unpriced-model-def", 100, 50)
+            _estimate_cost_from_tokens("unpriced-model-def", 100, 50)
+
+        matching = [r for r in caplog.records if "unpriced-model-def" in r.message]
+        assert len(matching) == 1, caplog.text
+
+    def test_zero_tokens_does_not_warn_for_unknown_model(self, caplog):
+        """A turn with no tokens is not an unpriced-model problem."""
+        _warn_unknown_acp_pricing.cache_clear()
+        with caplog.at_level(logging.WARNING):
+            assert _estimate_cost_from_tokens("unpriced-model-ghi", 0, 0) == 0.0
+
+        assert not [r for r in caplog.records if "unpriced-model-ghi" in r.message]
+
+
+# ---------------------------------------------------------------------------
+# _record_usage cost derivation
+# ---------------------------------------------------------------------------
+
+
+class TestRecordUsageDerivedCost:
+    """The token-derived estimate must not stack on top of provider cost."""
+
+    @staticmethod
+    def _make_response(input_tokens=1000, output_tokens=500):
+        response = MagicMock()
+        usage = MagicMock()
+        usage.input_tokens = input_tokens
+        usage.output_tokens = output_tokens
+        usage.cached_read_tokens = 0
+        usage.cached_write_tokens = 0
+        usage.thought_tokens = 0
+        response.usage = usage
+        return response
+
+    @staticmethod
+    def _make_usage_update(amount):
+        update = MagicMock()
+        update.cost = MagicMock()
+        update.cost.amount = amount
+        return update
+
+    def _make_agent_with_pricing(self):
+        agent = _make_agent(acp_model="priced-model")
+        agent._client = _OpenHandsACPBridge()
+        return agent
+
+    def test_derived_estimate_not_stacked_on_provider_cost(self):
+        """A repeated cumulative cost must not trigger a token-derived top-up.
+
+        The provider reports cumulative cost, so a second UsageUpdate carrying
+        the same amount yields ``delta == 0``. That must not be read as "the
+        provider never reported cost".
+        """
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(
+                self._make_response(),
+                "sess-1",
+                usage_update=self._make_usage_update(10.0),
+            )
+            assert agent.llm.metrics.accumulated_cost == pytest.approx(10.0)
+
+            agent._record_usage(
+                self._make_response(),
+                "sess-1",
+                usage_update=self._make_usage_update(10.0),
+            )
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(10.0)
+
+    def test_provider_reporting_zero_cost_blocks_the_derived_estimate(self):
+        """A first report of 0.0 still means the provider is reporting cost."""
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(
+                self._make_response(),
+                "sess-zero",
+                usage_update=self._make_usage_update(0.0),
+            )
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(0.0)
+
+    def test_derived_estimate_still_applies_without_provider_cost(self):
+        """gemini-cli style sessions keep deriving cost from tokens."""
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(self._make_response(), "sess-2", usage_update=None)
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(
+            1000 * 5e-07 + 500 * 3e-06
+        )
+
+    def test_missing_cost_update_after_provider_cost_does_not_derive(self):
+        """A turn that omits UsageUpdate.cost must not add a token estimate.
+
+        Provider cost is cumulative, so once a session has reported cost, an
+        omitted update is still covered by the provider's ledger. Deriving
+        from tokens on that turn and again on the next cumulative update
+        double-counts it (1.00 -> 1.0305 -> 1.2805 instead of 1.25).
+        """
+        agent = self._make_agent_with_pricing()
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=self._make_usage_update(1.0),
+            )
+            # Turn 2 omits the cumulative cost update but reports tokens.
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=None,
+            )
+            assert agent.llm.metrics.accumulated_cost == pytest.approx(1.0)
+
+            # Turn 3 resumes the cumulative ledger: only the delta is added.
+            agent._record_usage(
+                self._make_response(),
+                "sess-gap",
+                usage_update=self._make_usage_update(1.25),
+            )
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(1.25)
+
+    def test_cache_only_response_records_tokens_and_derived_cost(self):
+        """A cache-only turn is billed usage even with 0 input/output tokens."""
+        agent = self._make_agent_with_pricing()
+        response = self._make_response(input_tokens=0, output_tokens=0)
+        response.usage.cached_read_tokens = 8000
+        response.usage.cached_write_tokens = 100
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 6e-07,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(response, "sess-cache", usage_update=None)
+
+        usage = agent.llm.metrics.accumulated_token_usage
+        assert usage is not None
+        assert usage.cache_read_tokens == 8000
+        assert usage.cache_write_tokens == 100
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(
+            8000 * 1e-07 + 100 * 6e-07
+        )
+
+    def test_derived_estimate_prices_cache_buckets(self):
+        """The derived path forwards the cache/thought buckets it extracted."""
+        agent = self._make_agent_with_pricing()
+        response = self._make_response()
+        response.usage.cached_read_tokens = 900
+        response.usage.cached_write_tokens = 50
+        response.usage.thought_tokens = 30
+        mock_cost_map = {
+            "priced-model": {
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
+                "cache_read_input_token_cost": 1e-07,
+                "cache_creation_input_token_cost": 6e-07,
+            }
+        }
+        mock_litellm = MagicMock()
+        mock_litellm.model_cost = mock_cost_map
+
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            agent._record_usage(response, "sess-3", usage_update=None)
+
+        assert agent.llm.metrics.accumulated_cost == pytest.approx(
+            1000 * 5e-07 + 500 * 3e-06 + 900 * 1e-07 + 50 * 6e-07 + 30 * 3e-06
+        )
 
 
 # ---------------------------------------------------------------------------
