@@ -8,6 +8,7 @@ can equally back a status command, a stop hook, or a server endpoint.
 
 import contextlib
 import json
+import math
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -118,13 +119,18 @@ def _parse_verdict(message: Message) -> GoalVerdict:
         )
 
     try:
-        score = float(data.get("score", 0.0))
-    except (TypeError, ValueError):
-        score = 0.0
-    score = max(0.0, min(1.0, score))
-
+        raw_score = data.get("score")
+        if raw_score is None:
+            raw_score = 0.0
+        score = math.nan if isinstance(raw_score, bool) else float(raw_score)
+    except (TypeError, ValueError, OverflowError):
+        score = math.nan
+    if not math.isfinite(score) or type(data.get("complete")) is not bool:
+        return GoalVerdict(
+            score=0.0, complete=False, missing="Judge verdict could not be parsed."
+        )
     return GoalVerdict(
-        score=score,
-        complete=bool(data.get("complete", score >= 1.0)),
+        score=max(0.0, min(1.0, score)),
+        complete=data["complete"],
         missing=str(data.get("missing") or ""),
     )

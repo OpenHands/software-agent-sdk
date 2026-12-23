@@ -65,9 +65,9 @@ describe('RunNotStartedError', () => {
   it('is raised when an ask_user answer is saved but the run cannot start', async () => {
     const client = new ConversationClient({ host: HOST, fetch: capacityFull });
 
-    await expect(client.answerAskUser('c1', 'ask-1', { optionIndex: 0 })).rejects.toBeInstanceOf(
-      RunNotStartedError
-    );
+    await expect(
+      client.answerUserInput('c1', 'ask-1', { action: 'decline' })
+    ).rejects.toBeInstanceOf(RunNotStartedError);
   });
 
   it('is recognised across package copies by its brand, not by instanceof', () => {

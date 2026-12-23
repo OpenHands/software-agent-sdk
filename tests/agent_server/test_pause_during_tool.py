@@ -98,7 +98,14 @@ def _user(text: str) -> Message:
     return Message(role="user", content=[TextContent(text=text)])
 
 
-async def test_pause_returns_while_tool_runs(conversation_service, tmp_path):
+@pytest.mark.parametrize(
+    ("goal", "pause_count"),
+    [(False, 6), (True, 1), (True, 6)],
+    ids=["ordinary", "goal", "concurrent-goal-pauses"],
+)
+async def test_pause_returns_while_tool_runs(
+    conversation_service, tmp_path, goal, pause_count
+):
     (tmp_path / "ws").mkdir()
     llm = TestLLM.from_messages(
         [
@@ -123,31 +130,42 @@ async def test_pause_returns_while_tool_runs(conversation_service, tmp_path):
         workspace_dir=str(tmp_path / "ws"),
         usage_id="pause-during-tool",
         tools=[Tool(name=_PauseServerHoldTool.name)],
-        initial_text="start",
+        initial_text=None if goal else "start",
     )
     event_service = await conversation_service.get_event_service(info.id)
     assert event_service is not None
-    await event_service.run()
-    assert await asyncio.to_thread(STARTED.wait, TOOL_TIMEOUT_SECS)
-
-    # More concurrent pauses than the state executor has workers.
-    start = time.monotonic()
-    await asyncio.gather(
-        *(conversation_service.pause_conversation(info.id) for _ in range(6))
+    judge = TestLLM.from_messages(
+        [text_message('{"score": 1, "complete": true, "missing": ""}')],
+        usage_id="pause-judge",
     )
-    elapsed = time.monotonic() - start
-    status_while_running = (
-        await conversation_service.get_conversation(info.id)
-    ).execution_status
-    RELEASE.set()
+    if goal:
+        await event_service.start_goal_loop("start", judge_llm=judge)
+    else:
+        await event_service.run()
+    goal_task = event_service._goal_loop_task
+    assert await asyncio.to_thread(STARTED.wait, TOOL_TIMEOUT_SECS)
+    run_task = event_service._run_task
+    assert run_task is not None
+
+    start = time.monotonic()
+    try:
+        await asyncio.gather(
+            *(
+                conversation_service.pause_conversation(info.id)
+                for _ in range(pause_count)
+            )
+        )
+        elapsed = time.monotonic() - start
+        status_while_running = (
+            await conversation_service.get_conversation(info.id)
+        ).execution_status
+    finally:
+        RELEASE.set()
 
     conversation = event_service.get_conversation()
-    deadline = time.monotonic() + 10
-    while (
-        conversation.state.execution_status != ConversationExecutionStatus.PAUSED
-        and time.monotonic() < deadline
-    ):
-        await asyncio.sleep(0.05)
+    await asyncio.wait_for(run_task, timeout=10)
+    if goal_task is not None:
+        await asyncio.wait_for(asyncio.wait({goal_task}), timeout=10)
 
     assert elapsed < PAUSE_BUDGET_SECS
     assert status_while_running == ConversationExecutionStatus.RUNNING
@@ -158,12 +176,61 @@ async def test_pause_returns_while_tool_runs(conversation_service, tmp_path):
     assert sum(isinstance(e, ObservationEvent) for e in events) == 1
     assert llm.call_count == 1
 
-    await event_service.run()
-    deadline = time.monotonic() + 10
-    while (
-        conversation.state.execution_status != ConversationExecutionStatus.FINISHED
-        and time.monotonic() < deadline
-    ):
-        await asyncio.sleep(0.05)
+    if goal:
+        assert goal_task is not None and goal_task.cancelled()
+        assert conversation.state.goal is not None
+        assert conversation.state.goal["status"] == "interrupted"
+        assert judge.call_count == 0
+        assert event_service._goal_loop_task is None
+        assert event_service._run_session_pins == 0
+        assert event_service._run_session_slot is None
+
+        await event_service.resume_goal_loop(judge_llm=judge)
+        resumed_goal = event_service._goal_loop_task
+        assert resumed_goal is not None
+        await asyncio.wait_for(resumed_goal, timeout=10)
+        assert conversation.state.goal["status"] == "complete"
+        assert judge.call_count == 1
+    else:
+        await event_service.run()
+        resumed_run = event_service._run_task
+        assert resumed_run is not None
+        await asyncio.wait_for(resumed_run, timeout=10)
     assert conversation.state.execution_status == ConversationExecutionStatus.FINISHED
     assert llm.call_count == 2
+    assert sum(isinstance(e, ActionEvent) for e in conversation.state.events) == 1
+    assert event_service._run_session_pins == 0
+    assert event_service._run_session_slot is None
+
+
+async def test_cancel_goal_before_first_tick_without_wait(
+    conversation_service, tmp_path
+):
+    (tmp_path / "ws").mkdir()
+    llm = TestLLM.from_messages([text_message("answered")])
+    judge = TestLLM.from_messages([text_message('{"score": 1, "complete": true}')])
+    info = await start_conversation_with_test_llm(
+        conversation_service,
+        parent_llm=llm,
+        workspace_dir=str(tmp_path / "ws"),
+        usage_id="cancel-goal",
+        initial_text=None,
+    )
+    event_service = await conversation_service.get_event_service(info.id)
+    assert event_service is not None
+    semaphore = asyncio.Semaphore(1)
+    event_service._run_semaphore = semaphore
+
+    await event_service.start_goal_loop("start", judge_llm=judge)
+    task = event_service._goal_loop_task
+    assert task is not None
+    assert await event_service.stop_goal_loop(wait=False)
+    await asyncio.wait_for(asyncio.wait({task}), timeout=10)
+
+    assert task.cancelled()
+    assert event_service.get_conversation().state.goal is None
+    assert event_service._goal_loop_task is None
+    assert event_service._run_session_pins == 0
+    assert not semaphore.locked()
+    assert llm.call_count == 0
+    assert judge.call_count == 0

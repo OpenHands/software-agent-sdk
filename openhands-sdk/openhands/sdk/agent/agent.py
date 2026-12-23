@@ -267,6 +267,7 @@ class _ActionBatch:
     ends_turn: bool = False
     blocked_reasons: dict[str, str] = field(default_factory=dict)
     results_by_id: dict[str, list[Event]] = field(default_factory=dict)
+    discarded: list[ActionEvent] = field(default_factory=list)
 
     @staticmethod
     def _truncate_at_finish(
@@ -384,7 +385,11 @@ class _ActionBatch:
         span_owner: object | None = None,
     ) -> _ActionBatch:
         """Truncate, partition blocked actions, execute the rest, return the batch."""
-        action_events, has_finish = cls._truncate_at_finish(action_events)
+        kept, has_finish = cls._truncate_at_finish(action_events)
+        discarded = action_events[len(kept) :]
+        action_events = kept
+        for ae in discarded:
+            state.pop_blocked_action(ae.id)
 
         blocked_reasons: dict[str, str] = {}
         executable: list[ActionEvent] = []
@@ -411,6 +416,7 @@ class _ActionBatch:
             ends_turn=cls._ends_turn(executable, results_by_id, tools),
             blocked_reasons=blocked_reasons,
             results_by_id=results_by_id,
+            discarded=discarded,
         )
 
     @classmethod
@@ -432,7 +438,11 @@ class _ActionBatch:
         tool call runs in its own thread and multiple calls are
         dispatched concurrently via :func:`asyncio.gather`.
         """
-        action_events, has_finish = cls._truncate_at_finish(action_events)
+        kept, has_finish = cls._truncate_at_finish(action_events)
+        discarded = action_events[len(kept) :]
+        action_events = kept
+        for ae in discarded:
+            state.pop_blocked_action(ae.id)
 
         blocked_reasons: dict[str, str] = {}
         executable: list[ActionEvent] = []
@@ -464,6 +474,7 @@ class _ActionBatch:
             ends_turn=cls._ends_turn(executable, results_by_id, tools),
             blocked_reasons=blocked_reasons,
             results_by_id=results_by_id,
+            discarded=discarded,
         )
         if interrupted is not None:
             on_cancel(batch)
@@ -498,6 +509,26 @@ class _ActionBatch:
             else:
                 for event in self.results_by_id.get(ae.id, []):
                     on_event(event)
+
+        for ae in self.discarded:
+            error = AgentErrorEvent(
+                error=(
+                    "Tool call not executed: it came after the finish tool call "
+                    "in the same response."
+                ),
+                action_id=ae.id,
+                tool_name=ae.tool_name,
+                tool_call_id=ae.tool_call_id,
+                classification=AGENT_OUTCOME,
+            )
+            record_tool_result(
+                conversation,
+                name=extract_action_name(ae),
+                tool_call_id=ae.tool_call_id,
+                tool_input=ae.action,
+                tool_output=error.to_llm_message(),
+            )
+            on_event(error)
 
     def finalize(
         self,
