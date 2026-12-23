@@ -1675,7 +1675,12 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 )
                 return
 
-            arguments = fix_malformed_tool_arguments(arguments, tool.action_type)
+            argument_schema = (
+                tool.mcp_tool.input_schema
+                if isinstance(tool, MCPToolDefinition)
+                else tool.action_type
+            )
+            arguments = fix_malformed_tool_arguments(arguments, argument_schema)
             if tool.response_schema is not None:
                 arguments = fix_malformed_tool_arguments(
                     arguments, tool.response_schema
