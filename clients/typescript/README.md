@@ -6,6 +6,8 @@ The OpenHands Software Agent SDK provides Python, TypeScript, and REST APIs for 
 
 This client is **fully browser-compatible** and works without Node.js dependencies. File operations use browser-native APIs like `Blob`, `File`, and `FormData` instead of file system operations. Perfect for web applications, React apps, and other browser-based projects.
 
+It also runs on Node.js servers, which have the same Web APIs (`fetch`, `AbortSignal`, `Blob`, `FormData`). A server that runs agents for its own users can pass its own `fetch` and cancel each call (see [Embedding in a host application](#embedding-in-a-host-application)). The one Node-only path is `BashClient.batchGetEvents`, a GET request with a body, which browsers cannot send.
+
 ## Installation
 
 This package is published to npm and GitHub Packages from the `clients/typescript` directory of the OpenHands Software Agent SDK repository.
