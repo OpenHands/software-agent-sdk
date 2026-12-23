@@ -4,6 +4,7 @@ that writes, and every write that passes is logged."""
 import functools
 import json
 import re
+import subprocess
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -221,10 +222,6 @@ def test_issuer_key_listing_only_api_admits_no_readers(es384):
         ("GET", "/api/settings/secrets/GITHUB_TOKEN"),
         ("GET", "/api/file/download?path=/proc/self/environ"),
         ("GET", f"/api/conversations/{CID}/file/archive?path=/"),
-        # Git data and folder names for any path on the host.
-        ("GET", "/api/git/diff?path=/etc/hostname"),
-        ("GET", "/api/git/changes?path=/"),
-        ("GET", "/api/file/search_subdirs?path=/"),
         ("GET", "/api/git/repositories/search?query=x"),
         ("GET", "/api/marketplaces/catalog"),
         ("GET", "/api/llm/subscription/openai/status"),
@@ -575,3 +572,69 @@ def test_reader_state_update_has_no_llm_headers():
     assert hide_llm_headers(other) == other
     cleared = {"kind": "ConversationStateUpdateEvent", "key": "security_analyzer"}
     assert hide_llm_headers(cleared) == cleared  # search leaves out a null value
+
+
+def _git_repo(path: Path) -> Path:
+    path.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    (path / "a.txt").write_text("a\n")
+    return path
+
+
+def test_reader_gets_git_data_and_folders_inside_the_workspace_root(
+    make_client, reader, tmp_path
+):
+    repo = _git_repo(tmp_path / "root" / "repo")
+    client = make_client(workspace_root=tmp_path / "root")
+
+    changes = client.get("/api/git/changes", params={"path": str(repo)}, headers=reader)
+    folders = client.get(
+        "/api/file/search_subdirs", params={"path": str(repo.parent)}, headers=reader
+    )
+
+    assert changes.status_code == 200, changes.text
+    assert [c["path"] for c in changes.json()] == ["a.txt"]
+    assert [f["name"] for f in folders.json()["items"]] == ["repo"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/git/changes",
+        "/api/git/commits",
+        "/api/git/diff",
+        "/api/file/search_subdirs",
+    ],
+)
+def test_reader_is_refused_git_data_and_folders_outside_the_root(
+    make_client, reader, writer, tmp_path, path
+):
+    repo = _git_repo(tmp_path / "elsewhere")
+    root = tmp_path / "root"
+    root.mkdir()
+    client = make_client(workspace_root=root)
+    target = str(repo / "a.txt") if path.endswith("diff") else str(repo)
+
+    refused = client.get(path, params={"path": target}, headers=reader)
+
+    assert refused.status_code == 403
+    assert refused.json()["detail"] == (
+        "This file is outside the workspace folder, so it can't be read here"
+    )
+    assert client.get(path, params={"path": target}, headers=writer).is_success
+
+
+@pytest.mark.parametrize("role", ["reader", "writer"])
+def test_folder_listing_hides_server_state(make_client, request, tmp_path, role):
+    root = tmp_path / "root"
+    (root / "conversations").mkdir(parents=True)
+    (root / "project").mkdir()
+    client = make_client(workspace_root=root, conversations_path=root / "conversations")
+
+    folders = client.get(
+        "/api/file/search_subdirs",
+        params={"path": str(root)},
+        headers=request.getfixturevalue(role),
+    )
+
+    assert [f["name"] for f in folders.json()["items"]] == ["project"]

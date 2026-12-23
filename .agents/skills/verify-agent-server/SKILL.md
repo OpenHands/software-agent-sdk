@@ -179,7 +179,11 @@ control-agent-server stop                       # stops only this run; evidence 
   from output and evidence, including `--field` and `--print-header`. Only
   `api --unsafe-unredacted` with either flag returns raw secret values for a
   round trip; capture those directly in variables and keep them out of reports.
-  Evidence remains redacted. Keys, logs and state stay in `<run>/private/`.
+  Evidence remains redacted. Keys, logs and state stay in `<run>/private/`,
+  a link to `<runs>-private/<run>`: the run directory is the server's
+  `workspace_root` (file routes serve only inside it), and the keys sit
+  outside it. A second server's conversation needs its workspace inside that
+  run's directory (copy the fixture into `<run>/fixtures/`).
   Evidence is not automatically public: read it before publishing it.
 - **Cleanup** with `control-agent-server stop` (add `--purge-private` to delete
   keys, state and fixtures once the evidence is checked). It signals only the

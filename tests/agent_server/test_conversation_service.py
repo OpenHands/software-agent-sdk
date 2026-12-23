@@ -6194,3 +6194,13 @@ async def test_acp_startup_failure_yields_one_typed_error_event(tmp_path):
         ]
         assert errors == [("ACPSpawnError", "agent")]
         assert state.execution_status == ConversationExecutionStatus.ERROR
+
+
+def test_relative_worktree_root_is_anchored_at_the_server_folder(tmp_path, monkeypatch):
+    """Git resolves a relative worktree path inside the source repository, so
+    the service anchors the default ``workspace/worktrees`` where it starts."""
+    monkeypatch.chdir(tmp_path)
+
+    service = ConversationService(conversations_dir=tmp_path / "conversations")
+
+    assert service.conversation_worktree_root == tmp_path / "workspace" / "worktrees"

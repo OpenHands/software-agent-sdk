@@ -21,7 +21,6 @@ from openhands.agent_server.dependencies import (
     WORKSPACE_SESSION_COOKIE_NAME,
     get_conversation_service,
 )
-from openhands.agent_server.event_service import EventService
 from openhands.agent_server.session_key_hash import hash_session_api_key
 from openhands.agent_server.workspace_session import (
     MAX_WORKSPACE_SESSIONS,
@@ -50,18 +49,13 @@ def client_factory(tmp_path):
     ) -> TestClient:
         ws = workspace_dir if workspace_dir is not None else tmp_path
 
-        event_service = AsyncMock(spec=EventService)
-        event_service.stored = SimpleNamespace(
-            workspace=LocalWorkspace(working_dir=str(ws))
-        )
+        conversation = SimpleNamespace(workspace=LocalWorkspace(working_dir=str(ws)))
         conversation_service = AsyncMock(spec=ConversationService)
 
-        async def _get_event_service(cid: UUID):
-            if cid == conversation_id:
-                return event_service
-            return None
+        async def _get_conversation(cid: UUID):
+            return conversation if cid == conversation_id else None
 
-        conversation_service.get_event_service.side_effect = _get_event_service
+        conversation_service.get_conversation.side_effect = _get_conversation
 
         app = create_app(
             Config(
@@ -69,6 +63,7 @@ def client_factory(tmp_path):
                 session_api_key_hashes=list(session_api_key_hashes),
                 auth_public_keys=list(auth_public_keys),
                 web_url=web_url,
+                workspace_root=tmp_path,
             )
         )
         # Override the lifespan-managed conversation service with our mock.
