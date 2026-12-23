@@ -224,7 +224,7 @@ def _run_on_server(
 def _to_resource_content(
     server: str, content: mcp.types.ResourceContents
 ) -> MCPResourceContent:
-    common = {"server": server, "uri": str(content.uri), "mime_type": content.mimeType}
+    common = {"server": server, "uri": str(content.uri), "mime_type": content.mime_type}
     if isinstance(content, mcp.types.TextResourceContents):
         return MCPResourceContent(**common, text=content.text)
     if isinstance(content, mcp.types.BlobResourceContents):
@@ -243,11 +243,11 @@ def _to_prompt_content(
         return MCPPromptContent(type="text", text=content.text)
     if isinstance(content, mcp.types.ImageContent):
         return MCPPromptContent(
-            type="image", data_b64=content.data, mime_type=content.mimeType
+            type="image", data_b64=content.data, mime_type=content.mime_type
         )
     if isinstance(content, mcp.types.AudioContent):
         return MCPPromptContent(
-            type="audio", data_b64=content.data, mime_type=content.mimeType
+            type="audio", data_b64=content.data, mime_type=content.mime_type
         )
     if isinstance(content, mcp.types.EmbeddedResource):
         return MCPPromptContent(
@@ -270,7 +270,7 @@ async def _list_resources_op(client: MCPClient, server: str) -> MCPResourceListi
                 uri=str(r.uri),
                 name=r.name,
                 description=r.description,
-                mime_type=r.mimeType,
+                mime_type=r.mime_type,
                 size=r.size,
             )
             for r in raw_resources
@@ -278,11 +278,11 @@ async def _list_resources_op(client: MCPClient, server: str) -> MCPResourceListi
         templates=[
             MCPResourceTemplateInfo(
                 server=server,
-                uri_template=str(t.uriTemplate),
+                uri_template=str(t.uri_template),
                 name=t.name,
                 description=t.description,
-                mime_type=t.mimeType,
-                parameters=_uri_parameters(str(t.uriTemplate)),
+                mime_type=t.mime_type,
+                parameters=_uri_parameters(str(t.uri_template)),
             )
             for t in raw_templates
         ],
