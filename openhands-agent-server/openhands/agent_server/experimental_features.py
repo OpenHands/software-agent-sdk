@@ -120,6 +120,18 @@ MARKETPLACE = ExperimentalFeatureDefinition(
     ),
 )
 
+INTELLIGENT_UI = ExperimentalFeatureDefinition(
+    key="intelligent_ui",
+    label="Intelligent interface",
+    description=(
+        "A small helper model does little things for you: sums up what each "
+        "project conversation is doing, suggests a reply, and tidies garbled "
+        "answers from GLM models. It runs on a model you pick here, usually a "
+        "fraction of a cent per use. You see what it spent, and a daily limit "
+        "pauses these niceties when reached. Your agents keep working as before."
+    ),
+)
+
 EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
     ASK_USER,
     MESSAGE_EDITS,
@@ -127,6 +139,7 @@ EXPERIMENTAL_FEATURES: list[ExperimentalFeatureDefinition] = [
     FACTORY_DASHBOARDS,
     PROJECTS,
     MARKETPLACE,
+    INTELLIGENT_UI,
 ]
 
 

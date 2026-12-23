@@ -38,7 +38,9 @@ from openhands.agent_server.exceptions import (
     UnavailableAgentTool,
 )
 from openhands.agent_server.experimental_features import (
+    INTELLIGENT_UI,
     experimental_feature_tools,
+    feature_enabled_now,
     host_experimental_features,
 )
 from openhands.agent_server.launch import (
@@ -68,6 +70,7 @@ from openhands.agent_server.models import (
     StoredConversation,
     UpdateConversationRequest,
 )
+from openhands.agent_server.outward_cleanup import glm_cleanup
 from openhands.agent_server.persistence import (
     PersistedSettings,
     ServerStores,
@@ -3016,6 +3019,19 @@ class ConversationService:
 
         try:
             await event_service.start()
+            # Only conversations started with the Intelligent interface on get
+            # the cleanup, like the tools a switch adds; turning it off later
+            # stops it at once (the helper checks the switch on every call).
+            if await feature_enabled_now(
+                INTELLIGENT_UI.key, self.stores.settings if self.stores else None
+            ):
+                event_service.set_outward_text_filter(
+                    glm_cleanup(
+                        lambda: self.stores,
+                        event_service.agent_model,
+                        asyncio.get_running_loop(),
+                    )
+                )
             # Register subscribers after start() so subscribe_to_events runs
             # its initial-state push synchronously and any failure surfaces to
             # the caller instead of being silently logged on a later publish.

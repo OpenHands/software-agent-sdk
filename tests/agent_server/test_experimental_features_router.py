@@ -175,6 +175,7 @@ async def test_every_feature_is_listed_and_off(client):
         ("factory_dashboards", False),
         ("projects", False),
         ("marketplace", False),
+        ("intelligent_ui", False),
     ]
 
 

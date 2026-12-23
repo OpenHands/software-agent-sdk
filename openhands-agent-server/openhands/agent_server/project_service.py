@@ -24,6 +24,7 @@ from openhands.agent_server.experimental_features import (
     ASK_USER,
     feature_enabled_now,
 )
+from openhands.agent_server.intelligent_ui import summarize_turn
 from openhands.agent_server.launch import LaunchFailure
 from openhands.agent_server.models import (
     ConversationInfo,
@@ -37,6 +38,7 @@ from openhands.agent_server.persistence import PersistedSettings, ServerStores
 from openhands.agent_server.persistence.models import ProjectItem
 from openhands.agent_server.project_board import (
     AGENT_RESOLVE_NOTE,
+    SUMMARY_TAG_KEY,
     ConversationOutcomeSubscriber,
 )
 from openhands.agent_server.project_memory import MEMORY_INDEX, ProjectMemoryStore
@@ -116,9 +118,13 @@ PROJECT_COORDINATOR_TOOLS = (
 """Tools the server adds to a coordinator it starts with a new project."""
 
 
-RESERVED_TAG_KEYS = BOARD_TAG_KEYS | {PROJECT_TAG_KEY, PULL_REQUESTS_TAG_KEY}
-"""Tags the server owns on a project's members: membership, the board's state
-and the pull requests a member opened.
+RESERVED_TAG_KEYS = BOARD_TAG_KEYS | {
+    PROJECT_TAG_KEY,
+    PULL_REQUESTS_TAG_KEY,
+    SUMMARY_TAG_KEY,
+}
+"""Tags the server owns on a project's members: membership, the board's state,
+the pull requests a member opened and the helper's summary line.
 
 Only on a conversation whose ``project`` tag names an existing project, with
 Projects on (:meth:`ProjectService.member_of`). There a client's tag ``PATCH``
@@ -353,6 +359,11 @@ class ProjectService:
                 lambda: self.stores,
                 functools.partial(conversation_context, event_service),
                 lambda: event_service._conversation,
+            ),
+            summarize=functools.partial(
+                summarize_turn,
+                lambda: self.stores,
+                functools.partial(conversation_context, event_service),
             ),
         )
         try:
