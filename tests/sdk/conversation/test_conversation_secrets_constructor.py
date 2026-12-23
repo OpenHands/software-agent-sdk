@@ -1,6 +1,7 @@
 """Tests for Conversation constructor with secrets parameter."""
 
 import json
+import logging
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -425,152 +426,430 @@ def test_update_secrets_keeps_masking_shared_with_a_registry_held_from_before():
         conv.close()
 
 
-def test_load_under_a_key_that_cannot_decrypt_leaves_the_saved_state_alone():
-    """A conversation opened with the wrong key shows no credentials, and it
-    must not save that: once the right key is back, the agent's key and its
+URL = "https://secrets.example/token"
+
+
+def _cipher(key: str | None) -> Cipher | None:
+    return Cipher(key) if key else None
+
+
+@pytest.fixture
+def agent_with_key() -> Agent:
+    return Agent(
+        llm=LLM(model="gpt-4o-mini", api_key=SecretStr("agent-key"), usage_id="agent"),
+        tools=[],
+    )
+
+
+@pytest.fixture
+def reopen(tmp_path):
+    """Open the conversation kept in ``tmp_path`` under a key; ``None`` is a
+    process that has no key at all."""
+    opened: list[LocalConversation] = []
+
+    def _reopen(key, conversation_id=None, agent=None, secrets=None):
+        conversation = LocalConversation(
+            agent=agent,
+            workspace=str(tmp_path),
+            persistence_dir=str(tmp_path),
+            conversation_id=conversation_id,
+            cipher=_cipher(key),
+            secrets=secrets,
+            visualizer=None,
+        )
+        opened.append(conversation)
+        return conversation
+
+    yield _reopen
+    for conversation in opened:
+        conversation.close()
+
+
+def _agent_key(conversation: LocalConversation) -> str | None:
+    api_key = conversation.agent.llm.api_key
+    return api_key.get_secret_value() if isinstance(api_key, SecretStr) else None
+
+
+def _saved_state_file(directory) -> Path:
+    [base_state] = Path(directory).rglob(BASE_STATE)
+    return base_state
+
+
+def _assert_not_written(base_state: Path, saved: bytes) -> None:
+    # Compared as JSON first, so that a failure names the field that changed.
+    assert json.loads(base_state.read_bytes()) == json.loads(saved)
+    assert base_state.read_bytes() == saved
+
+
+def _read_back_under(key: str | None, source: SecretSource) -> SecretSource:
+    """The source as a server gets it from a copy it saved under ``right-key``
+    and reads with ``key``; ``None`` is a server that has no key any more."""
+    saved = source.model_dump(mode="json", context=cipher_context(Cipher("right-key")))
+    return type(source).model_validate(saved, context=cipher_context(_cipher(key)))
+
+
+@pytest.mark.parametrize("reader_key", ["another-key", None], ids=["other-key", "none"])
+def test_load_under_a_key_that_cannot_decrypt_leaves_the_saved_state_alone(
+    tmp_path, reopen, reader_key
+):
+    """A conversation opened without the right key shows no credentials, and
+    it must not save that: once the right key is back, the agent's key and its
     context secret are too."""
     agent = Agent(
         llm=LLM(model="gpt-4o-mini", api_key=SecretStr("agent-key"), usage_id="agent"),
         tools=[],
         agent_context=AgentContext(secrets={"CTX_TOKEN": "ctx-value"}),
     )
+    created = reopen("right-key", agent=agent)
+    conversation_id = created.id
+    created.close()
+    base_state = _saved_state_file(tmp_path)
+    saved = base_state.read_bytes()
 
-    with tempfile.TemporaryDirectory() as tmpdir:
+    reopen(reader_key, conversation_id).close()
 
-        def reopen(key: str, conversation_id=None, agent=None) -> LocalConversation:
-            return LocalConversation(
-                agent=agent,
-                workspace=tmpdir,
-                persistence_dir=tmpdir,
-                conversation_id=conversation_id,
-                cipher=Cipher(key),
-                visualizer=None,
-            )
-
-        created = reopen("right-key", agent=agent)
-        conversation_id = created.id
-        created.close()
-
-        reopen("another-key", conversation_id).close()
-
-        restored = reopen("right-key", conversation_id)
-        api_key = restored.agent.llm.api_key
-        assert isinstance(api_key, SecretStr)
-        assert api_key.get_secret_value() == "agent-key"
-        registry = restored.state.secret_registry
-        assert registry.get_secrets_as_env_vars("$CTX_TOKEN") == {
-            "CTX_TOKEN": "ctx-value"
-        }
-        restored.close()
+    _assert_not_written(base_state, saved)
+    restored = reopen("right-key", conversation_id)
+    assert _agent_key(restored) == "agent-key"
+    registry = restored.state.secret_registry
+    assert registry.get_secrets_as_env_vars("$CTX_TOKEN") == {"CTX_TOKEN": "ctx-value"}
 
 
-def _read_back_under(key: str, source: SecretSource) -> SecretSource:
-    """The source as a server gets it from a copy it saved under ``right-key``
-    and reads with ``key``."""
-    saved = source.model_dump(mode="json", context=cipher_context(Cipher("right-key")))
-    return type(source).model_validate(saved, context=cipher_context(Cipher(key)))
+@pytest.mark.parametrize("reader_key", ["another-key", None], ids=["other-key", "none"])
+def test_context_secrets_filled_in_on_a_load_that_cannot_decrypt_are_not_saved(
+    tmp_path, reopen, reader_key
+):
+    """A state written before secrets were saved at creation has the agent's
+    context secrets but no registry entries, so a load fills them in. A load
+    that cannot decrypt the state must not save it for that, also not for a
+    source that holds nothing encrypted and reads the same under any key."""
+    agent = Agent(
+        llm=LLM(model="gpt-4o-mini", api_key=SecretStr("agent-key"), usage_id="agent"),
+        tools=[],
+        agent_context=AgentContext(
+            secrets={
+                "CTX_TOKEN": "ctx-value",
+                "CTX_STATIC": StaticSecret(value=SecretStr("ctx-static")),
+                "CTX_LOOKUP": LookupSecret(url=URL),
+            }
+        ),
+    )
+    created = reopen("right-key", agent=agent)
+    conversation_id = created.id
+    created.close()
+    base_state = _saved_state_file(tmp_path)
+    older = json.loads(base_state.read_text())
+    older["secret_registry"]["secret_sources"] = {}
+    base_state.write_text(json.dumps(older))
+    saved = base_state.read_bytes()
+
+    opened = reopen(reader_key, conversation_id)
+    filled_in = set(opened.state.secret_registry.secret_sources)
+    opened.close()
+
+    assert filled_in == {"CTX_TOKEN", "CTX_STATIC", "CTX_LOOKUP"}
+    _assert_not_written(base_state, saved)
+    restored = reopen("right-key", conversation_id)
+    assert _agent_key(restored) == "agent-key"
+    registry = restored.state.secret_registry
+    assert registry.get_secrets_as_env_vars("$CTX_TOKEN $CTX_STATIC") == {
+        "CTX_TOKEN": "ctx-value",
+        "CTX_STATIC": "ctx-static",
+    }
+    assert registry.secret_sources["CTX_LOOKUP"] == LookupSecret(url=URL)
 
 
 @pytest.mark.parametrize(
-    ("source", "in_saved_state"),
+    ("sources", "in_saved_state", "reader_key"),
     [
-        (StaticSecret(value=SecretStr("start-value")), False),
-        (
-            LookupSecret(
-                url="https://secrets.example/token",
-                headers={"Authorization": "Bearer header-secret"},
-            ),
+        pytest.param(
+            {"START": StaticSecret(value=SecretStr("start-value"))},
             False,
+            "another-key",
+            id="static-new-name",
         ),
-        (
-            LookupSecret(
-                url="https://secrets.example/token",
-                headers={"Authorization": "Bearer header-secret"},
-            ),
+        pytest.param(
+            {"START": LookupSecret(url=URL, headers={"Authorization": "Bearer h"})},
+            False,
+            "another-key",
+            id="lookup-new-name",
+        ),
+        pytest.param(
+            {"START": LookupSecret(url=URL, headers={"Authorization": "Bearer h"})},
             True,
+            "another-key",
+            id="lookup-saved-name",
+        ),
+        pytest.param(
+            {"START": LookupSecret(url=URL)},
+            False,
+            "another-key",
+            id="lookup-without-headers-new-name",
+        ),
+        pytest.param(
+            {"START": LookupSecret(url=URL, headers={"Accept": "text/plain"})},
+            False,
+            "another-key",
+            id="lookup-plain-header-new-name",
+        ),
+        pytest.param(
+            {
+                "UNREADABLE": StaticSecret(value=SecretStr("start-value")),
+                "READABLE": LookupSecret(url=URL),
+            },
+            False,
+            "another-key",
+            id="mix-of-unreadable-and-readable-new-names",
+        ),
+        pytest.param(
+            {"START": StaticSecret(value=SecretStr("start-value"))},
+            False,
+            None,
+            id="static-new-name-reader-without-key",
+        ),
+        pytest.param(
+            {"START": StaticSecret(value=SecretStr("start-value"))},
+            True,
+            None,
+            id="static-saved-name-reader-without-key",
+        ),
+        pytest.param(
+            {"START": LookupSecret(url=URL)},
+            False,
+            None,
+            id="lookup-without-headers-new-name-reader-without-key",
         ),
     ],
-    ids=["static-new-name", "lookup-new-name", "lookup-saved-name"],
 )
-def test_secrets_passed_on_a_load_under_another_key_leave_the_saved_state_alone(
-    source, in_saved_state
+def test_secrets_passed_on_a_load_that_cannot_decrypt_leave_the_saved_state_alone(
+    tmp_path, agent_with_key, reopen, sources, in_saved_state, reader_key
 ):
     """A server that keeps its own copy of the start-time secrets passes it on
-    every load. Under a key that cannot decrypt, that copy must not be saved
-    over the state: the agent's key would stay lost once the right key is back."""
-    agent = Agent(
-        llm=LLM(model="gpt-4o-mini", api_key=SecretStr("agent-key"), usage_id="agent"),
-        tools=[],
+    every load. On a load that cannot decrypt the saved state, saving any of
+    it saves that state: the agent's key would stay lost once the right key
+    is back. That holds whatever the copy looks like."""
+    created = reopen(
+        "right-key", agent=agent_with_key, secrets=sources if in_saved_state else None
+    )
+    conversation_id = created.id
+    created.close()
+    base_state = _saved_state_file(tmp_path)
+    saved = base_state.read_bytes()
+
+    server_copy = {
+        name: _read_back_under(reader_key, source) for name, source in sources.items()
+    }
+    reopen(reader_key, conversation_id, secrets=server_copy).close()
+
+    _assert_not_written(base_state, saved)
+    assert _agent_key(reopen("right-key", conversation_id)) == "agent-key"
+
+
+def test_secret_passed_on_a_load_that_cannot_decrypt_is_usable_but_not_saved(
+    tmp_path, agent_with_key, reopen, caplog
+):
+    """A client can attach to a saved conversation with a credential it just
+    supplied. On a load that cannot decrypt the state the conversation can
+    use it, as before, and a warning says that it is not saved."""
+    created = reopen("right-key", agent=agent_with_key)
+    conversation_id = created.id
+    created.close()
+    base_state = _saved_state_file(tmp_path)
+    saved = base_state.read_bytes()
+
+    with caplog.at_level(logging.WARNING):
+        resumed = reopen("another-key", conversation_id, secrets={"FRESH": "plain"})
+
+    registry = resumed.state.secret_registry
+    assert registry.get_secrets_as_env_vars("$FRESH") == {"FRESH": "plain"}
+    _assert_not_written(base_state, saved)
+    assert any(
+        record.levelno == logging.WARNING and "FRESH" in record.getMessage()
+        for record in caplog.records
     )
 
-    with tempfile.TemporaryDirectory() as tmpdir:
 
-        def reopen(key: str, conversation_id=None, agent=None, secrets=None):
-            return LocalConversation(
-                agent=agent,
-                workspace=tmpdir,
-                persistence_dir=tmpdir,
-                conversation_id=conversation_id,
-                cipher=Cipher(key),
-                secrets=secrets,
-                visualizer=None,
-            )
+def test_secrets_passed_with_the_callers_own_agent_under_another_key_are_saved(
+    tmp_path, agent_with_key, reopen
+):
+    """Only a load that adopts the saved agent has a saved state to protect.
+    A caller who resumes with an agent of their own has replaced the saved
+    one, and the secrets passed along are saved as on any other start."""
+    created = reopen("right-key", agent=agent_with_key)
+    conversation_id = created.id
+    created.close()
 
+    reopen(
+        "another-key", conversation_id, agent=agent_with_key, secrets={"FRESH": "plain"}
+    ).close()
+
+    assert "FRESH" in _persisted_secret_names(str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("source", "saved_before"),
+    [
+        (StaticSecret(value=SecretStr("start-value")), None),
+        (
+            LookupSecret(
+                url=URL, headers={"Accept": "text/plain", "Authorization": "Bearer h"}
+            ),
+            None,
+        ),
+        (StaticSecret(value=SecretStr("new-value")), "old-value"),
+    ],
+    ids=["static-new-name", "lookup-new-name", "static-replaces-saved"],
+)
+def test_secrets_passed_on_a_load_under_the_right_key_are_registered(
+    agent_with_key, reopen, source, saved_before
+):
+    """The copy a server passes on a load it can decrypt is applied as before:
+    for a name the saved state lacks, and over a secret it holds."""
+    created = reopen(
+        "right-key",
+        agent=agent_with_key,
+        secrets={"START": saved_before} if saved_before else None,
+    )
+    conversation_id = created.id
+    created.close()
+
+    resumed = reopen(
+        "right-key",
+        conversation_id,
+        secrets={"START": _read_back_under("right-key", source)},
+    )
+
+    assert resumed.state.secret_registry.secret_sources["START"] == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        StaticSecret(value=SecretStr("start-value")),
+        LookupSecret(
+            url=URL, headers={"Accept": "text/plain", "Authorization": "Bearer h"}
+        ),
+    ],
+    ids=["static", "lookup"],
+)
+def test_undecrypted_copy_passed_under_the_right_key_keeps_the_saved_secret(
+    agent_with_key, reopen, source, caplog
+):
+    """After a load under another key a server's own copy holds the static
+    secret without its value and the lookup's secret header as cipher text.
+    Passed on the next load under the right key, that copy must not replace
+    the secret the state still holds, and a warning names it."""
+    created = reopen("right-key", agent=agent_with_key, secrets={"START": source})
+    conversation_id = created.id
+    created.close()
+
+    with caplog.at_level(logging.WARNING):
+        resumed = reopen(
+            "right-key",
+            conversation_id,
+            secrets={"START": _read_back_under("another-key", source)},
+        )
+
+    assert resumed.state.secret_registry.secret_sources["START"] == source
+    assert any(
+        record.levelno == logging.WARNING and "START" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "header", "in_saved_state"),
+    [
+        ("right-key", "X-Auth-Token", False),
+        ("right-key", "X-Tenant", True),
+        (None, "X-Auth-Token", True),
+    ],
+    ids=["new-name", "saved-name-plain-header", "saved-name-without-cipher"],
+)
+def test_lookup_with_a_token_of_another_system_passed_on_a_resume_is_registered(
+    agent_with_key, reopen, key, header, in_saved_state
+):
+    """Tokens of other systems start like this SDK's cipher text. A lookup
+    that carries one in a header is refused only where it could be a copy
+    that was not decrypted and would replace a saved secret: not under a new
+    name, not in a header that is never encrypted, not without a cipher."""
+    token = FERNET_TOKEN_PREFIX + "-a-token-of-another-system"
+    source = LookupSecret(url=URL, headers={header: token})
+    created = reopen(
+        key,
+        agent=agent_with_key,
+        secrets={"FOREIGN": LookupSecret(url=URL)} if in_saved_state else None,
+    )
+    conversation_id = created.id
+    created.close()
+
+    resumed = reopen(key, conversation_id, secrets={"FOREIGN": source})
+
+    assert resumed.state.secret_registry.secret_sources["FOREIGN"] == source
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["new", "resume"])
+def test_secrets_passed_with_the_callers_own_agent_are_taken_as_given(
+    agent_with_key, reopen, resume
+):
+    """Only a load that adopts the saved agent can be a server passing back
+    what it could not decrypt. With the caller's own agent the secrets are
+    taken as given, also values that start like cipher text and replace a
+    saved secret."""
+    token = FERNET_TOKEN_PREFIX + "-a-token-the-user-supplied"
+    lookup = LookupSecret(url=URL, headers={"Authorization": token})
+    conversation_id = None
+    if resume:
         created = reopen(
             "right-key",
-            agent=agent,
-            secrets={"START": source} if in_saved_state else None,
+            agent=agent_with_key,
+            secrets={"TOKEN": "old", "LOOKUP": LookupSecret(url=URL)},
         )
         conversation_id = created.id
         created.close()
-        [base_state] = Path(tmpdir).rglob(BASE_STATE)
-        saved = base_state.read_bytes()
 
-        unreadable_copy = _read_back_under("another-key", source)
-        reopen(
-            "another-key", conversation_id, secrets={"START": unreadable_copy}
-        ).close()
-
-        assert base_state.read_bytes() == saved
-        restored = reopen("right-key", conversation_id)
-        api_key = restored.agent.llm.api_key
-        assert isinstance(api_key, SecretStr)
-        assert api_key.get_secret_value() == "agent-key"
-        restored.close()
-
-
-def test_secrets_passed_on_a_load_under_the_right_key_are_registered():
-    """The copy a server passes on a load it can decrypt is applied as before,
-    also for a name the saved state lacks."""
-    agent = Agent(
-        llm=LLM(model="gpt-4o-mini", api_key=SecretStr("agent-key"), usage_id="agent"),
-        tools=[],
+    conversation = reopen(
+        "right-key",
+        conversation_id,
+        agent=agent_with_key,
+        secrets={"TOKEN": token, "LOOKUP": lookup},
     )
-    source = StaticSecret(value=SecretStr("start-value"))
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        created = LocalConversation(
-            agent=agent,
-            workspace=tmpdir,
-            persistence_dir=tmpdir,
-            cipher=Cipher("right-key"),
-            visualizer=None,
-        )
-        conversation_id = created.id
-        created.close()
+    registry = conversation.state.secret_registry
+    assert registry.get_secrets_as_env_vars("$TOKEN") == {"TOKEN": token}
+    assert registry.secret_sources["LOOKUP"] == lookup
 
-        resumed = LocalConversation(
-            agent=None,
-            workspace=tmpdir,
-            persistence_dir=tmpdir,
-            conversation_id=conversation_id,
-            cipher=Cipher("right-key"),
-            secrets={"START": _read_back_under("right-key", source)},
-            visualizer=None,
-        )
-        registry = resumed.state.secret_registry
-        assert registry.get_secrets_as_env_vars("$START") == {"START": "start-value"}
-        resumed.close()
+
+def test_plain_string_passed_on_a_resume_replaces_the_saved_secret(
+    agent_with_key, reopen
+):
+    """A plain string is the caller's own value, never a copy read back from a
+    file, so it is registered even when it starts like cipher text."""
+    token = FERNET_TOKEN_PREFIX + "-a-token-of-another-system"
+    created = reopen("right-key", agent=agent_with_key, secrets={"OS_TOKEN": "old"})
+    conversation_id = created.id
+    created.close()
+
+    resumed = reopen("right-key", conversation_id, secrets={"OS_TOKEN": token})
+
+    registry = resumed.state.secret_registry
+    assert registry.get_secrets_as_env_vars("$OS_TOKEN") == {"OS_TOKEN": token}
+
+
+def test_secret_passed_on_a_resume_without_any_cipher_is_saved(
+    tmp_path, agent_with_key, reopen
+):
+    """A conversation that never had a cipher holds nothing encrypted, so a
+    resume without one registers and saves what it is given, as before."""
+    created = reopen(None, agent=agent_with_key)
+    conversation_id = created.id
+    created.close()
+
+    resumed = reopen(None, conversation_id, secrets={"START": "start-value"})
+
+    registry = resumed.state.secret_registry
+    assert registry.get_secrets_as_env_vars("$START") == {"START": "start-value"}
+    assert "START" in _persisted_secret_names(str(tmp_path))
 
 
 def test_callers_own_context_secret_is_registered_whatever_it_looks_like():
