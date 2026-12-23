@@ -814,34 +814,49 @@ Preconditions:
   holder frees the slot and the preset restores `deepseek-flash`.
 
 - **A refused message sent again (`F06.send-message-id-run`).** `HOLD` runs
-  again and takes the only run slot, so a real-model conversation is refused
-  its run; the interrupt then frees the slot.
+  again and takes the only run slot, so two real-model conversations are
+  refused their run: `AGAIN` is paused before the first try, `STOPPED` after
+  it. The interrupt then frees the slot.
 
   Requires: `F06.send-while-running`
   ```sh
   AGAIN=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  STOPPED=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  control-agent-server api POST "/api/conversations/$AGAIN/pause" --expect 200
   control-agent-server api POST "/api/conversations/$HOLD/run" --expect 200
   AGAIN_MID=$(python3 -c 'import uuid; print(uuid.uuid4())')
   AGAIN_BODY="{\"content\":[{\"type\":\"text\",\"text\":\"QA_F06_AGAIN: reply with one short word and use no tools.\"}],\"run\":true,\"message_id\":\"$AGAIN_MID\"}"
   for _ in 1 2; do
     control-agent-server api POST "/api/conversations/$AGAIN/events" --json "$AGAIN_BODY" --expect 429
   done
-  control-agent-server api GET "/api/conversations/$AGAIN" --check execution_status eq idle
+  control-agent-server api GET "/api/conversations/$AGAIN" --check execution_status eq paused
+  control-agent-server api POST "/api/conversations/$STOPPED/events" --json "$AGAIN_BODY" --expect 429
+  control-agent-server api POST "/api/conversations/$STOPPED/pause" --expect 200
   control-agent-server api POST "/api/conversations/$HOLD/interrupt" --expect 200
   control-agent-server conversation wait "$HOLD" --until paused --timeout 60
   control-agent-server api POST "/api/conversations/$AGAIN/events" --json "$AGAIN_BODY" --expect 200 --until-ok 15 \
     --save F06.send-message-id-run/started
   control-agent-server conversation wait "$AGAIN" --until finished --timeout 120
-  N_AGAIN=$(control-agent-server api GET "/api/conversations/$AGAIN/events/count" --field .)
-  control-agent-server api POST "/api/conversations/$AGAIN/events" --json "$AGAIN_BODY" --expect 200
-  control-agent-server api GET "/api/conversations/$AGAIN" --check execution_status eq finished
-  control-agent-server api GET "/api/conversations/$AGAIN/events/count" --check . eq "$N_AGAIN" --save F06.send-message-id-run/count
-  control-agent-server api GET "/api/conversations/$AGAIN/events/search" --query source=user \
-    --check items len-eq 1 --check items.0.id eq "$AGAIN_MID"
+  control-agent-server api POST "/api/conversations/$AGAIN/events" \
+    --json '{"content":[{"type":"text","text":"QA_F06_LATER"}],"run":false}' --expect 200
+  for CID in "$AGAIN" "$STOPPED"; do
+    control-agent-server api POST "/api/conversations/$CID/events" --json "$AGAIN_BODY" --expect 200
+  done
+  sleep 10
+  control-agent-server api GET "/api/conversations/$AGAIN" --check execution_status eq idle
+  control-agent-server api GET "/api/conversations/$AGAIN/events/search" --query kind=MessageEvent \
+    --check items len-eq 3 --check items.0.id eq "$AGAIN_MID" --check items.2.source eq user \
+    --save F06.send-message-id-run/handled
+  control-agent-server api GET "/api/conversations/$STOPPED" --check execution_status eq paused
+  control-agent-server api GET "/api/conversations/$STOPPED/events/search" --query kind=MessageEvent \
+    --check items len-eq 1 --check items.0.id eq "$AGAIN_MID" --save F06.send-message-id-run/stopped
   ```
-  Both refused tries answer 429 and leave one saved message. With the slot
-  free, the same request starts the run; after the run has finished it
-  changes nothing, so the agent answers once.
+  Both refused tries on `AGAIN` answer 429 and leave one saved message. With
+  the slot free, the same request starts the run, although the conversation
+  was paused. Once that run has finished, the request starts none, even with
+  a later `run: false` message waiting: ten seconds on, the log holds the
+  message, one answer and the later message. `STOPPED` was paused after its
+  refusal, so the same request answers 200 and it stays paused, unanswered.
 
 - **Streamed deltas are transient (`F06.ws-streaming-deltas`).** A real
   streamed reply sends token deltas live, while REST history and a later
