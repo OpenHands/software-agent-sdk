@@ -456,7 +456,9 @@ SIDE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key
   control-agent-server api GET "/api/conversations/$P" --quiet --check execution_status eq waiting_for_confirmation
   NCOND=$(control-agent-server api GET "/api/conversations/$P/events/count" --query kind=$COND --field .)
   test "$PCODE" = 409 || test "$NCOND" -ge 1
-  control-agent-server api POST "/api/conversations/$P/events/respond_to_confirmation" --json '{"accept": true}' --expect 200
+  PPENDING=$(control-agent-server api GET "/api/conversations/$P/events/search" --query kind=ActionEvent --field items | jq -r '.[-1].id')
+  PAPPROVAL=$(jq -nc --arg id "$PPENDING" '{accept: true, action_ids: [$id]}')
+  control-agent-server api POST "/api/conversations/$P/events/respond_to_confirmation" --json "$PAPPROVAL" --expect 200
   control-agent-server conversation wait "$P" --until finished --timeout 120
   test "$(cat "$PW/qa-f10-unapproved.txt")" = ran
   ```

@@ -54,7 +54,7 @@ Routes: none
 - `F33.http-error-reason`: an HTTP error a `RemoteConversation` call raises stays an `httpx.HTTPStatusError` (with `.response`) and names the server's reason in `str(exc)`: the `detail` of a 404 from `fork(from_event_id=<unknown>)` and of a 422 from `set_title("")`. Known bug #7479: the message has only the status and URL.
 - `F33.conversation-plugins-tag`: `Conversation(plugins=[PluginSource(...)])` with inline URL credentials stores the `plugins` tag with the credentials masked, and the token reaches no server state.
 - `F33.conversation-confirmation`: `set_confirmation_policy(AlwaysConfirm())` makes `run()` return at `waiting_for_confirmation`; `reject_pending_actions()` records a `UserRejectObservation` and a `rejected` `ConfirmationDecisionEvent` naming the action, never runs the action and leaves the conversation `idle`.
-- `F33.conversation-confirm-decisions`: through `RemoteConversation`, `respond_to_confirmation(True)` records one `approved` `ConfirmationDecisionEvent` naming exactly the waiting calls, runs them and returns at `finished` with the event already in `state.events`; `respond_to_confirmation(False, reason)` records one `rejected` decision ahead of a `UserRejectObservation` per call with the reason; answers with nothing pending, an approval by plain `run()` and an ordinary run record none; `RemoteConversation.attach` reloads both decisions unchanged. The model never receives the decision. Same promise: `S13.confirm-decision-approve`, `S13.confirm-decision-reject`, `S13.confirm-decision-none`, `S13.confirm-decision-reload` (except that `RemoteConversation.reject_pending_actions` records a rejection, which `LocalConversation`'s does not).
+- `F33.conversation-confirm-decisions`: through `RemoteConversation`, `respond_to_confirmation(True, action_ids=[...])` records one approved `ConfirmationDecisionEvent` for the exact displayed batch, runs it and returns at `finished`; missing or stale ids while a batch is pending are refused. A plain `run()` while waiting leaves the batch pending. `respond_to_confirmation(False, reason, action_ids=[...])` records a rejected decision for that displayed batch; a legacy rejection without ids rejects the current batch. `RemoteConversation.attach` reloads both decisions unchanged. The model never receives the decision. Same promise: S13.confirm-decision-approve, S13.confirm-decision-reject, S13.confirm-decision-none, S13.confirm-decision-reload.
 - `F33.conversation-pause`: `pause()` from another thread during a blocking `run()` lets the tool step in flight finish, makes `run()` return with `paused` and a `PauseEvent`, and a later `run()` resumes to `finished`.
 - `F33.conversation-interrupt`: `interrupt()` from another thread while a blocking `run()` waits on a model call makes `run()` return at once without raising, at `paused` with one `InterruptEvent` and no `PauseEvent`, and a later `run()` reaches `finished`.
 - `F33.conversation-run-timeout`: `run(timeout=...)` raises `ConversationRunError` wrapping a `TimeoutError` on time while the server keeps running, and a second `run()` joins the run in flight (the server's 409 is not an error) and returns at `finished`.
@@ -1472,11 +1472,12 @@ Preconditions:
   The verify-sdk program `S13/confirmation_decisions.py` in `remote` mode
   drives the scenarios of `S13.confirm-decision-*` through
   `RemoteConversation` on this server, one `llm-stub` per scenario with the
-  same steps as its local script: two parallel calls approved with
-  `respond_to_confirmation(True)` (then an accept and a reject with nothing
-  pending), two calls rejected with a reason (then a second reject and
-  `run()`), an ordinary run, an approval by plain `run()`,
-  `reject_pending_actions`, and `attach` to the first two.
+  same steps as its local script: two parallel calls approved with their
+  displayed action ids, then an accept and reject with nothing pending; two
+  calls rejected with a bound reason, then a second reject and `run()`; an
+  ordinary run; a plain `run()` while awaiting confirmation followed by an
+  explicit batch approval; `reject_pending_actions`; and `attach` to the first
+  two.
   ```sh
   DFIN='tool:finish:{"message":"qa-f33 decisions"}'
   D1=$(control-agent-server fixture llm-stub --name qa-f33-dec-approve --print-path \

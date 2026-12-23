@@ -1769,9 +1769,16 @@ class RemoteConversation(BaseConversation):
         )
 
     def respond_to_confirmation(
-        self, accept: bool, reason: str = "User rejected the action"
+        self,
+        accept: bool,
+        reason: str = "User rejected the action",
+        action_ids: list[EventID] | None = None,
     ) -> None:
         """Answer the tool calls waiting for confirmation with your decision.
+
+        For approval, pass the exact ``action_ids`` shown to the user. The
+        server refuses an approval when those ids do not match the batch
+        currently waiting. A plain ``run()`` call is not an approval.
 
         Sends the decision to the server, which records it as a
         ``ConfirmationDecisionEvent``. It says what you allowed; the calls'
@@ -1781,12 +1788,29 @@ class RemoteConversation(BaseConversation):
         waiting call a ``UserRejectObservation`` with ``reason`` and does not
         run it.
         """
-        if not accept:
+        if not accept and action_ids is None:
             self.reject_pending_actions(reason)
             return
+        if accept and action_ids is None:
+            from openhands.sdk.conversation.state import ConversationState
+
+            if not ConversationState.get_unmatched_actions(self._state.events):
+                self.run()
+                return
+            raise ValueError("Approval must include the action ids shown to the user.")
+        if not accept:
+            _send_request(
+                self._client,
+                "POST",
+                f"{CONVERSATIONS_PATH}/{self._id}/events/respond_to_confirmation",
+                json={"accept": False, "reason": reason, "action_ids": action_ids},
+            )
+            return
+        if action_ids is None:
+            raise ValueError("Approval must include the action ids shown to the user.")
         self._start_run(
             f"{CONVERSATIONS_PATH}/{self._id}/events/respond_to_confirmation",
-            {"accept": True, "reason": reason},
+            {"accept": True, "reason": reason, "action_ids": action_ids},
             blocking=True,
             poll_interval=1.0,
             timeout=3600.0,

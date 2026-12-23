@@ -299,9 +299,8 @@ class _InjectingAsyncConfirmLLM(LLM):
 
 @pytest.mark.asyncio
 async def test_message_during_confirmation_wait_supersedes_pending_action(tmp_path):
-    """A message landing while astep() ends WAITING_FOR_CONFIRMATION must reject
-    the stale pending action instead of letting the run loop silently execute it
-    as an implicit confirmation on the next iteration."""
+    """A message landing while astep() ends WAITING_FOR_CONFIRMATION rejects
+    the pending action before the next turn can continue."""
     llm = _InjectingAsyncConfirmLLM()
     convo = LocalConversation(
         agent=Agent(llm=llm, tools=[Tool(name="async_confirm_tool")]),
@@ -330,11 +329,9 @@ async def test_message_during_confirmation_wait_supersedes_pending_action(tmp_pa
 async def test_message_during_confirmation_wait_on_final_iteration_still_rejects(
     tmp_path,
 ):
-    """Same race as above, but the step that lands in WAITING_FOR_CONFIRMATION
-    is also the run's final iteration. The loop must still reject the pending
-    action before going IDLE -- otherwise astep() executes it as an implicit
-    confirmation on the very next run() call, the same bug the FINISHED/
-    WAITING_FOR_CONFIRMATION rescan exists to prevent."""
+    """Same race as above, with the step that lands in WAITING_FOR_CONFIRMATION
+    also on the run's final iteration. The loop still rejects the pending action
+    before going IDLE so a following user message supersedes it."""
     llm = _InjectingAsyncConfirmLLM()
     convo = LocalConversation(
         agent=Agent(llm=llm, tools=[Tool(name="async_confirm_tool")]),

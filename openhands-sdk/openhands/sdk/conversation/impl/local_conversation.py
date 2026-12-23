@@ -2740,6 +2740,11 @@ class LocalConversation(BaseConversation):
 
     def _append_user_message(self, message: Message, sender: str | None) -> None:
         with self._state:
+            if (
+                self._state.execution_status
+                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+            ):
+                self.reject_pending_actions("Superseded by a new user message")
             if self._state.execution_status in (
                 ConversationExecutionStatus.FINISHED,
                 ConversationExecutionStatus.STUCK,
@@ -2958,7 +2963,10 @@ class LocalConversation(BaseConversation):
 
         In confirmation mode:
         - First call: creates actions but doesn't execute them, stops and waits
-        - Second call: executes pending actions (implicit confirmation)
+        - A later plain ``run()`` call leaves the batch waiting and reports
+          the missing approval via ``ConversationErrorEvent``. Use
+          ``respond_to_confirmation(accept=True, action_ids=[...])`` to approve
+          the exact action ids shown to the user.
 
         In normal mode:
         - Creates and executes actions immediately
@@ -3049,15 +3057,8 @@ class LocalConversation(BaseConversation):
                     if self._check_stuck_or_nudge():
                         continue
 
-                    # clear the flag before calling agent.step() (user approved)
-                    if (
-                        self._state.execution_status
-                        == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
-                    ):
-                        self._state.transition(
-                            ConversationExecutionStatus.RUNNING,
-                            "pending actions confirmed",
-                        )
+                    if not self._resume_if_confirmed():
+                        break
 
                     # Mark the step as holding the state lock so state-mutating
                     # tools (e.g. switch_llm) running on worker threads skip
@@ -3332,14 +3333,8 @@ class LocalConversation(BaseConversation):
                     if self._check_stuck_or_nudge():
                         continue
 
-                    if (
-                        self._state.execution_status
-                        == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
-                    ):
-                        self._state.transition(
-                            ConversationExecutionStatus.RUNNING,
-                            "pending actions confirmed",
-                        )
+                    if not self._resume_if_confirmed():
+                        break
 
                     if isinstance(self.agent, ACPAgent):
                         # Re-scan prompt messages under the lock each time we need
@@ -3441,12 +3436,10 @@ class LocalConversation(BaseConversation):
                             step_finished or step_awaiting_confirmation
                         ):
                             if step_awaiting_confirmation:
-                                # Reject up front, regardless of whether we
-                                # continue running or go IDLE below: astep()
-                                # executes any pending action it finds as an
-                                # implicit confirmation, so leaving it
-                                # unmatched would let it run on the very next
-                                # call, silently overriding the new message.
+                                # The new message supersedes the action batch.
+                                # Reject it before continuing or going IDLE so a
+                                # later explicit approval cannot apply to work
+                                # from the earlier turn.
                                 logger.info(
                                     "User message arrived while awaiting "
                                     "confirmation; rejecting the pending action"
@@ -3813,22 +3806,48 @@ class LocalConversation(BaseConversation):
         )
 
     def respond_to_confirmation(
-        self, accept: bool, reason: str = "User rejected the action"
+        self,
+        accept: bool,
+        reason: str = "User rejected the action",
+        action_ids: Sequence[EventID] | None = None,
     ) -> None:
         """Answer the tool calls waiting for confirmation with your decision.
 
-        Records the decision with :meth:`decide_pending_actions`. Accepting
-        then runs the conversation, as :meth:`run` does, and returns when that
-        run returns. Rejecting gives each waiting call a
-        ``UserRejectObservation`` with ``reason`` and leaves the conversation
-        idle, without running it.
+        Accepting requires ``action_ids`` copied from the exact batch shown to
+        the user. If the pending batch changed, this raises ``ValueError`` and
+        executes nothing. A plain :meth:`run` call does not approve pending
+        actions. Rejecting with ids records a batch-bound decision. Rejecting
+        without ids retains the automatic reject-current-batch behavior.
         """
-        self.decide_pending_actions(accept, reason)
+        if action_ids is None:
+            with self._state:
+                action_ids = self._pending_action_ids()
+                if accept and action_ids:
+                    self._report_refused_approval(action_ids, [])
+                    raise ValueError(
+                        "Approval must include the action ids shown to the user."
+                    )
+            if not action_ids:
+                if accept:
+                    self.run()
+                return
+        decision = self.decide_pending_actions(accept, reason, action_ids=action_ids)
+        if decision is None:
+            with self._state:
+                if not self._pending_action_ids():
+                    return
+            raise ValueError(
+                "Pending actions changed. Review the current batch and decide again."
+            )
         if accept:
             self.run()
 
     def decide_pending_actions(
-        self, approve: bool, reason: str = "User rejected the action"
+        self,
+        approve: bool,
+        reason: str = "User rejected the action",
+        *,
+        action_ids: Sequence[EventID] | None = None,
     ) -> ConfirmationDecisionEvent | None:
         """Record a caller's decision on the tool calls waiting for confirmation.
 
@@ -3839,7 +3858,9 @@ class LocalConversation(BaseConversation):
         records the decision; the next ``run()`` executes the calls, as
         without it. Returns the saved event, or ``None`` when no call is
         waiting for confirmation or this exact batch's approval is already
-        recorded.
+        recorded. An approval requires ``action_ids`` matching the current
+        pending batch. Missing or stale ids return ``None`` without recording
+        an approval.
 
         For a rejection, callbacks see the decision only once it and every
         rejection are appended to the event log and the in-memory status has
@@ -3850,11 +3871,20 @@ class LocalConversation(BaseConversation):
                 self._state.active_branch()
             )
             event: ConfirmationDecisionEvent | None = None
+            pending_ids = [action.id for action in pending]
+            if approve or action_ids is not None:
+                submitted_ids = list(action_ids or ())
+                if submitted_ids != pending_ids:
+                    if approve and pending:
+                        self._report_refused_approval(pending_ids, submitted_ids)
+                    return None
             if (
                 pending
                 and self._state.execution_status
                 == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
-                and not (approve and self._approval_recorded(pending))
+                and not (
+                    approve and self._recorded_approval_ids(pending_ids) == pending_ids
+                )
             ):
                 event = ConfirmationDecisionEvent(
                     decision=(
@@ -3862,7 +3892,7 @@ class LocalConversation(BaseConversation):
                         if approve
                         else ConfirmationDecision.REJECTED
                     ),
-                    action_ids=[action.id for action in pending],
+                    action_ids=pending_ids,
                 )
                 event = cast(
                     ConfirmationDecisionEvent, self._state._stamp_parent_id(event)
@@ -3874,21 +3904,72 @@ class LocalConversation(BaseConversation):
                 self._reject_actions(pending, reason, decision=event)
             return event
 
-    def _approval_recorded(self, pending: list[ActionEvent]) -> bool:
-        """Whether an approval of exactly ``pending`` follows those calls."""
-        action_ids = [action.id for action in pending]
-        unseen = set(action_ids)
+    def _pending_action_ids(self) -> list[EventID]:
+        return [
+            action.id
+            for action in ConversationState.get_unmatched_actions(
+                self._state.active_branch()
+            )
+        ]
+
+    def _resume_if_confirmed(self) -> bool:
+        """Check the pending batch under the run loop's state lock."""
+        if (
+            self._state.execution_status
+            != ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        ):
+            return True
+        pending_ids = self._pending_action_ids()
+        if not pending_ids:
+            return False
+        approved_ids = self._recorded_approval_ids(pending_ids)
+        if approved_ids != pending_ids:
+            self._report_refused_approval(pending_ids, approved_ids)
+            return False
+        self._state.transition(
+            ConversationExecutionStatus.RUNNING,
+            "pending action batch was explicitly approved",
+        )
+        return True
+
+    def _recorded_approval_ids(self, pending_ids: list[EventID]) -> list[EventID]:
+        """Prefer an exact match, retaining the latest mismatch for the callback."""
+        unseen = set(pending_ids)
+        latest: list[EventID] = []
         for event in self._state.walk_back():
             if (
                 isinstance(event, ConfirmationDecisionEvent)
                 and event.decision == ConfirmationDecision.APPROVED
-                and event.action_ids == action_ids
             ):
-                return True
+                if event.action_ids == pending_ids:
+                    return event.action_ids
+                if not latest:
+                    latest = event.action_ids
             unseen.discard(event.id)
             if not unseen:
-                return False
-        return False
+                break
+        return latest
+
+    def _report_refused_approval(
+        self, pending_ids: list[EventID], approval_ids: list[EventID]
+    ) -> None:
+        pending, approved = set(pending_ids), set(approval_ids)
+        if not approved:
+            code = "ConfirmationApprovalMissing"
+        elif approved < pending or pending < approved:
+            code = "ConfirmationApprovalPartial"
+        else:
+            code = "ConfirmationApprovalStale"
+        self._on_event(
+            ConversationErrorEvent(
+                source="environment",
+                code=code,
+                detail=(
+                    f"Refused approval for action IDs {approval_ids}. "
+                    f"Waiting for approval of action IDs {pending_ids}."
+                ),
+            )
+        )
 
     def reject_pending_actions(self, reason: str = "User rejected the action") -> None:
         """Reject all pending actions from the agent.

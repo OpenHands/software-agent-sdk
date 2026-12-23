@@ -622,8 +622,7 @@ class TestPauseFunctionality:
     def test_stop_during_run_startup_does_not_confirm_pending_actions(
         self, monkeypatch: pytest.MonkeyPatch, stop: str
     ):
-        """In confirmation mode run() confirms pending actions; a stop during its
-        startup must leave them pending instead."""
+        """A stop during run startup leaves an unapproved batch pending."""
         tool_call = MessageToolCall(
             id="call_1",
             name="test_tool",
@@ -664,8 +663,12 @@ class TestPauseFunctionality:
         ), "a pending action ran after the stop"
 
         self.conversation.run()
-        assert any(
+        assert not any(
             isinstance(e, ObservationEvent) for e in self.conversation.state.events
+        )
+        assert (
+            self.conversation.state.execution_status
+            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
         )
 
     @pytest.mark.timeout(5)

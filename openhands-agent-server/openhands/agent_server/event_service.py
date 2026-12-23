@@ -89,6 +89,7 @@ from openhands.sdk.credential import (
     HttpVersionedCredentialBinding,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import Conflict
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -1763,6 +1764,7 @@ class EventService:
         run_slot: RunSlot | None = None,
         wait_for_capacity: bool = False,
         approve_pending_actions: bool = False,
+        approval_action_ids: list[str] | None = None,
     ):
         """Run the conversation asynchronously in the background.
 
@@ -1788,6 +1790,8 @@ class EventService:
         """
         if not self._conversation or self._closing:
             raise ServiceInactive()
+        if approve_pending_actions and not approval_action_ids:
+            raise Conflict("Approval must include the action ids shown to the user.")
         request_generation = self._explicit_interrupt_generation
 
         # Use lock to make check-and-set atomic, preventing race conditions
@@ -1857,7 +1861,35 @@ class EventService:
                 if stopped():
                     return
                 if approve_pending_actions:
-                    await self.run_state_op(conversation.decide_pending_actions, True)
+
+                    def decide_approval() -> str:
+                        pending_ids = [
+                            action.id
+                            for action in ConversationState.get_unmatched_actions(
+                                conversation.state.active_branch()
+                            )
+                        ]
+                        if not pending_ids:
+                            return "empty"
+                        if pending_ids != approval_action_ids:
+                            return "stale"
+                        if (
+                            conversation.decide_pending_actions(
+                                True, action_ids=approval_action_ids
+                            )
+                            is None
+                        ):
+                            return "stale"
+                        return "approved"
+
+                    decision = await self.run_state_op(decide_approval)
+                    if decision == "empty":
+                        return
+                    if decision == "stale":
+                        raise Conflict(
+                            "Pending actions changed. Review the current action batch "
+                            "and approve it again."
+                        )
                     if stopped():
                         return
                 if self._run_session_slot is None:
@@ -2438,11 +2470,56 @@ class EventService:
 
     async def respond_to_confirmation(self, request: ConfirmationResponseRequest):
         if request.accept:
+            if request.action_ids is None:
+                if not self._conversation or self._closing:
+                    raise ServiceInactive()
+                if (
+                    await self._get_execution_status()
+                    != ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+                ):
+                    try:
+                        await self.run()
+                    except ConversationAlreadyRunning:
+                        pass
+                    return
+                raise Conflict(
+                    "Approval must include the action ids shown to the user."
+                )
             try:
-                await self.run(approve_pending_actions=True)
+                await self.run(
+                    approve_pending_actions=True,
+                    approval_action_ids=request.action_ids,
+                )
             except ConversationAlreadyRunning:
                 # A no-op success.
                 logger.debug("Confirmation accepted but conversation already running")
+        elif request.action_ids is not None:
+            if not self._conversation or self._closing:
+                raise ServiceInactive()
+            conversation = self._conversation
+
+            def record_rejection() -> str:
+                pending_ids = [
+                    action.id
+                    for action in ConversationState.get_unmatched_actions(
+                        conversation.state.active_branch()
+                    )
+                ]
+                if not pending_ids:
+                    return "empty"
+                if pending_ids != request.action_ids:
+                    return "stale"
+                decision = conversation.decide_pending_actions(
+                    False, request.reason, action_ids=request.action_ids
+                )
+                return "recorded" if decision is not None else "stale"
+
+            result = await self.run_state_op(record_rejection)
+            if result == "stale":
+                raise Conflict(
+                    "Pending actions changed. Review the current action batch and "
+                    "reject it again."
+                )
         else:
             await self.reject_pending_actions(request.reason)
 

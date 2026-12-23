@@ -910,8 +910,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         stream: StreamContext,
     ) -> None:
         state = conversation.state
-        # Check for pending actions (implicit confirmation)
-        # and execute them before sampling new actions.
+        # Execute pending calls only after LocalConversation recorded an
+        # explicit approval of the exact batch.
         pending_actions = ConversationState.get_unmatched_actions(state.active_branch())
         if pending_actions:
             logger.info(
@@ -1137,7 +1137,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         stream: StreamContext,
     ) -> None:
         state = conversation.state
-        # Check for pending actions (implicit confirmation)
+        # Pending calls are entered here only after explicit batch approval.
         pending_actions = ConversationState.get_unmatched_actions(state.active_branch())
         if pending_actions:
             logger.info(

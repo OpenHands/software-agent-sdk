@@ -151,13 +151,17 @@ Preconditions:
   next tool call; the user reacts to the first answer while it waits.
   ```sh
   WC=$(control-agent-server conversation start --confirmation-policy always --prompt 'Run: echo first' --wait --until waiting_for_confirmation --print-id)
-  control-agent-server api POST "/api/conversations/$WC/events/respond_to_confirmation" --json '{"accept": true}' --expect 200
+  FIRST_PENDING=$(control-agent-server api GET "/api/conversations/$WC/events/search" --query kind=ActionEvent --field items | jq -r '.[-1].id')
+  FIRST_APPROVAL=$(jq -nc --arg id "$FIRST_PENDING" '{accept: true, action_ids: [$id]}')
+  control-agent-server api POST "/api/conversations/$WC/events/respond_to_confirmation" --json "$FIRST_APPROVAL" --expect 200
   control-agent-server conversation wait "$WC" --until finished
   control-agent-server conversation send "$WC" --text 'Now run: echo second' --wait --until waiting_for_confirmation
   control-agent-server api POST "/api/conversations/$WC/reactions" --json '{"emoji": "heart"}' --expect 200 \
     --check source eq user --save F37.rest-while-confirming/add
   control-agent-server api GET "/api/conversations/$WC/events/search" --query kind=ReactionEvent --check items len-eq 0
-  control-agent-server api POST "/api/conversations/$WC/events/respond_to_confirmation" --json '{"accept": true}' --expect 200
+  SECOND_PENDING=$(control-agent-server api GET "/api/conversations/$WC/events/search" --query kind=ActionEvent --field items | jq -r '.[-1].id')
+  SECOND_APPROVAL=$(jq -nc --arg id "$SECOND_PENDING" '{accept: true, action_ids: [$id]}')
+  control-agent-server api POST "/api/conversations/$WC/events/respond_to_confirmation" --json "$SECOND_APPROVAL" --expect 200
   control-agent-server conversation wait "$WC" --until finished
   control-agent-server api GET "/api/conversations/$WC/events/search" --query kind=ReactionEvent \
     --check items len-eq 1 --check items.0.emoji eq heart --save F37.rest-while-confirming/saved

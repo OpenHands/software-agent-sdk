@@ -519,6 +519,14 @@ class ConfirmationResponseRequest(BaseModel):
 
     accept: bool
     reason: str = "User rejected the action."
+    action_ids: list[str] | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Action event ids shown to the user for this decision. Required for "
+            "approval so a delayed response cannot approve a different pending batch."
+        ),
+    )
 
 
 class Success(BaseModel):
