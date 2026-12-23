@@ -77,6 +77,7 @@ from openhands.sdk.event.reaction import (
     find_reaction_target,
     reaction_target_text,
 )
+from openhands.sdk.event.tool_outcomes import iter_tool_outcome_candidates
 from openhands.sdk.hooks import (
     HookConfig,
     HookEventProcessor,
@@ -233,6 +234,41 @@ def _is_acp_prompt_message(event: Event) -> TypeGuard[MessageEvent]:
         part.startswith(ACP_STOP_HOOK_FEEDBACK_PREFIX)
         for part in content_to_str(event.llm_message.content)
     )
+
+
+def _close_open_tool_calls(log: EventLog, branch_point: EventID) -> EventID:
+    """The event a fork from ``branch_point`` should end on.
+
+    A tool call's result is appended after the call, so a branch cut at a
+    tool call (or inside a batch of them) leaves out results the log already
+    holds, and the fork's next run would execute those calls again (#7577).
+    Walk forward through the tool calls and results that directly follow the
+    branch point until every call on the branch has its recorded result. If
+    the walk cannot get there, keep the branch point as given: a call with no
+    recorded result, or with no single result (an ambiguous pairing, or more
+    than one result), stays pending.
+    """
+    results: dict[EventID, list[EventID]] = {}
+    for result, candidates in iter_tool_outcome_candidates(log):
+        if len(candidates) == 1:
+            results.setdefault(candidates[0], []).append(result.id)
+    owed = {call: ids[0] for call, ids in results.items() if len(ids) == 1}
+    children: dict[EventID, list[Event]] = {}
+    for event in log:
+        if event.parent_id:
+            children.setdefault(event.parent_id, []).append(event)
+    # A confirmation decision is recorded between a call and its result.
+    step_kinds = (ActionEvent, ObservationBaseEvent, ConfirmationDecisionEvent)
+    steps = {e.id for e in log if isinstance(e, step_kinds)}
+    leaf = branch_point
+    while True:
+        branch = {event.id for event in log.path_to_root(leaf)}
+        if all(owed[event] in branch for event in branch & owed.keys()):
+            return leaf
+        following = [e for e in children.get(leaf, []) if e.id in steps]
+        if len(following) != 1:
+            return branch_point
+        leaf = following[0].id
 
 
 def _copy_event_for_fork(event: Event, source: EventLog) -> Event:
@@ -1123,8 +1159,11 @@ class LocalConversation(BaseConversation):
             reset_metrics: If ``True`` (default), cost/token stats start
                 fresh on the fork.
             from_event_id: If set, copy only the branch up to this event
-                (``path_to_root``) and set the fork's HEAD there. If ``None``
-                (default), copy the whole log and keep the source's HEAD.
+                (``path_to_root``) and set the fork's HEAD there. If tool calls
+                on that branch already have results later in the log, the fork
+                also takes the tool calls and results that directly follow, as
+                far as needed to include them. If ``None`` (default), copy the
+                whole log and keep the source's HEAD.
 
         Returns:
             A new ``LocalConversation`` that shares the same event history
@@ -1186,10 +1225,10 @@ class LocalConversation(BaseConversation):
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
             # a full fork copies the whole log and inherits the source's HEAD.
             if from_event_id is not None:
-                source_events: list[Event] = self._state.events.path_to_root(
-                    from_event_id
+                fork_leaf: EventID | None = _close_open_tool_calls(
+                    self._state.events, from_event_id
                 )
-                fork_leaf: EventID | None = from_event_id
+                source_events: list[Event] = self._state.events.path_to_root(fork_leaf)
             else:
                 source_events = list(self._state.events)
                 fork_leaf = self._state.leaf_event_id
