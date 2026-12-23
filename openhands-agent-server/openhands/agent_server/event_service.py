@@ -65,6 +65,11 @@ from openhands.sdk.conversation.goal import (
     GoalStep,
     GoalVerdict,
 )
+from openhands.sdk.conversation.goal._confirmation import (
+    _require_confirmation_off,
+    _require_no_pending_actions,
+)
+from openhands.sdk.conversation.goal.controller import GoalPromptBlocked
 from openhands.sdk.conversation.goal.prompts import RESUME_PROMPT
 from openhands.sdk.conversation.impl.local_conversation import (
     ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID,
@@ -1049,7 +1054,22 @@ class EventService:
             if sender is not None
             else self._conversation.send_message
         )
-        await self.run_state_op(send_message, message)
+        if _from_goal_loop:
+            state = self._conversation._state
+
+            def _send_goal_message() -> None:
+                with state:
+                    _require_confirmation_off(state)
+                    _require_no_pending_actions(state.active_branch())
+                    send_message(message)
+                    if state.last_user_message_id in state.blocked_messages:
+                        raise GoalPromptBlocked(
+                            "UserPromptSubmit blocked the goal message"
+                        )
+
+            await self.run_state_op(_send_goal_message)
+        else:
+            await self.run_state_op(send_message, message)
         if run:
             if self._explicit_interrupt_generation != explicit_interrupt_generation:
                 return
@@ -1820,6 +1840,8 @@ class EventService:
 
             # Capture conversation reference for the closure
             conversation = self._conversation
+            if asyncio.current_task() is self._goal_loop_task:
+                await self.run_state_op(_require_confirmation_off, conversation._state)
 
             # Start run in background
             loop = asyncio.get_running_loop()
@@ -2146,15 +2168,21 @@ class EventService:
     ) -> None:
         conversation = self.get_conversation()
 
-        def _require_answered() -> None:
+        def _require_startable() -> bool:
             with conversation._state:
+                _require_confirmation_off(conversation._state)
+                _require_no_pending_actions(conversation._state.active_branch())
                 if (
                     find_pending_user_input_back(conversation._state.walk_back())
                     is not None
                 ):
                     raise ValueError("pending_ask")
+                state = conversation._state
+                return state.last_user_message_id in state.blocked_messages
 
-        await self.run_state_op(_require_answered)
+        blocked = await self.run_state_op(_require_startable)
+        if blocked and not controller.iteration:
+            resume = False
         if self._closing:
             raise ServiceInactive()
         # Reserve capacity before spawning the loop so a full server refuses
@@ -2173,6 +2201,13 @@ class EventService:
         self._goal_loop_task = asyncio.create_task(
             self._run_goal_loop(controller, resume=resume)
         )
+        # Cancellation before the first tick skips the coroutine's finally.
+        self._goal_loop_task.add_done_callback(self._settle_goal_loop)
+
+    def _settle_goal_loop(self, task: asyncio.Task) -> None:
+        if self._goal_loop_task is task:
+            self._goal_loop_task = None
+            self._unpin_run_session()
 
     async def _run_goal_loop(
         self,
@@ -2194,7 +2229,8 @@ class EventService:
             # Snapshot events under the conversation lock, then judge (an LLM
             # call) with the lock released -- both on this worker thread.
             with conversation._state:
-                events = list(conversation._state.events)
+                _require_confirmation_off(conversation._state)
+                events = conversation._state.active_branch()
             with bind_capture(conversation):
                 return controller.on_run_finished(events)
 
@@ -2222,6 +2258,8 @@ class EventService:
 
             def _persist() -> None:
                 with conversation._state:
+                    if active:
+                        _require_confirmation_off(conversation._state)
                     conversation._state.goal = status_payload
 
             await self.run_state_op(_persist)
@@ -2283,6 +2321,10 @@ class EventService:
                 await self.send_message(
                     _user(step.followup), run=False, _from_goal_loop=True
                 )
+        except GoalPromptBlocked:
+            logger.info("Goal interrupted by a UserPromptSubmit hook")
+            if not self._closing:
+                await _emit_status(active=False, status="interrupted")
         except asyncio.CancelledError:
             logger.info("Goal loop cancelled")
             # Explicit stop or user interjection: record a resumable
@@ -2292,6 +2334,7 @@ class EventService:
                     await _emit_status(active=False, status="interrupted")
             raise
         except Exception:
+            self._goal_loop_outcome = None
             logger.exception("Goal loop failed")
             # An unexpected failure (judge LLM error, controller bug, ...) leaves
             # the loop dead: record an interrupted status (resumable) so the UI
@@ -2306,19 +2349,17 @@ class EventService:
             # from a round's run) is returned here.
             self._unpin_run_session()
 
-    async def stop_goal_loop(self) -> bool:
-        """Cancel the active ``/goal`` loop inside this conversation.
-
-        Returns True if a loop was active. Unlike ``interrupt()``, this targets
-        the background goal loop itself and records an ``interrupted`` status so
-        :meth:`resume_goal_loop` can continue it later.
-        """
+    async def stop_goal_loop(self, *, wait: bool = True) -> bool:
+        """Cancel any active Goal, optionally waiting for cleanup."""
         task = self._goal_loop_task
         if task is None or task.done():
             return False
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        if self._goal_loop_outcome is None and not task.cancelling():
+            task.cancel()
+        if wait:
+            with suppress(asyncio.CancelledError):
+                await task
+            self._settle_goal_loop(task)
         return True
 
     def _last_goal_loop_status(self) -> dict | None:
@@ -2534,9 +2575,11 @@ class EventService:
             self._rerun_requested = False
             self._acp_internal_rerun_requested = False
             await self.run_state_op(self._conversation.pause)
-            # A pending pause changes no state yet; publishing would wait for the step.
-            if not self._conversation.pause_pending:
-                await self._publish_state_update()
+            if self._conversation.pause_pending:
+                await self.stop_goal_loop(wait=False)
+                return
+            await self.stop_goal_loop()
+            await self._publish_state_update()
 
     async def interrupt(self, *, internal_acp_rerun: bool = False):
         """Immediately cancel an in-flight async LLM call.
@@ -2551,6 +2594,8 @@ class EventService:
                 self._rerun_requested = False
                 self._acp_internal_rerun_requested = False
             self._conversation.interrupt()
+            if not internal_acp_rerun:
+                await self.stop_goal_loop()
             # Wait for the run task to finish so we can publish the final
             # state update (PAUSED + InterruptEvent) cleanly. The shield keeps
             # the 5s timeout from force-cancelling a cleanup that still needs
@@ -2932,6 +2977,7 @@ class EventService:
         if not self._conversation:
             raise ServiceInactive()
 
+        await self.stop_goal_loop()
         return await self.run_state_op(self._conversation.navigate_to, event_id)
 
     def _get_agent_final_response_sync(self) -> str:
@@ -3018,6 +3064,11 @@ class EventService:
     def is_open(self) -> bool:
         return bool(self._conversation)
 
+    def is_run_active(self) -> bool:
+        return self._run_lock.locked() or (
+            self._run_task is not None and not self._run_task.done()
+        )
+
     def touch(self) -> None:
         """Record activity so idle-eviction defers this conversation."""
         self._last_active_monotonic = time.monotonic()
@@ -3046,13 +3097,12 @@ class EventService:
 
         In-flight work includes running conversation-scoped bash commands.
         """
-        run_active = self._run_task is not None and not self._run_task.done()
         goal_active = (
             self._goal_loop_task is not None and not self._goal_loop_task.done()
         )
         if (
             self._closing
-            or run_active
+            or self.is_run_active()
             or goal_active
             or self._rerun_requested
             or self._acp_internal_rerun_requested
