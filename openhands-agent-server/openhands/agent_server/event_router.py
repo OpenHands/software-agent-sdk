@@ -282,6 +282,10 @@ async def send_message(
     from the user's words. The sender must be another existing conversation,
     and a sender in a project may only message its own project's
     conversations (422 otherwise).
+
+    With ``message_id``, the request can be sent again after a lost or failed
+    response: the message is saved once, under that id. If the first try saved
+    it but could not start the run, sending it again with ``run`` starts it.
     """
     content = list(request.content)
     sender: str | None = None
@@ -312,7 +316,9 @@ async def send_message(
     _refuse_during_gateway_run(event_service)
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
-        await event_service.send_message(message, request.run, sender=sender)
+        await event_service.send_message(
+            message, request.run, sender=sender, message_id=request.message_id
+        )
     return Success()
 
 
@@ -340,6 +346,8 @@ async def _gateway_run_endpoint(
 ) -> dict[str, Any]:
     if request.sender_conversation_id is not None:
         raise Unprocessable("A gateway turn is not sent by another conversation")
+    if request.message_id is not None:
+        raise Unprocessable("A gateway turn does not take a message_id")
     event_service, deadline = context
     return await run_gateway_message(request, event_service, deadline=deadline)
 

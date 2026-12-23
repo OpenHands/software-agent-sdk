@@ -5,6 +5,7 @@ import threading
 import time
 from collections.abc import Sequence
 from typing import Any, ClassVar
+from uuid import uuid4
 
 import pytest
 
@@ -161,6 +162,24 @@ def _run_in_thread(conversation: LocalConversation) -> tuple[threading.Thread, l
     thread = threading.Thread(target=target)
     thread.start()
     return thread, errors
+
+
+def test_message_sent_twice_during_a_step_is_saved_once(tmp_path):
+    llm = TestLLM.from_messages([_tool_call_message(), _text("answered")])
+    conversation = _conversation(tmp_path, llm)
+    conversation.send_message("start")
+    runner, errors = _run_in_thread(conversation)
+    assert GATE.started.wait(TOOL_TIMEOUT_SECS)
+
+    message_id = uuid4()
+    conversation.send_message("follow-up", message_id=message_id)
+    conversation.send_message("follow-up", message_id=message_id)
+
+    GATE.release.set()
+    runner.join(TOOL_TIMEOUT_SECS)
+    assert not errors
+    assert _trace(conversation).count("user:follow-up") == 1
+    assert str(message_id) in conversation.state.events
 
 
 def test_run_send_message_does_not_wait_for_tool(tmp_path):
