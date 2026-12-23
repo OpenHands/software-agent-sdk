@@ -16,8 +16,9 @@ from openhands.sdk.conversation.impl.remote_conversation import RemoteConversati
 from openhands.sdk.conversation.persistence_const import BASE_STATE
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.llm import LLM
-from openhands.sdk.secret import LookupSecret, SecretSource
+from openhands.sdk.secret import LookupSecret, SecretSource, StaticSecret
 from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX, Cipher
+from openhands.sdk.utils.pydantic_secrets import cipher_context
 from openhands.sdk.workspace import RemoteWorkspace
 
 from .conftest import create_mock_http_client
@@ -461,6 +462,115 @@ def test_load_under_a_key_that_cannot_decrypt_leaves_the_saved_state_alone():
             "CTX_TOKEN": "ctx-value"
         }
         restored.close()
+
+
+def _read_back_under(key: str, source: SecretSource) -> SecretSource:
+    """The source as a server gets it from a copy it saved under ``right-key``
+    and reads with ``key``."""
+    saved = source.model_dump(mode="json", context=cipher_context(Cipher("right-key")))
+    return type(source).model_validate(saved, context=cipher_context(Cipher(key)))
+
+
+@pytest.mark.parametrize(
+    ("source", "in_saved_state"),
+    [
+        (StaticSecret(value=SecretStr("start-value")), False),
+        (
+            LookupSecret(
+                url="https://secrets.example/token",
+                headers={"Authorization": "Bearer header-secret"},
+            ),
+            False,
+        ),
+        (
+            LookupSecret(
+                url="https://secrets.example/token",
+                headers={"Authorization": "Bearer header-secret"},
+            ),
+            True,
+        ),
+    ],
+    ids=["static-new-name", "lookup-new-name", "lookup-saved-name"],
+)
+def test_secrets_passed_on_a_load_under_another_key_leave_the_saved_state_alone(
+    source, in_saved_state
+):
+    """A server that keeps its own copy of the start-time secrets passes it on
+    every load. Under a key that cannot decrypt, that copy must not be saved
+    over the state: the agent's key would stay lost once the right key is back."""
+    agent = Agent(
+        llm=LLM(model="gpt-4o-mini", api_key=SecretStr("agent-key"), usage_id="agent"),
+        tools=[],
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+
+        def reopen(key: str, conversation_id=None, agent=None, secrets=None):
+            return LocalConversation(
+                agent=agent,
+                workspace=tmpdir,
+                persistence_dir=tmpdir,
+                conversation_id=conversation_id,
+                cipher=Cipher(key),
+                secrets=secrets,
+                visualizer=None,
+            )
+
+        created = reopen(
+            "right-key",
+            agent=agent,
+            secrets={"START": source} if in_saved_state else None,
+        )
+        conversation_id = created.id
+        created.close()
+        [base_state] = Path(tmpdir).rglob(BASE_STATE)
+        saved = base_state.read_bytes()
+
+        unreadable_copy = _read_back_under("another-key", source)
+        reopen(
+            "another-key", conversation_id, secrets={"START": unreadable_copy}
+        ).close()
+
+        assert base_state.read_bytes() == saved
+        restored = reopen("right-key", conversation_id)
+        api_key = restored.agent.llm.api_key
+        assert isinstance(api_key, SecretStr)
+        assert api_key.get_secret_value() == "agent-key"
+        restored.close()
+
+
+def test_secrets_passed_on_a_load_under_the_right_key_are_registered():
+    """The copy a server passes on a load it can decrypt is applied as before,
+    also for a name the saved state lacks."""
+    agent = Agent(
+        llm=LLM(model="gpt-4o-mini", api_key=SecretStr("agent-key"), usage_id="agent"),
+        tools=[],
+    )
+    source = StaticSecret(value=SecretStr("start-value"))
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        created = LocalConversation(
+            agent=agent,
+            workspace=tmpdir,
+            persistence_dir=tmpdir,
+            cipher=Cipher("right-key"),
+            visualizer=None,
+        )
+        conversation_id = created.id
+        created.close()
+
+        resumed = LocalConversation(
+            agent=None,
+            workspace=tmpdir,
+            persistence_dir=tmpdir,
+            conversation_id=conversation_id,
+            cipher=Cipher("right-key"),
+            secrets={"START": _read_back_under("right-key", source)},
+            visualizer=None,
+        )
+        registry = resumed.state.secret_registry
+        assert registry.get_secrets_as_env_vars("$START") == {"START": "start-value"}
+        resumed.close()
 
 
 def test_callers_own_context_secret_is_registered_whatever_it_looks_like():

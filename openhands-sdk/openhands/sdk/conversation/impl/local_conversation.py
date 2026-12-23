@@ -128,7 +128,7 @@ from openhands.sdk.plugin import (
     load_available_plugins,
 )
 from openhands.sdk.plugin.strict_fetch import expand_plugin_source
-from openhands.sdk.secret import SecretSource, StaticSecret
+from openhands.sdk.secret import LookupSecret, SecretSource, StaticSecret
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import (
     ConfirmationPolicyBase,
@@ -290,11 +290,15 @@ def _same_llm_config(a: LLM, b: LLM) -> bool:
 
 
 def _is_undecrypted(secret: SecretValue) -> bool:
-    """True for what a load under a key that cannot decrypt the state leaves
-    in the persisted agent's context secrets: cipher text kept as a string,
-    or a ``StaticSecret`` without its value."""
+    """True for what a load under a key that cannot decrypt leaves behind:
+    cipher text kept as a string, a ``StaticSecret`` without its value, or a
+    ``LookupSecret`` with a header that is still cipher text."""
     if isinstance(secret, str):
         return secret.startswith(FERNET_TOKEN_PREFIX)
+    if isinstance(secret, LookupSecret):
+        return any(
+            value.startswith(FERNET_TOKEN_PREFIX) for value in secret.headers.values()
+        )
     return isinstance(secret, StaticSecret) and secret.value is None
 
 
@@ -774,8 +778,14 @@ class LocalConversation(BaseConversation):
                     self.update_secrets(fill_secrets)
 
         # Higher priority: request.secrets overwrites duplicate keys from above.
-        if secrets:
-            secret_values: dict[str, SecretValue] = {k: v for k, v in secrets.items()}
+        # The same rule as above for what this load could not decrypt: a
+        # server that keeps its own copy of the secrets passes it on every load.
+        secret_values: dict[str, SecretValue] = {
+            name: secret
+            for name, secret in (secrets or {}).items()
+            if not (persisted_agent_adopted and _is_undecrypted(secret))
+        }
+        if secret_values:
             self.update_secrets(secret_values)
 
         self._trajectory = TrajectoryCapture.for_conversation(
