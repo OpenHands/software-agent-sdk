@@ -824,6 +824,38 @@ async def test_legacy_secrets_survive_a_load_that_cannot_decrypt(tmp_path, load_
 
 
 @pytest.mark.asyncio
+async def test_plain_value_that_starts_like_cipher_text_does_not_stop_the_take_over(
+    tmp_path,
+):
+    """A header value of the caller's own that only starts like cipher text is
+    not an encrypted value this server cannot read: under the right key the
+    older secrets are taken over all the same."""
+    cipher = Cipher("restore-mutations-key")
+    conversations_dir, conversation_id, _ = await _conversation_an_older_server_left(
+        tmp_path, cipher
+    )
+    meta_file = conversations_dir / conversation_id.hex / "meta.json"
+    tenant = LookupSecret(
+        url="https://example.test/tenant", headers={"X-Tenant": "gAAAAAtenant"}
+    )
+    meta = json.loads(meta_file.read_text())
+    meta["secrets"]["LEGACY_TENANT"] = tenant.model_dump(
+        mode="json", context={"cipher": cipher}
+    )
+    meta_file.write_text(json.dumps(meta))
+
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=cipher
+    ) as service:
+        restored = await service.get_event_service(conversation_id)
+        assert restored is not None
+        secrets = (await restored.get_state()).secret_registry.secret_sources
+        assert secrets["LEGACY_TENANT"] == tenant
+        assert secrets["LEGACY_STATIC"].get_value() == "legacy-value"
+    assert "secrets" not in json.loads(meta_file.read_text())
+
+
+@pytest.mark.asyncio
 async def test_archiving_a_loaded_conversation_keeps_the_legacy_secrets(tmp_path):
     """Archiving writes meta.json for a conversation that is loaded. After a
     load that could not take the legacy secrets over, they stay in the file."""

@@ -1291,15 +1291,13 @@ async def test_start_keeps_a_bound_credential_out_of_the_registry(tmp_path) -> N
         await service.close()
 
 
-@pytest.mark.asyncio
-async def test_resume_takes_legacy_meta_secrets_but_not_a_bound_credential(
-    tmp_path,
-) -> None:
-    """An older server's meta.json can hold the Codex credential next to other
-    start-time secrets. With a managed credential bound, the first resume takes
-    over the others and keeps that one out of base_state.json."""
+async def _older_codex_conversation(tmp_path, cipher: Cipher, *, bound: bool = True):
+    """A Codex conversation whose meta.json still has an older server's
+    ``secrets`` key, with the Codex credential and one other secret, and
+    (with ``bound``) a managed credential bound since. Returns the stores,
+    the conversations directory, the conversation id and that key as it is
+    on disk."""
     stores = _server_stores(tmp_path / "settings")
-    cipher = Cipher("legacy-binding-key")
     conversations_dir = tmp_path / "conversations"
     request = StartConversationRequest(
         agent=ACPAgent(acp_command=["codex-acp"], acp_server="codex"),
@@ -1310,8 +1308,7 @@ async def test_resume_takes_legacy_meta_secrets_but_not_a_bound_credential(
     ) as service:
         info, _ = await service.start_conversation(request)
 
-    conversation_dir = conversations_dir / info.id.hex
-    meta_file = conversation_dir / "meta.json"
+    meta_file = conversations_dir / info.id.hex / "meta.json"
     meta = json.loads(meta_file.read_text())
     meta["secrets"] = {
         name: StaticSecret(value=SecretStr(value)).model_dump(
@@ -1323,15 +1320,31 @@ async def test_resume_takes_legacy_meta_secrets_but_not_a_bound_credential(
         }.items()
     }
     meta_file.write_text(json.dumps(meta))
-    stores.secrets.set_secret(
-        "CODEX_AUTH_JSON",
-        json.dumps({"auth_mode": "chatgpt", "tokens": {"refresh_token": "r"}}),
+    if bound:
+        stores.secrets.set_secret(
+            "CODEX_AUTH_JSON",
+            json.dumps({"auth_mode": "chatgpt", "tokens": {"refresh_token": "r"}}),
+        )
+    return stores, conversations_dir, info.id, meta["secrets"]
+
+
+@pytest.mark.asyncio
+async def test_resume_takes_legacy_meta_secrets_but_not_a_bound_credential(
+    tmp_path,
+) -> None:
+    """An older server's meta.json can hold the Codex credential next to other
+    start-time secrets. With a managed credential bound, the first resume takes
+    over the others and keeps that one out of base_state.json."""
+    cipher = Cipher("legacy-binding-key")
+    stores, conversations_dir, conversation_id, _ = await _older_codex_conversation(
+        tmp_path, cipher
     )
+    conversation_dir = conversations_dir / conversation_id.hex
 
     async with ConversationService(
         conversations_dir=conversations_dir, stores=stores, cipher=cipher
     ) as service:
-        resumed = await service.get_event_service(info.id)
+        resumed = await service.get_event_service(conversation_id)
         assert resumed is not None
         assert "CODEX_AUTH_JSON" in resumed.credential_bindings
         sources = (await resumed.get_state()).secret_registry.secret_sources
@@ -1340,4 +1353,106 @@ async def test_resume_takes_legacy_meta_secrets_but_not_a_bound_credential(
 
     base_state = json.loads((conversation_dir / "base_state.json").read_text())
     assert "CODEX_AUTH_JSON" not in base_state["secret_registry"]["secret_sources"]
-    assert "secrets" not in json.loads(meta_file.read_text())
+    assert "secrets" not in json.loads((conversation_dir / "meta.json").read_text())
+
+
+@pytest.mark.parametrize(
+    "load_cipher", [Cipher("another-key"), None], ids=["another-key", "no-key"]
+)
+@pytest.mark.asyncio
+async def test_bound_credential_does_not_stay_in_meta_json_on_a_load_that_cannot_decrypt(  # noqa: E501
+    tmp_path, load_cipher
+) -> None:
+    """A load that cannot decrypt leaves an older server's secrets in
+    meta.json for a load that can. Not the copy of a credential that has a
+    binding: were the binding removed later, that copy would be taken over
+    and used again."""
+    cipher = Cipher("legacy-binding-key")
+    (
+        stores,
+        conversations_dir,
+        conversation_id,
+        on_disk,
+    ) = await _older_codex_conversation(tmp_path, cipher)
+    meta_file = conversations_dir / conversation_id.hex / "meta.json"
+
+    async with ConversationService(
+        conversations_dir=conversations_dir, stores=stores, cipher=load_cipher
+    ) as service:
+        resumed = await service.get_event_service(conversation_id)
+        assert resumed is not None
+        assert "CODEX_AUTH_JSON" in resumed.credential_bindings
+
+    kept = json.loads(meta_file.read_text())["secrets"]
+    assert kept == {"KEEP": on_disk["KEEP"]}
+    stores.secrets.delete_secret("CODEX_AUTH_JSON")
+    async with ConversationService(
+        conversations_dir=conversations_dir, stores=stores, cipher=cipher
+    ) as service:
+        restored = await service.get_event_service(conversation_id)
+        assert restored is not None
+        sources = (await restored.get_state()).secret_registry.secret_sources
+        assert sources["KEEP"].get_value() == "keep-value"
+        assert "CODEX_AUTH_JSON" not in sources
+
+
+@pytest.mark.asyncio
+async def test_legacy_secrets_survive_a_failed_load_that_cannot_decrypt_with_a_bound_credential(  # noqa: E501
+    tmp_path,
+) -> None:
+    """The scrub of a bound credential rewrites meta.json before the
+    conversation is built. When that load cannot decrypt and then fails, the
+    older server's other secrets are still in meta.json."""
+    cipher = Cipher("legacy-binding-key")
+    (
+        stores,
+        conversations_dir,
+        conversation_id,
+        on_disk,
+    ) = await _older_codex_conversation(tmp_path, cipher)
+    meta_file = conversations_dir / conversation_id.hex / "meta.json"
+    workspace_dir = tmp_path / "workspace"
+    shutil.rmtree(workspace_dir)
+    workspace_dir.write_text("not a directory")
+
+    async with ConversationService(
+        conversations_dir=conversations_dir, stores=stores, cipher=Cipher("another-key")
+    ) as service:
+        with pytest.raises(OSError):
+            await service.get_event_service(conversation_id)
+
+    assert json.loads(meta_file.read_text())["secrets"] == {"KEEP": on_disk["KEEP"]}
+
+
+@pytest.mark.asyncio
+async def test_activating_a_binding_removes_the_kept_copy_of_that_credential(
+    tmp_path,
+) -> None:
+    """A binding can also be activated on a conversation that is loaded. When
+    the load could not decrypt and kept the older secrets in meta.json, the
+    copy of the newly bound credential goes from there at once."""
+    cipher = Cipher("legacy-binding-key")
+    (
+        stores,
+        conversations_dir,
+        conversation_id,
+        on_disk,
+    ) = await _older_codex_conversation(tmp_path, cipher, bound=False)
+    meta_file = conversations_dir / conversation_id.hex / "meta.json"
+
+    async with ConversationService(
+        conversations_dir=conversations_dir, stores=stores, cipher=Cipher("another-key")
+    ) as service:
+        event_service = await service.get_event_service(conversation_id)
+        assert event_service is not None
+        assert "CODEX_AUTH_JSON" not in event_service.credential_bindings
+        before = json.loads(meta_file.read_text())["secrets"]
+        await service.activate_credential_binding(
+            conversation_id,
+            "CODEX_AUTH_JSON",
+            LocalVersionedCredentialBinding(stores.secrets, "CODEX_AUTH_JSON"),
+        )
+        after = json.loads(meta_file.read_text())["secrets"]
+
+    assert before == on_disk
+    assert after == {"KEEP": on_disk["KEEP"]}

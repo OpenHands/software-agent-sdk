@@ -126,7 +126,7 @@ from openhands.sdk.tool.registry import is_tool_available
 from openhands.sdk.trajectory.capture import bind_capture
 from openhands.sdk.user_input import UserInputAnswer
 from openhands.sdk.utils.async_utils import AsyncCallbackWrapper
-from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX, Cipher
+from openhands.sdk.utils.cipher import Cipher, has_fernet_layout
 from openhands.sdk.utils.files import atomic_write_text
 from openhands.sdk.utils.pydantic_secrets import cipher_context, client_context
 from openhands.sdk.workspace import LocalWorkspace
@@ -299,7 +299,7 @@ _SECRET_SOURCE: TypeAdapter[SecretSource] = TypeAdapter(SecretSource)
 def _has_undecryptable_token(cipher: Cipher | None, data: Any) -> bool:
     """Whether parsed JSON ``data`` holds a Fernet token ``cipher`` cannot decrypt."""
     if isinstance(data, str):
-        return data.startswith(FERNET_TOKEN_PREFIX) and (
+        return has_fernet_layout(data) and (
             cipher is None or cipher.try_decrypt_str(data) is None
         )
     if isinstance(data, dict):
@@ -517,6 +517,11 @@ class EventService:
         )
         if not bindings:
             return
+        # A credential with a binding must not stay behind in the copy an
+        # older server left either: once the binding is gone, a load would
+        # take that copy over and use it.
+        for secret_name in bindings:
+            self._legacy_secrets_kept.pop(secret_name, None)
 
         required_bindings = {
             name
