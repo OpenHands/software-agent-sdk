@@ -6025,6 +6025,67 @@ class TestSetACPModel:
             agent.set_acp_model("nonsense")
         agent._executor.run_async.assert_called_once()
 
+    @staticmethod
+    def _list_models(agent: ACPAgent, *ids: str) -> None:
+        agent._available_models = [
+            ACPModelInfo(model_id=i, name=i, description=None) for i in ids
+        ]
+
+    def test_internal_error_for_unlisted_model_is_value_error(self):
+        # claude-agent-acp passes an unlisted id on to Claude Code and answers
+        # -32603 when Claude Code refuses it without a known code: that refuses
+        # the caller's choice, so it is a client error naming the model.
+        agent = self._wire(
+            _make_agent(),
+            "@agentclientprotocol/claude-agent-acp",
+            via_config_option=True,
+        )
+        self._list_models(agent, "default", "sonnet", "haiku")
+        _agent_conn(agent).set_config_option.side_effect = ACPRequestError(
+            code=-32603, message="Internal error", data={"message": "no such model"}
+        )
+        with pytest.raises(ValueError, match="'qa-nope'") as info:
+            agent.set_acp_model("qa-nope")
+        assert "haiku, sonnet" in str(info.value)
+        assert "no such model" in str(info.value)
+        assert agent.llm.model != "qa-nope"
+
+    def test_internal_error_for_unlisted_model_with_effort_suffix(self):
+        # The listed check uses the base id, so "<id>/<effort>" is judged by <id>.
+        agent = self._wire(
+            _make_agent(),
+            "@agentclientprotocol/claude-agent-acp",
+            via_config_option=True,
+        )
+        self._list_models(agent, "sonnet")
+        _agent_conn(agent).set_config_option.side_effect = ACPRequestError(
+            code=-32603, message="Internal error"
+        )
+        with pytest.raises(ValueError, match="not one of the session's models"):
+            agent.set_acp_model("qa-nope/high")
+        with pytest.raises(ACPRequestError):
+            agent.set_acp_model("sonnet/high")
+
+    def test_internal_error_for_listed_model_propagates(self):
+        # A -32603 while switching to a model the session lists is a server
+        # failure, not the caller's fault: it stays a server-side error.
+        agent = self._wire(_make_agent(), "codex-acp", via_config_option=True)
+        self._list_models(agent, "gpt-5.5", "gpt-5.6")
+        _agent_conn(agent).set_config_option.side_effect = ACPRequestError(
+            code=-32603, message="Internal error"
+        )
+        with pytest.raises(ACPRequestError):
+            agent.set_acp_model("gpt-5.6")
+
+    def test_internal_error_without_model_list_propagates(self):
+        # No advertised list: the SDK cannot tell an unlisted id apart.
+        agent = self._wire(_make_agent(), "codex-acp", via_config_option=True)
+        _agent_conn(agent).set_config_option.side_effect = ACPRequestError(
+            code=-32603, message="Internal error"
+        )
+        with pytest.raises(ACPRequestError):
+            agent.set_acp_model("anything")
+
     def test_claude_provider_supports_runtime_switch(self):
         agent = self._wire(_make_agent(), "claude-agent-acp")
         agent.set_acp_model("claude-haiku-4-5-20251001")

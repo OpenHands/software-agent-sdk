@@ -2564,6 +2564,10 @@ class ACPAgent(AgentBase):
         """
         return list(self._available_models or [])
 
+    def _listed_model_ids(self) -> set[str]:
+        """The model ids the live session advertised (empty when unknown)."""
+        return {m.model_id for m in self._available_models or []}
+
     @property
     def supports_runtime_model_switch(self) -> bool:
         """Whether a live, mid-conversation model switch will be attempted.
@@ -5180,9 +5184,22 @@ class ACPAgent(AgentBase):
         except ACPRequestError as e:
             # Server-internal failures (JSON-RPC -32603) are not the caller's
             # fault, and the prompt path already treats them as retriable. Let
-            # them propagate (-> 5xx) instead of mislabeling them as a 400.
+            # them propagate (-> 5xx) instead of mislabeling them as a 400 --
+            # unless the caller asked for a model the session does not list.
+            # claude-agent-acp passes such an id on to Claude Code and answers
+            # -32603 whenever Claude Code refuses it without a known error
+            # code, so for an unlisted id the -32603 is the refusal of the
+            # caller's choice, not a server fault.
             if e.code in _RETRIABLE_SERVER_ERROR_CODES:
-                raise
+                listed = self._listed_model_ids()
+                base_model, _ = _split_effort_suffix(self._agent_name, model)
+                if not listed or base_model in listed:
+                    raise
+                raise ValueError(
+                    f"ACP server rejected model {model!r}, which is not one of "
+                    f"the session's models ({', '.join(sorted(listed))}): "
+                    f"{_acp_error_detail(e)}"
+                ) from e
             # acp.exceptions.RequestError derives from Exception (not
             # RuntimeError); surface a true client/protocol rejection (invalid
             # model id, or method-not-found on a mis-detected server) as a
