@@ -55,6 +55,9 @@ class StuckDetector:
         # Id of the last event when a stuck conversation was resumed; only
         # events after it count, like events after a new user message.
         self._resumed_after_event_id: str | None = None
+        # Id of the last event when the current run started; a context-window
+        # loop counts only the rejected calls that run made.
+        self._run_started_after_event_id: str | None = None
 
     def mark_resumed(self) -> None:
         """Start a fresh detection window at the current end of the history.
@@ -65,6 +68,16 @@ class StuckDetector:
         """
         events = self.state.active_branch(limit=1)
         self._resumed_after_event_id = events[-1].id if events else None
+
+    def mark_run_started(self) -> None:
+        """Start the context-window loop's window at the current end of the history.
+
+        Called whenever ``run()`` starts. ``condense()`` emits the same
+        ``CondensationRequest``/``Condensation`` pair as a rejected call, so
+        cycles from before the run must not count as a loop.
+        """
+        events = self.state.active_branch(limit=1)
+        self._run_started_after_event_id = events[-1].id if events else None
 
     @property
     def action_observation_threshold(self) -> int:
@@ -175,11 +188,25 @@ class StuckDetector:
                 return True
 
         # scenario 5: context window error loop
-        if len(events) >= 10:
-            if self._is_stuck_context_window_error(events):
+        run_events = self._events_since_run_started(events)
+        if len(run_events) >= 10:
+            if self._is_stuck_context_window_error(run_events):
                 return True
 
         return False
+
+    def _events_since_run_started(self, events: list[Event]) -> list[Event]:
+        """``events`` after the one the current run started at.
+
+        Before the first run, or once that event has left the window, all of
+        ``events`` qualify.
+        """
+        if self._run_started_after_event_id is None:
+            return events
+        ids = [event.id for event in events]
+        if self._run_started_after_event_id in ids:
+            events = events[ids.index(self._run_started_after_event_id) + 1 :]
+        return events
 
     def _is_stuck_repeating_action_observation(
         self, last_actions: list[Event], last_observations: list[Event]
@@ -490,7 +517,7 @@ class StuckDetector:
 
         A context-window-rejected agent call emits a ``CondensationRequest``
         and the condenser answers with a ``Condensation``, so the agent is
-        stuck when every event in the trailing window belongs to such
+        stuck when every event the current run added belongs to such
         rejected-call/condensation cycles — no action, observation, or agent
         message between them — because condensation never makes the prompt
         fit. Proactive condensation (token or event pressure) emits only

@@ -28,13 +28,15 @@ _MAX_ITERATION_PER_RUN = 30
 def _make_conversation(
     *,
     stuck_detection: bool,
+    agent_llm: TestLLM | None = None,
 ) -> tuple[LocalConversation, TestLLM]:
-    agent_llm = TestLLM.from_messages(
-        [
-            LLMContextWindowExceedError("prompt is too long")
-            for _ in range(_SCRIPTED_RESPONSES)
-        ]
-    )
+    if agent_llm is None:
+        agent_llm = TestLLM.from_messages(
+            [
+                LLMContextWindowExceedError("prompt is too long")
+                for _ in range(_SCRIPTED_RESPONSES)
+            ]
+        )
     summarizer_llm = TestLLM.from_messages(
         [
             Message(role="assistant", content=[TextContent(text="condensed history")])
@@ -109,3 +111,42 @@ def test_stuck_detection_disabled_context_window_loop_ends_error():
         e for e in conversation.state.events if isinstance(e, ConversationErrorEvent)
     ]
     assert error_events
+
+
+def _condense_manually(conversation: LocalConversation, times: int = 5) -> None:
+    """Leave ``times`` request/condensation pairs after the last user message."""
+    for _ in range(times):
+        conversation.condense()
+    requests = [
+        e for e in conversation.state.events if isinstance(e, CondensationRequest)
+    ]
+    assert len(requests) == times
+
+
+def test_manual_condensations_do_not_end_the_next_run_stuck():
+    """condense() emits the same request/condensation pair as a rejected call."""
+    conversation, agent_llm = _make_conversation(
+        stuck_detection=True,
+        agent_llm=TestLLM.from_messages(
+            [Message(role="assistant", content=[TextContent(text="done")])]
+        ),
+    )
+    _seed_condensable_history(conversation)
+    _condense_manually(conversation)
+
+    conversation.run()
+
+    assert conversation.state.execution_status == ConversationExecutionStatus.FINISHED
+    assert agent_llm.call_count == 1
+
+
+def test_rejected_calls_after_manual_condensations_end_stuck():
+    """Rejected calls within the run still count once the run has looped."""
+    conversation, agent_llm = _make_conversation(stuck_detection=True)
+    _seed_condensable_history(conversation)
+    _condense_manually(conversation)
+
+    conversation.run()
+
+    assert conversation.state.execution_status == ConversationExecutionStatus.STUCK
+    assert 0 < agent_llm.call_count < _MAX_ITERATION_PER_RUN

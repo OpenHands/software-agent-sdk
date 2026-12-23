@@ -1040,6 +1040,8 @@ class LocalConversation(BaseConversation):
             logger.info("Pause requested while the run was starting; not starting")
             return False
         self._resume_if_stuck()
+        if self._stuck_detector is not None:
+            self._stuck_detector.mark_run_started()
         status = self._state.execution_status
         if status in [
             ConversationExecutionStatus.IDLE,
