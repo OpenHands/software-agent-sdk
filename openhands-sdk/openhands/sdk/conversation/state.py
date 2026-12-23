@@ -1,7 +1,6 @@
 # state.py
 import json
 import threading
-from base64 import urlsafe_b64decode
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from enum import Enum
@@ -40,7 +39,7 @@ from openhands.sdk.security.confirmation_policy import (
     ConfirmationPolicyBase,
     NeverConfirm,
 )
-from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX, Cipher
+from openhands.sdk.utils.cipher import Cipher, has_fernet_layout
 from openhands.sdk.utils.models import OpenHandsModel
 from openhands.sdk.utils.pydantic_secrets import cipher_context
 from openhands.sdk.workspace.base import BaseWorkspace
@@ -134,23 +133,10 @@ class InvalidExecutionStatusTransitionError(ValueError):
         self.reason = reason
 
 
-def _has_fernet_layout(value: str) -> bool:
-    """Whether ``value`` is laid out as a Fernet token: URL-safe base64 of a
-    version byte, a timestamp, an IV, whole cipher blocks and an HMAC. A
-    string that only starts like one is a value of the caller's own."""
-    if not (value.startswith(FERNET_TOKEN_PREFIX) and value.isascii()):
-        return False
-    try:
-        raw = urlsafe_b64decode(value)
-    except ValueError:
-        return False
-    return len(raw) >= 73 and (len(raw) - 57) % 16 == 0
-
-
 def _fernet_tokens(data: Any) -> Iterator[str]:
-    """The strings in parsed JSON ``data`` that look like Fernet tokens."""
+    """The strings in parsed JSON ``data`` that are laid out as Fernet tokens."""
     if isinstance(data, str):
-        if _has_fernet_layout(data):
+        if has_fernet_layout(data):
             yield data
     elif isinstance(data, dict):
         for value in data.values():

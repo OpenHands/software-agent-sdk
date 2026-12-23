@@ -277,7 +277,10 @@ def _same_llm_config(a: LLM, b: LLM) -> bool:
     )
 
 
-_STATE_NOT_READ = "its saved state holds encrypted values this load could not read"
+_STATE_NOT_READ = (
+    "its saved state holds values that look encrypted and this load can read "
+    "none of them"
+)
 
 
 def _looks_undecrypted(source: SecretSource) -> bool:
@@ -780,7 +783,9 @@ class LocalConversation(BaseConversation):
                 if fill_secrets and self._state._loaded_undecrypted:
                     # The next load fills these in again from the saved agent,
                     # so they do not count as secrets only this process holds.
-                    self._register_in_memory(fill_secrets, _STATE_NOT_READ)
+                    self._register_in_memory(
+                        fill_secrets, _STATE_NOT_READ, lost_on_close=False
+                    )
                 elif fill_secrets:
                     self.update_secrets(fill_secrets)
 
@@ -826,8 +831,8 @@ class LocalConversation(BaseConversation):
                 unproven,
                 "they look undecrypted and its saved state cannot show whether "
                 "this key is the right one",
+                lost_on_close=True,
             )
-            self._state._holds_unsaved_secrets = True
 
         self._trajectory = TrajectoryCapture.for_conversation(
             str(self._state.id),
@@ -4141,13 +4146,18 @@ class LocalConversation(BaseConversation):
     @property
     def holds_unsaved_secrets(self) -> bool:
         """Whether this conversation holds secrets in memory that the saved
-        state lacks, because registering them must not save a state this load
-        could not decrypt. Closing the conversation loses them. False again
-        once the state has been saved."""
+        state lacks. That is so while registering them must not save the
+        state: it holds encrypted values this load could not read, or a
+        source that looks undecrypted was passed at start and the saved state
+        cannot show that the key is right. Closing the conversation loses
+        them. False again once the state has been saved."""
         return self._state._holds_unsaved_secrets
 
-    def _register_in_memory(self, secrets: Mapping[str, SecretValue], why: str) -> None:
-        """Register secrets without saving the state."""
+    def _register_in_memory(
+        self, secrets: Mapping[str, SecretValue], why: str, *, lost_on_close: bool
+    ) -> None:
+        """Register secrets without saving the state. ``lost_on_close`` says
+        that nothing else holds them: see ``holds_unsaved_secrets``."""
         logger.warning(
             "Conversation %s keeps these secrets in memory only, because %s: %s",
             self._state.id,
@@ -4157,6 +4167,8 @@ class LocalConversation(BaseConversation):
         with self._state:
             # Changed in place: assigning the field would save the state.
             self._state.secret_registry.update_secrets(secrets)
+            if lost_on_close:
+                self._state._holds_unsaved_secrets = True
 
     def update_secrets(self, secrets: Mapping[str, SecretValue]) -> None:
         """Add secrets to the conversation's secret registry.
@@ -4170,21 +4182,22 @@ class LocalConversation(BaseConversation):
 
         The secrets are saved with the state before this returns. The one
         exception is a conversation whose saved state still holds encrypted
-        values this load could not read (it was saved under another key, or
-        this process has none): saving would write those values as missing,
-        so the secrets are kept in memory, with a warning, until something
-        else saves the state. ``holds_unsaved_secrets`` is true meanwhile.
+        values of which this load could read none: it was saved under another
+        key, this process has no key, or its only encrypted values are tokens
+        of another system. Saving would write what could not be read as
+        missing, so the secrets are kept in memory, with a warning, until
+        something else saves the state. ``holds_unsaved_secrets`` is true
+        meanwhile.
 
         Args:
             secrets: Dictionary mapping secret keys to values or no-arg callables.
                      SecretValue = str | Callable[[], str]. Callables are invoked lazily
                      when a command references the secret key.
         """
-        if self._state._loaded_undecrypted:
-            self._register_in_memory(secrets, _STATE_NOT_READ)
-            self._state._holds_unsaved_secrets = True
-            return
         with self._state:
+            if self._state._loaded_undecrypted:
+                self._register_in_memory(secrets, _STATE_NOT_READ, lost_on_close=True)
+                return
             # The state saves itself when a field is assigned, not when one is
             # changed in place, so the registry is replaced by an updated copy.
             # model_copy keeps the masking cache shared with the previous
