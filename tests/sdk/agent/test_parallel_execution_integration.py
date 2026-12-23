@@ -5,6 +5,8 @@ when tool_concurrency_limit > 1, including event ordering, state transitions,
 FinishTool truncation, and blocked action handling.
 """
 
+import asyncio
+import logging
 import threading
 import time
 from collections.abc import Sequence
@@ -15,8 +17,12 @@ from pydantic import Field, ValidationError
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
-from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.conversation.state import (
+    ConversationExecutionStatus,
+    ConversationState,
+)
 from openhands.sdk.event import ActionEvent, AgentErrorEvent, ObservationEvent
+from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Action, Observation, Tool, ToolExecutor, register_tool
@@ -25,7 +31,6 @@ from openhands.sdk.tool.tool import DeclaredResources, ToolDefinition
 
 if TYPE_CHECKING:
     from openhands.sdk.conversation.base import BaseConversation
-    from openhands.sdk.conversation.state import ConversationState
 
 
 # --- Test tools ---
@@ -313,6 +318,74 @@ def test_finish_tool_truncates_subsequent_tools():
         assert (
             conversation.state.execution_status == ConversationExecutionStatus.FINISHED
         )
+
+
+@pytest.mark.parametrize("use_arun", [False, True], ids=["run", "arun"])
+def test_tool_call_after_finish_never_runs_on_a_later_turn(use_arun, caplog):
+    """A call discarded after FinishTool gets a result and stays unexecuted."""
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                content=[TextContent(text="")],
+                tool_calls=[
+                    _tool_call("call_finish", "finish", '{"message": "All done"}'),
+                    _tool_call(
+                        "call_after", "slow_tool", '{"delay": 0.01, "label": "after"}'
+                    ),
+                ],
+            ),
+            Message(role="assistant", content=[TextContent(text="Answered")]),
+        ]
+    )
+    agent = Agent(llm=llm, tools=[Tool(name="SlowTool")])
+
+    collected = []
+    conversation = Conversation(agent=agent, callbacks=[lambda e: collected.append(e)])
+
+    def run() -> None:
+        if use_arun:
+            asyncio.run(conversation.arun())
+        else:
+            conversation.run()
+
+    conversation.send_message(Message(role="user", content=[TextContent(text="Go")]))
+    run()
+    assert conversation.state.execution_status == ConversationExecutionStatus.FINISHED
+    assert (
+        ConversationState.get_unmatched_actions(conversation.state.active_branch())
+        == []
+    )
+
+    conversation.send_message(
+        Message(role="user", content=[TextContent(text="One more question")])
+    )
+    with caplog.at_level(logging.INFO, logger="openhands.sdk.agent.agent"):
+        run()
+    assert "Confirmation mode: Executing" not in caplog.text
+
+    assert not any(
+        isinstance(e, ObservationEvent)
+        and isinstance(e.observation, SlowObservation)
+        and e.observation.label == "after"
+        for e in collected
+    )
+    after_action = next(
+        e
+        for e in collected
+        if isinstance(e, ActionEvent) and e.tool_call_id == "call_after"
+    )
+    results = [
+        e
+        for e in collected
+        if isinstance(e, (ObservationEvent, AgentErrorEvent))
+        and e.tool_call_id == "call_after"
+    ]
+    assert len(results) == 1
+    assert isinstance(results[0], AgentErrorEvent)
+    assert results[0].action_id == after_action.id
+    assert results[0].classification == AGENT_OUTCOME
+    assert "not executed" in results[0].error
 
 
 def test_error_in_parallel_batch_preserves_other_results():

@@ -1,12 +1,15 @@
 """Unit tests for _ActionBatch."""
 
+import asyncio
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
 from openhands.sdk.agent.agent import _ActionBatch
-from openhands.sdk.event import ActionEvent, ObservationEvent
+from openhands.sdk.agent.parallel_executor import _ToolBatchCancelled
+from openhands.sdk.event import ActionEvent, AgentErrorEvent, ObservationEvent
+from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.llm_convertible import UserRejectObservation
 from openhands.sdk.tool.builtins import FinishTool
 
@@ -103,7 +106,9 @@ def test_prepare_truncates_before_blocking():
 
     assert batch.has_finish
     assert len(batch.action_events) == 2
+    assert batch.discarded == [events[2]]
     assert "3" not in batch.blocked_reasons  # truncated before we checked
+    assert state.pop_blocked_action("3") is None
 
 
 def test_prepare_all_blocked():
@@ -165,6 +170,53 @@ def test_emit_blocked_produces_rejection():
     assert isinstance(emitted[0], UserRejectObservation)
     assert emitted[0].rejection_reason == "policy"
     assert emitted[1] is o2
+
+
+def test_emit_discarded_produces_agent_error():
+    o1 = _obs("o1")
+    ae_finish = _ae(_F, "1")
+    ae_after = _ae("c", "2")
+    batch = _ActionBatch(
+        action_events=[ae_finish],
+        has_finish=True,
+        results_by_id={"1": [o1]},
+        discarded=[ae_after],
+    )
+    emitted: list[Any] = []
+    batch.emit(MagicMock(), emitted.append)
+
+    assert len(emitted) == 2
+    assert emitted[0] is o1
+    assert isinstance(emitted[1], AgentErrorEvent)
+    assert emitted[1].action_id == ae_after.id
+    assert emitted[1].tool_name == ae_after.tool_name
+    assert emitted[1].tool_call_id == ae_after.tool_call_id
+    assert emitted[1].classification == AGENT_OUTCOME
+    assert "not executed" in emitted[1].error
+
+
+def test_aprepare_cancel_omits_discarded_from_partial_batch():
+    executor = MagicMock()
+
+    async def cancelled_execute_batch(*_args: Any, **_kwargs: Any) -> list[list[Any]]:
+        raise _ToolBatchCancelled({})
+
+    executor.aexecute_batch = cancelled_execute_batch
+    cancelled: list[_ActionBatch] = []
+
+    with pytest.raises(_ToolBatchCancelled):
+        asyncio.run(
+            _ActionBatch.aprepare(
+                [_ae("a", "1"), _ae(_F, "2"), _ae("c", "3")],
+                _make_state(),
+                executor,
+                _run,
+                on_cancel=cancelled.append,
+            )
+        )
+
+    assert len(cancelled) == 1
+    assert cancelled[0].discarded == []
 
 
 # ── finalize ──────────────────────────────────────────────────────
