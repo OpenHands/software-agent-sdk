@@ -14,16 +14,18 @@ Only `/api/init`, `GET /`, `/static`, the docs and OpenAPI routes and the
 status routes stay open: `/alive`, `/health`, `/ready` and `/server_info`
 stay 200 so an orchestrator can place the pod. `GET
 /api/init` reports the dormant/initializing/ready state without a key; `POST
-/api/init` is gated by `X-Init-API-Key` (the dormant `secret_key`, open when
-the pod has none) and, in one shot, applies env, rebuilds telemetry, enters a
+/api/init` is gated by `X-Init-API-Key` (the dormant `secret_key`, or a key
+whose SHA-256 matches a boot `session_api_key_hashes` entry; open only when
+the pod has no secret key, key hashes or public keys) and, in one shot, applies env, rebuilds telemetry, enters a
 conversation/registry/bash service built from the merged config, swaps them
 onto `app.state`, recomputes the root path and the VS Code token, and emits
 `server_started`. A failed init rolls back to dormant and records the error so
 the orchestrator can retry; a second init is a 400; on a
 non-deferred server both routes 404. Of the delivered fields,
 `conversations_path`, `bash_events_dir`, `conversation_worktree_root`,
-`max_concurrent_runs`, `webhooks`, `session_api_keys`, `web_url` and `env`
-take effect, while `allow_cors_origins` never reaches the CORS middleware built
+`max_concurrent_runs`, `webhooks`, `session_api_keys`,
+`session_api_key_hashes` (which require an explicit `secret_key`),
+`auth_public_keys`, `web_url` and `env` take effect, while `allow_cors_origins` never reaches the CORS middleware built
 at boot; this family reproduces it.
 
 Source: `openhands-agent-server/openhands/agent_server/init_router.py`, `openhands-agent-server/openhands/agent_server/api.py`, `openhands-agent-server/openhands/agent_server/config.py`, `openhands-agent-server/openhands/agent_server/sockets.py`, `openhands-agent-server/openhands/agent_server/dependencies.py`, `openhands-agent-server/openhands/agent_server/middleware.py`, `openhands-agent-server/openhands/agent_server/persistence/store.py`
@@ -40,14 +42,16 @@ Routes: `GET /api/init`, `POST /api/init`
 - `F03.dormant-gates-api`: every `/api/*` route except `/api/init` returns 503 while dormant (reads, mutations and the separately mounted workspace file routes), and the body carries the gate's own reason (`exception` = `503: server is in deferred-init state 'dormant'; call POST /api/init first`; `detail` is rewritten to `Internal Server Error` by the 5xx handler).
 - `F03.dormant-gates-sockets`: while dormant the bash-events, conversation events and session WebSockets refuse the handshake (the gate closes with 1013 before accept, which the client sees as HTTP 403), so no auth frame is ever read.
 - `F03.dormant-gates-v1`: while dormant the OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions` answer 503 with the gate's reason, as does the Canvas app-backend bridge (`/app-backends/...`).
-- `F03.init-key-auth`: `POST /api/init` requires `X-Init-API-Key` equal to the dormant `secret_key`; a missing or wrong key is 401, checked before the body is validated, and leaves the state dormant.
+- `F03.init-key-auth`: on a pod booted with a secret key (and no key hashes), `POST /api/init` requires `X-Init-API-Key` equal to the dormant `secret_key`; a missing or wrong key is 401, checked before the body is validated, and leaves the state dormant.
 - `F03.init-validation`: an unknown field, an out-of-range value or an empty delivered session key is a 422 and the state stays dormant.
+- `F03.init-key-hashes-require-secret`: an init body with `session_api_key_hashes` and a missing or blank `secret_key` is 422 `secret_key is required when session_api_key_hashes is provided`, a malformed or empty hash entry is 422, and the pod stays dormant.
 - `F03.init-redacts-secret-input`: a 422 whose echoed input carries a secret-bearing key (`Authorization` header) redacts it to `<redacted>` and the raw value appears nowhere in the response.
 - `F03.init-failure-rollback`: an init that fails mid-build returns 500, rolls the state back to `dormant` with the gate still closed, and records the error on `GET /api/init` so it can be retried.
 - `F03.init-success`: a valid `POST /api/init` flips the server to `ready`, and new conversations are stored under the delivered `conversations_path`.
 - `F03.init-delivered-webhooks`: `webhooks` delivered at init (on a pod that booted with none) receive the new conversation's `ConversationInfo` at `{base_url}/conversations`, with the delivered headers and the delivered session key.
 - `F03.init-enforces-session-keys`: after init, `/api/*` rejects a missing or wrong key with 401 and accepts the delivered session key with 200, on a pod that booted without keys.
 - `F03.init-applies-env`: `env` entries delivered at init reach `os.environ` and therefore the bash subprocesses, and the delivered `bash_events_dir` receives the events.
+- `F03.init-failure-restores-env`: `env` entries sent only in a failed init are taken back with it: after the successful retry bash subprocesses do not see them, while the retry's own entries are there.
 - `F03.init-keys-gate-bash-socket`: after init, `/sockets/bash-events` closes with 4001 for a client without the delivered key and runs commands for one with it.
 - `F03.init-opens-events-socket-and-v1`: after init, the conversation events socket that was refused while dormant opens and replays the conversation's state with the delivered key (4001 without it), and `GET /v1/models` answers 401 without a key and 200 with the delivered key as a Bearer token.
 - `F03.init-web-url-root-path`: a delivered `web_url` with a path becomes the root path: prefixed URLs serve and the OpenAPI document advertises the prefix.
@@ -57,6 +61,12 @@ Routes: `GET /api/init`, `POST /api/init`
 - `F03.init-second-call-400`: a second `POST /api/init` after `ready` is rejected with 400 and the state is unchanged; the init key is now the delivered `secret_key`, so the dormant bootstrap key is 401.
 - `F03.init-child-launcher`: after a keyless boot and key delivery at init, a real-model parent uses the authenticated internal launcher to start a child.
 - `F03.init-open-without-secret`: a pod booted with neither a secret key nor session keys accepts `POST /api/init` without `X-Init-API-Key`; afterwards the first delivered session key is the init key (a keyless retry is 401, a retry with it is 400).
+- `F03.init-public-keys-validation`: on a pod booted with a public key, an init body whose `auth_public_keys` repeat a `kid` or carry a private key, or that delivers `auth_public_keys: []` without session keys, is a 422 and the pod stays dormant.
+- `F03.init-delivered-public-keys`: delivered `auth_public_keys` replace the boot keys: after init a JWT signed by a delivered key (its own issuer and audience) reads `/api/*`, while a token from the boot key and no credential get 401.
+- `F03.init-keeps-boot-public-keys`: an init that delivers none of `auth_public_keys`, `session_api_keys` and `session_api_key_hashes` keeps the boot keys: their `api` token reads `/api/*` after init.
+- `F03.init-session-keys-drop-boot-public-keys`: an init that delivers only `session_api_keys` drops the boot public keys: the delivered key reads `/api/*` and the boot key's token gets 401.
+- `F03.init-delivered-key-hashes`: an init delivering `session_api_key_hashes` with a `secret_key` replaces the boot session key: afterwards the key whose hash was delivered reads `/api/*`, while the boot key, the hash string itself and no key get 401, and the delivered `secret_key` (not the boot one) is the init key.
+- `F03.init-key-hash-bootstrap`: a dormant pod booted with `OH_SESSION_API_KEY_HASHES_0` and no secret key is not open: `POST /api/init` is 401 without a key, with a wrong key or with the hash string, and accepts the key whose hash is configured in `X-Init-API-Key`; the boot hash keeps authenticating `/api/*` after an init that delivers no credentials.
 - `F03.init-state-not-persisted`: the init state lives in memory only, so after a restart a deferred pod is dormant again (the previously delivered key gets the dormant 503 too) and must be re-initialized.
 - `F03.auth-before-gate`: retired by #5700. It asserted that a dormant pod with boot session keys answered 401 to a missing key before the 503 gate; readiness is now checked first, see `F03.gate-before-auth`.
 - `F03.gate-before-auth`: when the dormant config already has session keys, readiness is checked before authentication: a missing, wrong or valid key all get the 503 dormant gate (never 401), on HTTP and on WebSockets.
@@ -72,8 +82,13 @@ Routes: `GET /api/init`, `POST /api/init`
 - REST: `GET /api/init` (unauthenticated status poll for orchestrators) and
   `POST /api/init` (authenticated with the `X-Init-API-Key` header, whose value
   is the dormant `secret_key` = `OH_SECRET_KEY`, else the first boot session
-  key, else nothing and the route is open). The init body overrides a narrow
-  set of `Config` fields: `session_api_keys`, `secret_key`,
+  key; a key whose hash is in `OH_SESSION_API_KEY_HASHES_N` also passes; with
+  none of these and no public keys the route is open; a JWT with the `init` scope in
+  `Authorization: Bearer` also works when the pod has public keys, F02's
+  `F02.jwt-init-scope`). The init body overrides a narrow
+  set of `Config` fields: `session_api_keys`, `session_api_key_hashes`
+  (`sha256:<64 hex>` digests; a server that predates the field answers 422
+  `extra_forbidden`, the capability signal), `auth_public_keys`, `secret_key`,
   `conversations_path`, `bash_events_dir`, `conversation_worktree_root`,
   `webhooks`, `web_url`, `allow_cors_origins`, `max_concurrent_runs`, `env`,
   `telemetry`. The recipes deliver every field but `telemetry` (F32's) and
@@ -99,10 +114,12 @@ Routes: `GET /api/init`, `POST /api/init`
   capacity), and a CORS preflight `OPTIONS /api/settings` with an `Origin`
   (CORS allowlist); the delivered webhook's deliveries are read from an HTTP
   sink.
-- SDK / TypeScript client: no consumer method calls `/api/init`; only the
-  generated TypeScript types describe it
-  (`clients/typescript/src/generated/agent-server-schema.ts`). The caller is a
-  warm-pool orchestrator.
+- TypeScript client: `InitClient.getStatus()` (`GET /api/init`) and
+  `InitClient.initialize(request, {initApiKey})` (`POST /api/init`, sending
+  `initApiKey` as `X-Init-API-Key`), also reachable as
+  `AgentServerClient.init` and `ConversationManager.init`; driven against a
+  dormant server by `F34.init-client`. The Python SDK has no method for
+  `/api/init`. The usual caller is a warm-pool orchestrator.
 
 ## Driving it with control-agent-server
 
@@ -122,6 +139,13 @@ Preconditions:
   every call hangs for 300 s (`$F03_HANG`) and a recording HTTP sink for the
   delivered webhook (`$F03_HOOKS`). (`api --auth init` would send the
   same header, but it sends nothing on a `--no-auth` run; see Gotchas.)
+  For the public-key bullets it makes two EC P-384 keys with `jwt key`
+  (`qa-pool`, the key a warm pool boots with, allowed the `api` and `init`
+  scopes for audience `qa-f03-pool`, and `qa-srv`, the key init delivers,
+  for audience `qa-f03-server-42`) and writes three init bodies under
+  `$F03_JWT` from `jwt public`: `deliver.json` (the `qa-srv` public key),
+  `dup-kid.json` (two keys sharing the `kid` `qa-srv`) and
+  `private-key.json` (the `qa-srv` private JWK as the public key).
   ```sh
   SK="$(cat "$AGENT_SERVER_VERIFY_RUN/private/secret_key")"
   test -n "$SK"
@@ -130,11 +154,22 @@ Preconditions:
   test -d "$F03_REPO/.git"
   F03_HANG=$(control-agent-server fixture llm-stub --name qa-f03-hang --step hang:300 --print-path)
   F03_HOOKS=$(control-agent-server fixture http-sink --name qa-f03-hooks --print-path)
+  F03_JWT="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f03-jwt"
+  mkdir -p "$F03_JWT"
+  control-agent-server jwt key qa-pool --issuer https://qa-f03-issuer.example --audience qa-f03-pool --scope api --scope init
+  control-agent-server jwt key qa-srv --issuer https://qa-f03-issuer.example --audience qa-f03-server-42
+  SRV_KEY=$(control-agent-server jwt public qa-srv --print)
+  POOL_AS_SRV=$(control-agent-server jwt public qa-pool --kid qa-srv --print)
+  SRV_PRIVATE=$(control-agent-server jwt public qa-srv --format init-key-with-private-material --print)
+  jq -n --argjson a "$SRV_KEY" '{auth_public_keys: [$a]}' > "$F03_JWT/deliver.json"
+  jq -n --argjson a "$SRV_KEY" --argjson b "$POOL_AS_SRV" '{auth_public_keys: [$a, $b]}' > "$F03_JWT/dup-kid.json"
+  jq -n --argjson a "$SRV_PRIVATE" '{auth_public_keys: [$a]}' > "$F03_JWT/private-key.json"
+  unset SRV_PRIVATE
   ```
 - Bullets run top to bottom on this one run. The dormant-state bullets come
   first; `F03.init-success` is the one-way transition to `ready` and delivers
   every field the later bullets read back; the open-init bullet uses its own
-  second server; the last three bullets each
+  second server, as does each public-key bullet; the last three bullets each
   `restart` the run (resetting it to dormant, then adding a boot key, then
   turning deferred mode off) and say so.
 
@@ -173,8 +208,8 @@ Preconditions:
   rewritten by the 5xx handler, so assert on the status and on `exception`,
   which carries `server is in deferred-init state 'dormant'; call POST
   /api/init first`. The workspace file route is mounted on its own `/api`
-  router (cookie auth), which carries the same gate since #5700, so it no
-  longer reaches the missing conversation service.
+  router (cookie auth), which carries the same gate, so it never reaches
+  the missing conversation service.
 - **Dormant sockets (`F03.dormant-gates-sockets`).** Every WebSocket is refused at the handshake while dormant.
   ```sh
   F03_ZERO=00000000-0000-0000-0000-0000000000f3
@@ -230,6 +265,32 @@ Preconditions:
   `InitRequest` is `extra="forbid"`, so `bogus` is `extra_forbidden`;
   `max_concurrent_runs` has `ge=1`, so `0` fails the bound. Empty delivered
   keys are rejected before initialization (PR #5659). None changes the state.
+- **Hashes need an explicit secret key (`F03.init-key-hashes-require-secret`).** Bodies that deliver a key hash without a usable `secret_key`, or a malformed hash, are refused while dormant.
+  ```sh
+  F03_HASH="sha256:$(printf %s qa-f03-hashed-key | sha256sum | cut -d' ' -f1)"
+  control-agent-server api POST /api/init --auth none --header "X-Init-API-Key: $SK" \
+    --json '{"session_api_key_hashes":["'"$F03_HASH"'"]}' --expect 422 \
+    --check detail eq 'secret_key is required when session_api_key_hashes is provided' --save F03.init-key-hashes-require-secret/no-secret
+  control-agent-server api POST /api/init --auth none --header "X-Init-API-Key: $SK" \
+    --json '{"session_api_key_hashes":["'"$F03_HASH"'"],"secret_key":"   "}' --expect 422 \
+    --check detail eq 'secret_key is required when session_api_key_hashes is provided' --save F03.init-key-hashes-require-secret/blank-secret
+  control-agent-server api POST /api/init --auth none --header "X-Init-API-Key: $SK" \
+    --json '{"session_api_key_hashes":["sha256:abc"],"secret_key":"qa-f03-hash-secret"}' --expect 422 \
+    --check 'detail.0.loc.1' eq session_api_key_hashes --check 'detail.0.msg' contains "must look like 'sha256:<64 hex characters>'" \
+    --save F03.init-key-hashes-require-secret/malformed
+  control-agent-server api POST /api/init --auth none --header "X-Init-API-Key: $SK" \
+    --json '{"session_api_key_hashes":[""],"secret_key":"qa-f03-hash-secret"}' --expect 422 --check 'detail.0.loc.1' eq session_api_key_hashes
+  control-agent-server api GET /api/init --auth none --check state eq dormant --check error missing
+  control-agent-server api GET /api/settings --auth none --expect 503
+  ```
+  Without `secret_key`, and with a whitespace-only one, the hash body is 422
+  `secret_key is required when session_api_key_hashes is provided`, although
+  the pod booted with a `secret_key` of its own: a digest never stands in
+  for an encryption key, and the boot key is not kept. `sha256:abc` and an
+  empty entry fail the field's validator (`session API key hashes must look
+  like 'sha256:<64 hex characters>'`). The pod is still dormant with no
+  recorded error, so the orchestrator can retry; the accepted form is
+  `F03.init-delivered-key-hashes`.
 - **Input redaction (`F03.init-redacts-secret-input`).** A 422 echo redacts secret-bearing keys.
   ```sh
   RAW_REDACTED="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f03-422-redacted.json"
@@ -248,7 +309,7 @@ Preconditions:
 - **Failure rollback (`F03.init-failure-rollback`).** A failing init returns 500 and returns to dormant with the error recorded.
   ```sh
   control-agent-server api POST /api/init --auth none --header "X-Init-API-Key: $SK" \
-    --json '{"conversations_path":"/proc/oh-cannot-create-f03"}' --expect 500 \
+    --json '{"conversations_path":"/proc/oh-cannot-create-f03","env":{"QA_F03_FAILED_ONLY":"qa-failed-attempt"}}' --expect 500 \
     --check exception contains oh-cannot-create-f03 --save F03.init-failure-rollback/failure
   control-agent-server api GET /api/init --auth none --check state eq dormant --check error contains oh-cannot-create-f03
   control-agent-server api GET /api/settings --auth none --expect 503
@@ -257,7 +318,9 @@ Preconditions:
   rolls the state back to `dormant`, keeps the gate closed, and stores
   `<ExceptionType>: <message>` under `error` (on Linux
   `FileNotFoundError: [Errno 2] ... '/proc/oh-cannot-create-f03'`), so an
-  orchestrator can retry. The successful retry is the next bullet.
+  orchestrator can retry. The body also carries an `env` entry that no later
+  init sends (`F03.init-failure-restores-env` reads it back). The successful
+  retry is the next bullet.
 - **Successful init (`F03.init-success`).** A valid body flips the pod to `ready`; conversations land in the delivered directory. The body delivers every field the later bullets read back.
   ```sh
   BODY="$(python3 -c "import json,os,sys;r=os.environ['AGENT_SERVER_VERIFY_RUN']+'/fixtures/';print(json.dumps({'session_api_keys':['qa-user-key'],'secret_key':'qa-f03-delivered-secret','conversations_path':r+'conv','bash_events_dir':r+'bash','conversation_worktree_root':r+'qa-f03-worktrees','webhooks':[{'base_url':sys.argv[1],'headers':{'X-QA-F03':'delivered-hook'},'flush_delay':1}],'web_url':'http://qa-f03.invalid/rt/qa-f03','allow_cors_origins':['https://qa-f03.example'],'max_concurrent_runs':1,'env':{'PROBE_VAR':'qa-hello'}}))" "$F03_HOOKS")"
@@ -306,6 +369,18 @@ Preconditions:
   ```
   The command prints `PROBE=qa-hello` (the init-delivered env), and the
   delivered bash-events directory now holds the command and output events.
+- **A failed init takes its env back (`F03.init-failure-restores-env`).** The failed attempt carried `QA_F03_FAILED_ONLY`; the successful one carried only `PROBE_VAR`.
+
+  Requires: `F03.init-failure-rollback`, `F03.init-success`
+  ```sh
+  control-agent-server api POST /api/bash/execute_bash_command --auth none --header 'X-Session-API-Key: qa-user-key' \
+    --json '{"command":"echo \"PROBE=$PROBE_VAR FAILED_ONLY=[${QA_F03_FAILED_ONLY-unset}]\""}' --expect 200 \
+    --check stdout contains 'PROBE=qa-hello' --check stdout contains 'FAILED_ONLY=[unset]' --save F03.init-failure-restores-env/env
+  ```
+  One command prints both: `PROBE=qa-hello`, the entry of the successful
+  init (the positive control), and `FAILED_ONLY=[unset]`, because the failed
+  attempt's entry was removed from the server's environment when that attempt
+  was rolled back.
 - **Delivered keys gate the bash socket (`F03.init-keys-gate-bash-socket`).** After init the socket authenticates with the delivered keys.
   ```sh
   SOCK_PROBE="$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f03-ws-after-init.txt"
@@ -443,6 +518,84 @@ Preconditions:
   delivered key. The explicitly empty `secret_key` is normalized, so the
   merged config's `secret_key` falls back to `qa-open-key`, so a keyless retry is now 401 and a
   retry with `qa-open-key` reaches the one-shot 400.
+- **Delivered public keys are validated (`F03.init-public-keys-validation`).** A second dormant pod booted with the pool key (`kid` `qa-pool`, audience `qa-f03-pool`, scopes `api` and `init`), initialized with an `init`-scope pool token as an orchestrator would; stopped at the end of the bullet.
+  ```sh
+  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-check --jwt-key qa-pool --print-run)
+  trap 'control-agent-server stop --run "$POOL" >/dev/null' EXIT
+  INIT_TOK=$(control-agent-server jwt token qa-pool --scope init --print)
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" --json-file "$F03_JWT/dup-kid.json" \
+    --expect 422 --check detail.0.msg contains 'unique kid values' --save F03.init-public-keys-validation/duplicate-kid
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" --json-file "$F03_JWT/private-key.json" \
+    --expect 422 --check detail.0.msg contains 'must not contain private key material' --save F03.init-public-keys-validation/private-key
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" --json '{"auth_public_keys":[]}' \
+    --expect 422 --check detail contains 'without any credential' --save F03.init-public-keys-validation/empty-keys
+  control-agent-server api GET /api/init --run "$POOL" --auth none --check state eq dormant --check error missing
+  control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --expect 503
+  control-agent-server stop --run "$POOL"
+  unset INIT_TOK
+  ```
+  Each body is refused with 422 before anything is built: a repeated `kid`
+  (`auth_public_keys must have unique kid values`), a private JWK in
+  `public_key` (`auth public key must not contain private key material`),
+  and an empty list with no session keys, which would leave the pod with no
+  credential (`init would drop the dormant server's public keys and leave it
+  without any credential`). The pod is still dormant with no recorded error,
+  and the gate still answers 503.
+- **Delivered public keys replace the boot keys (`F03.init-delivered-public-keys`).** Another pool pod, initialized with `deliver.json`; stopped at the end of the bullet.
+  ```sh
+  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-deliver --jwt-key qa-pool --print-run)
+  trap 'control-agent-server stop --run "$POOL" >/dev/null' EXIT
+  INIT_TOK=$(control-agent-server jwt token qa-pool --scope init --print)
+  POOL_TOK=$(control-agent-server jwt token qa-pool --scope api --print)
+  SRV_TOK=$(control-agent-server jwt token qa-srv --print)
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" --json-file "$F03_JWT/deliver.json" \
+    --expect 200 --check state eq ready --save F03.init-delivered-public-keys/init
+  control-agent-server api GET /api/conversations/count --run "$POOL" --jwt "$SRV_TOK" --expect 200 \
+    --save F03.init-delivered-public-keys/delivered-token
+  control-agent-server api GET /api/conversations/count --run "$POOL" --jwt "$POOL_TOK" --expect 401 \
+    --save F03.init-delivered-public-keys/boot-token
+  control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --expect 401
+  control-agent-server stop --run "$POOL"
+  unset INIT_TOK POOL_TOK SRV_TOK
+  ```
+  The init succeeds, a token signed by the delivered `qa-srv` key for its
+  own audience `qa-f03-server-42` reads the API, and an `api` token from the
+  boot key, which the pool could use on any of its pods, is now 401, as is
+  no credential.
+- **No delivered keys keeps the boot keys (`F03.init-keeps-boot-public-keys`).** A third pool pod, initialized with an empty body; stopped at the end of the bullet.
+  ```sh
+  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-keep --jwt-key qa-pool --print-run)
+  trap 'control-agent-server stop --run "$POOL" >/dev/null' EXIT
+  INIT_TOK=$(control-agent-server jwt token qa-pool --scope init --print)
+  POOL_TOK=$(control-agent-server jwt token qa-pool --scope api --print)
+  SRV_TOK=$(control-agent-server jwt token qa-srv --print)
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" --json '{}' --expect 200 --check state eq ready
+  control-agent-server api GET /api/conversations/count --run "$POOL" --jwt "$POOL_TOK" --expect 200 \
+    --save F03.init-keeps-boot-public-keys/boot-token
+  control-agent-server api GET /api/conversations/count --run "$POOL" --jwt "$SRV_TOK" --expect 401
+  control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --expect 401
+  control-agent-server stop --run "$POOL"
+  unset INIT_TOK POOL_TOK SRV_TOK
+  ```
+  With neither `auth_public_keys` nor `session_api_keys` in the body, the
+  boot key still verifies `api` tokens after init; a key the pod was never
+  given (`qa-srv`) does not, and no credential is 401.
+- **Delivered session keys drop the boot keys (`F03.init-session-keys-drop-boot-public-keys`).** A fourth pool pod, initialized with only a session key; stopped at the end of the bullet.
+  ```sh
+  POOL=$(control-agent-server launch --new --no-auth --deferred-init --name f03-pool-session --jwt-key qa-pool --print-run)
+  trap 'control-agent-server stop --run "$POOL" >/dev/null' EXIT
+  INIT_TOK=$(control-agent-server jwt token qa-pool --scope init --print)
+  POOL_TOK=$(control-agent-server jwt token qa-pool --scope api --print)
+  control-agent-server api POST /api/init --run "$POOL" --jwt "$INIT_TOK" \
+    --json '{"session_api_keys":["qa-f03-pool-session-key"]}' --expect 200 --check state eq ready
+  control-agent-server api GET /api/conversations/count --run "$POOL" --auth none --header 'X-Session-API-Key: qa-f03-pool-session-key' --expect 200
+  control-agent-server api GET /api/conversations/count --run "$POOL" --jwt "$POOL_TOK" --expect 401 \
+    --save F03.init-session-keys-drop-boot-public-keys/boot-token
+  control-agent-server stop --run "$POOL"
+  unset INIT_TOK POOL_TOK
+  ```
+  The delivered session key reads the API and the boot key's `api` token is
+  401: delivering session keys alone also drops the pool's public keys.
 - **Child launcher after init (`F03.init-child-launcher`).** A separate pod
   boots without session keys, receives one at init, and uses it internally
   when a real model calls the explicitly attached child-launch tool.
@@ -502,6 +655,58 @@ Preconditions:
   The child tool's observation and catalog link prove that the internal
   launcher received the init-delivered session key. A server that exported
   only its empty boot credential would reject that internal request with 401.
+- **Delivered key hashes (`F03.init-delivered-key-hashes`).** A second dormant pod booted the usual way, with a plaintext session key and a secret key, initialized with only the hash of `qa-f03-hashed-key` and a new `secret_key`; stopped at the end of the bullet.
+  ```sh
+  HPOD=$(control-agent-server launch --new --deferred-init --name f03-hash-deliver --print-run)
+  trap 'control-agent-server stop --run "$HPOD" >/dev/null' EXIT
+  HPOD_SK="$(cat "$HPOD/private/secret_key")"
+  HHASH="sha256:$(printf %s qa-f03-hashed-key | sha256sum | cut -d' ' -f1)"
+  control-agent-server api POST /api/init --run "$HPOD" --auth none --header "X-Init-API-Key: $HPOD_SK" \
+    --json '{"session_api_key_hashes":["'"$HHASH"'"],"secret_key":"qa-f03-hash-secret"}' --expect 200 --check state eq ready \
+    --save F03.init-delivered-key-hashes/init
+  control-agent-server api GET /api/settings --run "$HPOD" --auth none --header 'X-Session-API-Key: qa-f03-hashed-key' --expect 200 \
+    --check llm_api_key_is_set exists --save F03.init-delivered-key-hashes/hashed-key
+  control-agent-server api GET /api/settings --run "$HPOD" --expect 401 --check detail eq Unauthorized --save F03.init-delivered-key-hashes/boot-key
+  control-agent-server api GET /api/settings --run "$HPOD" --auth none --header "X-Session-API-Key: $HHASH" --expect 401
+  control-agent-server api GET /api/settings --run "$HPOD" --auth none --expect 401
+  control-agent-server api POST /api/init --run "$HPOD" --auth none --header "X-Init-API-Key: $HPOD_SK" --json '{}' --expect 401 \
+    --save F03.init-delivered-key-hashes/boot-secret
+  control-agent-server api POST /api/init --run "$HPOD" --auth none --header 'X-Init-API-Key: qa-f03-hash-secret' --json '{}' --expect 400 \
+    --check detail contains 'already in state: ready' --save F03.init-delivered-key-hashes/delivered-secret
+  control-agent-server stop --run "$HPOD"
+  unset HPOD_SK HHASH
+  ```
+  The init is 200 and only `qa-f03-hashed-key` reads `/api/settings`: the
+  pod's boot session key (the run's own key, sent by the default `--auth`)
+  is 401 because delivering a hash list replaced both boot lists, and the
+  hash string and no key are 401 too. The boot `secret_key` no longer opens
+  `/api/init` (401) while the delivered `qa-f03-hash-secret` reaches the
+  one-shot 400, so the delivered key replaced the boot one.
+- **A boot hash guards init (`F03.init-key-hash-bootstrap`).** A third dormant pod booted with no session key and no secret key, only `OH_SESSION_API_KEY_HASHES_0`; stopped at the end of the bullet.
+  ```sh
+  HHASH="sha256:$(printf %s qa-f03-boot-hashed-key | sha256sum | cut -d' ' -f1)"
+  HBOOT=$(control-agent-server launch --new --no-auth --no-secret-key --deferred-init --name f03-hash-boot \
+    --env "OH_SESSION_API_KEY_HASHES_0=$HHASH" --print-run)
+  trap 'control-agent-server stop --run "$HBOOT" >/dev/null' EXIT
+  control-agent-server api GET /api/init --run "$HBOOT" --auth none --check state eq dormant
+  control-agent-server api POST /api/init --run "$HBOOT" --auth none --json '{}' --expect 401 --save F03.init-key-hash-bootstrap/no-key
+  control-agent-server api POST /api/init --run "$HBOOT" --auth none --header 'X-Init-API-Key: qa-f03-wrong-key' --json '{}' --expect 401
+  control-agent-server api POST /api/init --run "$HBOOT" --auth none --header "X-Init-API-Key: $HHASH" --json '{}' --expect 401 \
+    --save F03.init-key-hash-bootstrap/hash-as-key
+  control-agent-server api GET /api/init --run "$HBOOT" --auth none --check state eq dormant
+  control-agent-server api POST /api/init --run "$HBOOT" --auth none --header 'X-Init-API-Key: qa-f03-boot-hashed-key' --json '{}' \
+    --expect 200 --check state eq ready --save F03.init-key-hash-bootstrap/hashed-key
+  control-agent-server api GET /api/settings --run "$HBOOT" --auth none --header 'X-Session-API-Key: qa-f03-boot-hashed-key' --expect 200
+  control-agent-server api GET /api/settings --run "$HBOOT" --auth none --expect 401
+  control-agent-server stop --run "$HBOOT"
+  unset HHASH
+  ```
+  Without a secret key or a hash the pod would be open
+  (`F03.init-open-without-secret`); the configured hash closes it: no key,
+  a wrong key and the hash string are all 401, and the state stays dormant.
+  The key whose hash is configured initializes it, and because the body
+  delivers no credentials the boot hash still guards `/api/*` (200 with the
+  key, 401 without).
 - **Init state is not persisted (`F03.init-state-not-persisted`).** This bullet restarts the run; a deferred pod comes back dormant.
   ```sh
   control-agent-server restart
@@ -557,14 +762,14 @@ Preconditions:
   client as an HTTP 403 handshake rejection (`ws listen --expect-reject 403`),
   not as a 1013 close frame. An unknown socket path is also a 403, so pair
   the dormant check with the same socket opening after init.
-- The gate precedes every auth check since #5700 (`F03.gate-before-auth`), so
+- The gate precedes every auth check (`F03.gate-before-auth`) and covers the
+  workspace static-file routes, the sockets, `/v1` and `/app-backends`, so
   while dormant a 503 says nothing about the key; prove a key only after init.
-  Before #5700 the workspace static-file routes, the sockets, `/v1` and
-  `/app-backends` were outside the gate (#5661, #5700 closed them); a baseline
-  checkout older than those PRs answers those recipes differently.
 - The bootstrap `X-Init-API-Key` is the dormant `secret_key`, which defaults to
   the first session key when `OH_SECRET_KEY` is unset and is **open to anyone**
-  when neither is set (`F03.init-open-without-secret`). `control-agent-server
+  when neither is set (`F03.init-open-without-secret`), unless the pod boots
+  with key hashes or public keys: then it is 401 without a matching key or
+  token (`F03.init-key-hash-bootstrap`). `control-agent-server
   launch` sets `OH_SECRET_KEY` unless `--no-secret-key` is given, so the main
   run's `POST /api/init` is key-protected.
 - Harness: `api --auth init` reads `<run>/private/secret_key`, but on a
@@ -580,11 +785,27 @@ Preconditions:
   the init body sets `secret_key`, or if the dormant config had none and
   session keys are delivered, the bootstrap key changes and a retry with the old
   key is 401 instead of 400.
-- A failed init rolls back only the state: `env` entries it applied stay in
-  `os.environ` (observed: a variable sent only in a failed attempt is visible
-  to bash after the successful retry), and the bash service it entered before
-  failing is not exited. `InitRequest.env` documents the `os.environ.update`,
-  not a rollback; resend the full env on retry.
+- A failed init is all-or-nothing: the state returns to `dormant`, the
+  services it started are stopped, and the `env` entries it applied are put
+  back to their previous values (`F03.init-failure-restores-env`). Nothing
+  of a failed attempt carries over, so resend the full env on retry.
+- Boot-time `auth_public_keys` only bootstrap the init call when the body
+  delivers `auth_public_keys`, `session_api_keys` or `session_api_key_hashes`:
+  any of them replaces them
+  (`F03.init-delivered-public-keys`,
+  `F03.init-session-keys-drop-boot-public-keys`), and only a body with
+  none keeps them (`F03.init-keeps-boot-public-keys`). Delivering either
+  session list likewise replaces both boot lists (plaintext keys and
+  hashes), so a hash-only init leaves no boot plaintext key valid
+  (`F03.init-delivered-key-hashes`). An empty list replaces them with
+  nothing, so a pod without public keys is open after such an init
+  (observed live for `[]` of either list; not asserted here).
+- A digest is never an encryption key, so an init with
+  `session_api_key_hashes` must carry its own non-blank `secret_key`
+  (`F03.init-key-hashes-require-secret`); there is no fallback to the boot
+  `secret_key` or to a session key, unlike a plaintext `session_api_keys`
+  init. Give each pod's
+  delivered key its own audience so it refuses tokens meant for other pods.
 - `OH_DEFERRED_INIT` must be `1`/`true` (case-insensitive); `yes` parses as
   False.
 - An init-delivered `allow_cors_origins` is a no-op

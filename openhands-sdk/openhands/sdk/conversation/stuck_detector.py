@@ -11,6 +11,7 @@ from openhands.sdk.event import (
     MessageEvent,
     ObservationBaseEvent,
     ObservationEvent,
+    UserRejectObservation,
 )
 from openhands.sdk.logger import get_logger
 
@@ -49,6 +50,19 @@ class StuckDetector:
         # (e.g. an empty/reasoning-only response that adds no new action)
         # doesn't re-emit the same nudge every iteration.
         self._last_nudged_error_event_id: str | None = None
+        # Id of the last event when a stuck conversation was resumed; only
+        # events after it count, like events after a new user message.
+        self._resumed_after_event_id: str | None = None
+
+    def mark_resumed(self) -> None:
+        """Start a fresh detection window at the current end of the history.
+
+        Called when ``run()`` resumes a STUCK conversation. Without it, the
+        repeated events that made it stuck are still in the window, so the
+        detector sets STUCK again before the agent takes another step.
+        """
+        events = self.state.active_branch(limit=1)
+        self._resumed_after_event_id = events[-1].id if events else None
 
     @property
     def action_observation_threshold(self) -> int:
@@ -86,6 +100,17 @@ class StuckDetector:
         )
         if last_user_msg_index != -1:
             events = events[last_user_msg_index + 1 :]
+        if self._resumed_after_event_id is not None:
+            resume_index = next(
+                (
+                    i
+                    for i in reversed(range(len(events)))
+                    if events[i].id == self._resumed_after_event_id
+                ),
+                -1,
+            )
+            if resume_index != -1:
+                events = events[resume_index + 1 :]
         return events
 
     def _collect_actions_and_observations(
@@ -210,7 +235,7 @@ class StuckDetector:
                 events, len(events)
             )
             widths = Counter(
-                action.llm_response_id
+                action.llm_batch_id
                 for action in last_actions
                 if isinstance(action, ActionEvent)
             )
@@ -244,6 +269,14 @@ class StuckDetector:
                     for i, obs in enumerate(remaining)
                     if isinstance(obs, ObservationBaseEvent)
                     and obs.tool_call_id == action.tool_call_id
+                    and (
+                        not isinstance(
+                            obs,
+                            (AgentErrorEvent, ObservationEvent, UserRejectObservation),
+                        )
+                        or obs.action_id is None
+                        or obs.action_id == action.id
+                    )
                 ),
                 None,
             )
@@ -259,8 +292,8 @@ class StuckDetector:
             ):
                 break
             # Parallel calls are one attempt: the model sees their errors together.
-            if action.llm_response_id != counted_response:
-                counted_response = action.llm_response_id
+            if action.llm_batch_id != counted_response:
+                counted_response = action.llm_batch_id
                 streak += 1
         return streak
 
@@ -298,7 +331,7 @@ class StuckDetector:
         can look like a loop before the model has seen any of their errors.
         """
         response_ids = [
-            action.llm_response_id
+            action.llm_batch_id
             for action in actions
             if isinstance(action, ActionEvent) and action.action is None
         ]
@@ -359,6 +392,7 @@ class StuckDetector:
             for observation in last_observations
             if isinstance(observation, AgentErrorEvent)
             and observation.tool_call_id == action.tool_call_id
+            and observation.action_id in (None, action.id)
         )
         assert isinstance(error, AgentErrorEvent)
 

@@ -20,6 +20,12 @@ export { Workspace, createWorkspace, createWorkspaceAuto } from './workspace/wor
 export { RemoteState } from './conversation/remote-state';
 export { RemoteEventsList } from './events/remote-events-list';
 export type { EventSearchOptions, RemoteEventsListOptions } from './events/remote-events-list';
+export { ConversationEventTail } from './events/event-tail';
+export type {
+  ConversationEventSearcher,
+  ConversationEventTailOptions,
+  EventTailPosition,
+} from './events/event-tail';
 
 // Stuck Detection
 export { StuckDetector, DEFAULT_STUCK_THRESHOLDS } from './conversation/stuck-detector';
@@ -69,6 +75,11 @@ export {
   isConversationErrorEvent,
   isCondensationEvent,
   isHookExecutionEvent,
+  isReactionEvent,
+  isAskUserAnswerEvent,
+  isUserInputAnswerEvent,
+  isConfirmationDecisionEvent,
+  isMessageEditEvent,
 } from './events/types';
 export type {
   EventID,
@@ -98,6 +109,16 @@ export type {
   StuckDetectionEvent,
   FinishEvent,
   ThinkEvent,
+  ReactionEmoji,
+  ReactionEvent,
+  AskUserAction,
+  AskUserObservation,
+  AskUserAnswerEvent,
+  UserInputAnswer,
+  UserInputAnswerEvent,
+  UserInputAnswerValue,
+  ConfirmationDecisionEvent,
+  MessageEditEvent,
   HookExecutionEvent,
   HookExecutionEventType,
   ConversationEvent,
@@ -144,7 +165,15 @@ export { BashWebSocketClient } from './events/bash-websocket-client';
 export type { BashWebSocketClientOptions } from './events/bash-websocket-client';
 
 // HTTP client
-export { HttpClient, HttpError, isHttpError } from './client/http-client';
+export {
+  HttpClient,
+  HttpError,
+  isHttpError,
+  isRunNotStartedError,
+  RunNotStartedError,
+} from './client/http-client';
+export { CredentialRefreshError } from './client/credentials';
+export type { ApiKeyProvider, AuthScheme, CredentialOptions } from './client/credentials';
 export { HooksClient } from './client/hooks-client';
 export { MCPClient } from './client/mcp-client';
 export { WorkspacesClient } from './client/workspaces-client';
@@ -172,6 +201,9 @@ export type {
   LLM as LLMConfig,
   ServerInfo,
   Success,
+  ModelRouteInfo,
+  ModelRouterSelection,
+  ModelRouterStatus,
   EventPage,
   ConversationCallbackType,
   SecretValue,
@@ -181,7 +213,12 @@ export type {
 
 export type { AgentOptions } from './agent/agent';
 
-export { EventSortOrder, AgentExecutionStatus, ConversationExecutionStatus } from './types/base';
+export {
+  EventSortOrder,
+  AgentExecutionStatus,
+  ConversationExecutionStatus,
+  isTerminalStatus,
+} from './types/base';
 export { ConversationSortOrder } from './models/conversation';
 
 // Workspace models
@@ -236,6 +273,7 @@ export type {
   AgentKind,
   ACPServerKind,
   ProfileVerificationSettings,
+  ProfileSandboxSettings,
   OpenHandsAgentProfile,
   ACPAgentProfile,
   AgentProfile,
@@ -262,9 +300,21 @@ export type {
 export { deriveSwitchPlan } from './profiles/derive-switch-plan';
 export type { SwitchPlan } from './profiles/derive-switch-plan';
 
+// Conversation lifecycle
+export {
+  normalizeCloudConversationLifecycle,
+  normalizeConversationLifecycle,
+} from './models/conversation-lifecycle';
+export type {
+  ConversationLifecycle,
+  ConversationLifecycleFields,
+  LegacyCloudConversationLifecycleFields,
+} from './models/conversation-lifecycle';
+
 // Conversation models
 export type {
   ConversationInfo,
+  BrokenConversationInfo,
   ConversationRuntimeStatus,
   ConversationRuntimeError,
   ConversationRuntimeInfo,
@@ -302,6 +352,9 @@ export type {
   RequestOptions,
   HttpResponse,
   HttpValidationErrorItem,
+  CallOptions,
+  FetchLike,
+  TransportOptions,
 } from './client/http-client';
 export type { HooksClientOptions } from './client/hooks-client';
 export type { MCPClientOptions } from './client/mcp-client';
@@ -314,6 +367,18 @@ export type {
 } from './client/workspaces-client';
 export type { AgentServerFeatureRequirement } from './client/agent-server-compatibility';
 export type {
+  AgentServerArchiveQuery,
+  AgentServerBatchEventIds,
+  AgentServerBatchEventsResponse,
+  AgentServerGitCommitChangesQuery,
+  AgentServerGitCommitChangesResponse,
+  AgentServerGitCommitsQuery,
+  AgentServerGitCommitsResponse,
+  AgentServerInitRequest,
+  AgentServerInitResponse,
+  AgentServerInitStatus,
+  AgentServerLoadPluginRequest,
+  AgentServerLoadPluginResponse,
   AgentServerConversationSettingsSchema,
   AgentServerMCPOAuthCallbackRequest,
   AgentServerMCPOAuthCallbackResponse,
@@ -378,6 +443,19 @@ export type {
   SubAgentsResponse,
   MarketplacePlugin,
   MarketplaceCatalogResponse,
+  MarketplaceScope,
+  MarketplaceCatalogKind,
+  MarketplaceSource,
+  MarketplaceInstallSource,
+  MarketplaceCatalogEntry,
+  MarketplaceCatalogError,
+  MarketplaceInstallState,
+  MarketplaceInstallKind,
+  CombinedMarketplaceCatalog,
+  AddMarketplaceRequest,
+  UpdateMarketplaceRequest,
+  InstallMarketplaceEntryRequest,
+  InstallMarketplaceEntryResponse,
   PluginsRequest,
   PluginInfo,
   PluginsResponse,
@@ -499,9 +577,16 @@ import { LocalWorkspace } from './workspace/local-workspace';
 import { Workspace, createWorkspace, createWorkspaceAuto } from './workspace/workspace';
 import { RemoteState } from './conversation/remote-state';
 import { RemoteEventsList } from './events/remote-events-list';
+import { ConversationEventTail } from './events/event-tail';
 import { WebSocketCallbackClient } from './events/websocket-client';
 import { BashWebSocketClient } from './events/bash-websocket-client';
-import { HttpClient, HttpError, isHttpError } from './client/http-client';
+import {
+  HttpClient,
+  HttpError,
+  isHttpError,
+  isRunNotStartedError,
+  RunNotStartedError,
+} from './client/http-client';
 import { HooksClient } from './client/hooks-client';
 import { MCPClient } from './client/mcp-client';
 import { WorkspacesClient } from './client/workspaces-client';
@@ -515,7 +600,12 @@ import {
   getCachedAgentServerInfo,
   isAgentServerVersionError,
 } from './client/agent-server-compatibility';
-import { EventSortOrder, AgentExecutionStatus, ConversationExecutionStatus } from './types/base';
+import {
+  EventSortOrder,
+  AgentExecutionStatus,
+  ConversationExecutionStatus,
+  isTerminalStatus,
+} from './types/base';
 import { ConversationSortOrder } from './models/conversation';
 import { Agent } from './agent/agent';
 import { LLM, OpenRouterLLM, createLLM, createOpenRouterLLM } from './llm';
@@ -552,11 +642,14 @@ export default {
   createWorkspaceAuto,
   RemoteState,
   RemoteEventsList,
+  ConversationEventTail,
   WebSocketCallbackClient,
   BashWebSocketClient,
   HttpClient,
   HttpError,
   isHttpError,
+  RunNotStartedError,
+  isRunNotStartedError,
   HooksClient,
   MCPClient,
   WorkspacesClient,
@@ -572,6 +665,7 @@ export default {
   ConversationSortOrder,
   AgentExecutionStatus,
   ConversationExecutionStatus,
+  isTerminalStatus,
   Agent,
   LLM,
   OpenRouterLLM,

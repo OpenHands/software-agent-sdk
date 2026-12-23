@@ -6,6 +6,8 @@ The OpenHands Software Agent SDK provides Python, TypeScript, and REST APIs for 
 
 This client is **fully browser-compatible** and works without Node.js dependencies. File operations use browser-native APIs like `Blob`, `File`, and `FormData` instead of file system operations. Perfect for web applications, React apps, and other browser-based projects.
 
+It also runs on Node.js servers, which have the same Web APIs (`fetch`, `AbortSignal`, `Blob`, `FormData`). A server that runs agents for its own users can pass its own `fetch` and cancel each call (see [Embedding in a host application](#embedding-in-a-host-application)). The one Node-only path is `BashClient.batchGetEvents`, a GET request with a body, which browsers cannot send.
+
 ## Installation
 
 This package is published to npm and GitHub Packages from the `clients/typescript` directory of the OpenHands Software Agent SDK repository.
@@ -113,6 +115,96 @@ await conversation.sendMessage('Create a simple Python script that prints "Hello
 await conversation.run();
 ```
 
+### Short-lived tokens (refreshable credentials)
+
+Instead of a static `apiKey`, pass `apiKeyProvider`: a function (sync or async)
+returning the current credential. It is called for every HTTP request and every
+WebSocket (re)connect, so a refreshed JWT is always used. `authScheme` selects how
+it is sent: `'session-api-key'` (default, `X-Session-API-Key`) or `'bearer'`
+(`Authorization: Bearer`; first-frame `token` on WebSockets).
+
+```typescript
+const workspace = new RemoteWorkspace({
+  host: 'http://localhost:8000',
+  workingDir: '/workspace',
+  apiKeyProvider: () => tokenSource.current(),
+  authScheme: 'bearer',
+});
+```
+
+`apiKeyProvider` takes precedence over `apiKey` on `HttpClient`, `AgentServerClient`,
+`ConversationManager`, `RemoteWorkspace`, the per-endpoint clients,
+`WebSocketCallbackClient`, `BashWebSocketClient` and `ConversationEventStream`.
+A provider that throws or returns an empty value rejects the request with
+`CredentialRefreshError`; a WebSocket reports it through its error callback and
+retries with backoff. Static `apiKey` usage is unchanged.
+
+`CloudClient` keeps its static `apiKey` (a Cloud API bearer key).
+
+### Embedding in a host application
+
+A host that runs agents for its own users (an orchestrator, a job runner, a chat
+bridge) usually needs to own the network path and the lifetime of every request.
+
+**Custom `fetch`.** Pass `fetch` to `ConversationManager`, `AgentServerClient`,
+`RemoteWorkspace` or any per-endpoint client, and every HTTP request goes through it,
+for example a guarded transport that checks egress or adds tracing. It must honor
+`init.signal`. WebSocket connections do not use it. The one GET request that carries a
+body (`BashClient.batchGetEvents`) cannot go through a `fetch` and is refused when a
+custom `fetch` is set.
+
+```typescript
+const conversations = new ConversationClient({ host, apiKey, fetch: guardedFetch });
+```
+
+**Per-call cancel and timeout.** Every public method that calls the server takes a last
+`CallOptions` argument, `{ signal?, timeout? }`. A cancelled call rejects with the abort
+error, not a timeout error. `timeout` (milliseconds) overrides the client's timeout and a
+method's own default.
+
+```typescript
+await conversations.getConversation(id, { signal: run.signal, timeout: 10_000 });
+await conversation.run({ signal: run.signal });
+```
+
+**A saved message whose run did not start.** When the server's run capacity is full, a
+message sent with `run: true` (or an `ask_user` answer) is still saved, and the server
+answers 429. The client rejects with `RunNotStartedError`. Do not send the message
+again, or the agent gets it twice: start the run with `runConversation` later.
+`retryAfterMs` gives the server's `Retry-After`, when it sends one.
+
+```typescript
+try {
+  await conversations.sendEvent(id, message, { run: true });
+} catch (error) {
+  if (!isRunNotStartedError(error)) throw error;
+  await sleep(error.retryAfterMs ?? 5_000);
+  await conversations.runConversation(id);
+}
+```
+
+**When a run is over.** `isTerminalStatus(status)` is true for `finished`, `error` and
+`stuck`, as in the Python SDK. `idle` is not terminal: it is also the status before a run
+starts.
+
+**New events and the final answer.** `ConversationEventTail` polls a conversation for
+the events added since the last poll, each once and in order. It continues from the last
+event it returned, so a poll reads only new events however long the conversation is.
+Save `lastEvent` to resume after a restart with `{ after }`. `getAgentFinalResponse`
+returns the agent's final answer: the text of its last `finish` call or its last
+message.
+
+```typescript
+const tail = new ConversationEventTail(conversations, id);
+await tail.poll(); // starts after the newest event
+await conversations.sendEvent(id, message, { run: true });
+while (!isTerminalStatus((await conversations.getConversation(id)).execution_status)) {
+  for (const event of await tail.poll({ signal })) report(event);
+  await sleep(1_000);
+}
+const { response } = await conversations.getAgentFinalResponse(id);
+```
+
 ### Loading an Existing Conversation
 
 ```typescript
@@ -152,11 +244,11 @@ const uploadResult = await conversation.workspace.fileUpload(
   '/remote/path/file.txt'
 );
 
-// Download a file
-const downloadResult = await conversation.workspace.fileDownload(
-  '/remote/path/file.txt',
-  './downloaded-file.txt'
-);
+// Download the raw bytes: content is a Blob and file_size is its byte length
+const downloadResult = await conversation.workspace.fileDownload('/remote/path/file.txt');
+
+// Read UTF-8 text explicitly
+const text = await conversation.workspace.downloadAsText('/remote/path/file.txt');
 ```
 
 ### Server-wide Operations
@@ -316,6 +408,28 @@ Omit it to keep the current limit, or pass `null` to remove it:
 await manager.updateConversation(conversation.id, { max_budget_per_run: 10 });
 ```
 
+### Editing Conversation Tags
+
+`ConversationClient` and `CloudClient` share one tag edit operation. A string
+sets a key, `null` deletes it, and other tags are kept:
+
+```typescript
+import type { ConversationTagPatch } from '@openhands/typescript-client/clients';
+
+const patch: ConversationTagPatch = { team: 'core', stale: null };
+// `client` is a ConversationClient or a CloudClient.
+const updated = await client.updateConversationTags(conversationId, patch);
+```
+
+`CloudClient` sends only the edited keys, scoped to the client's org. The
+Agent Server `PATCH` replaces all tags, so `ConversationClient` reads the
+tags, merges the edit, writes the result and reads it back; another client's
+edit made in between can be lost. A refused save rejects with `HttpError`. A
+save whose result does not show every edit, such as a server-owned Projects
+tag, rejects with `ConversationTagsNotAppliedError`; the patch's other edits
+may already be saved. A value other than a string or `null` throws a
+`TypeError` before any request.
+
 ## API Reference
 
 ### Conversation
@@ -355,10 +469,35 @@ Handles remote command execution and file operations.
 
 - `executeCommand(command, cwd?, timeout?)` - Execute a bash command
 - `fileUpload(sourcePath, destinationPath)` - Upload a file
-- `fileDownload(sourcePath, destinationPath)` - Download a file
+- `fileDownload(sourcePath)` - Download raw bytes in `result.content` as a `Blob`
+- `downloadAsBlob(sourcePath)` - Download raw bytes as a `Blob`
+- `downloadAsText(sourcePath)` - Download and decode UTF-8 text
 - `gitChanges(path)` - Get git changes for a path
 - `gitDiff(path)` - Get git diff for a path
 - `close()` - Clean up resources
+
+#### Download compatibility
+
+Successful `RemoteWorkspace.fileDownload()` calls return a `Blob` in `content`
+for every file, including text files. `file_size` is the number of downloaded
+bytes. This preserves binary data that earlier versions could corrupt by
+decoding it as UTF-8.
+
+If you previously treated `result.content` as a string, use `downloadAsText()`
+or decode the returned Blob explicitly. The declared result type still allows
+`string | Blob`, so narrow it before calling Blob methods:
+
+```typescript
+const result = await workspace.fileDownload('/remote/path/file.txt');
+if (result.content instanceof Blob) {
+  const text = await result.content.text();
+  console.log(text);
+}
+```
+
+`fileDownload()` takes only the remote source path and returns the content; it
+does not write a local file. To trigger a browser download, use
+`workspace.downloadAndSave(sourcePath, saveAsFileName)`.
 
 ### RemoteState
 
@@ -460,6 +599,11 @@ try {
 includes `isHttpError` (older copies do not brand their errors). `instanceof` still
 works within one copy.
 
+`retryAfterMs` is the server's `Retry-After` in milliseconds (from delay seconds or an
+HTTP date), or `undefined` without one. `RunNotStartedError`, a subclass of `HttpError`,
+marks a 429 for input that was saved while the run could not start (see
+[Embedding in a host application](#embedding-in-a-host-application)).
+
 ## Development
 
 ### Building
@@ -521,6 +665,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
      --name agent-server \
      -p 127.0.0.1:8010:8000 \
      -v /tmp/agent-workspace:/workspace \
+     -e OH_AUTH_DISABLED=true \
      ghcr.io/openhands/agent-server:1.44.0-python --host 0.0.0.0
    ```
 
@@ -535,7 +680,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
 
    ```bash
    export LLM_API_KEY="your-api-key"
-   export LLM_MODEL="anthropic/claude-sonnet-4-5-20250929"
+   export LLM_MODEL="anthropic/claude-sonnet-5-5"
    npm run test:integration
    ```
 
@@ -549,7 +694,7 @@ Integration tests require a running agent-server in Docker with a mounted worksp
 | Variable              | Required | Default                 | Description                                                   |
 | --------------------- | -------- | ----------------------- | ------------------------------------------------------------- |
 | `LLM_API_KEY`         | Yes      | -                       | API key for the LLM provider                                  |
-| `LLM_MODEL`           | Yes      | -                       | LLM model name (e.g., `anthropic/claude-sonnet-4-5-20250929`) |
+| `LLM_MODEL`           | Yes      | -                       | LLM model name (e.g., `anthropic/claude-sonnet-5-5`) |
 | `LLM_BASE_URL`        | No       | -                       | Custom base URL for LLM API                                   |
 | `AGENT_SERVER_URL`    | No       | `http://localhost:8010` | URL of the agent server                                       |
 | `HOST_WORKSPACE_DIR`  | No       | `/tmp/agent-workspace`  | Path to workspace on host                                     |

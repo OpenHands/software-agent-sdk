@@ -244,8 +244,8 @@ class HookExecutor:
                 "timeout": hook.timeout,
             }
         )
-        # Isolate Metrics so hook spend doesn't accrue to the parent's bucket.
-        hook_llm.reset_metrics()
+        # Its own usage_id gives the copy its own session, so hook spend
+        # doesn't accrue to the parent's bucket.
 
         # Never hand the parent's already-initialized visualizer instance to the
         # sub-conversation: LocalConversation.__init__ calls initialize() on it,
@@ -275,6 +275,7 @@ class HookExecutor:
                 persistence_dir=self.persistence_dir,
                 visualizer=hook_visualizer,
                 max_iteration_per_run=hook.max_iterations,
+                _enable_turn_pickup=False,
                 _parent_llm_call_context=self.llm_call_context,
             )
             conversation.send_message(
@@ -328,7 +329,6 @@ class HookExecutor:
                 "stream": False,
             }
         )
-        hook_llm.reset_metrics()
 
         messages = [
             Message(

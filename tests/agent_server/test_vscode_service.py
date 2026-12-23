@@ -9,9 +9,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from openhands.agent_server.config import Config
 from openhands.agent_server.vscode_service import (
     VSCodeService,
-    get_vscode_service,
+    create_vscode_service,
 )
 
 
@@ -211,61 +212,6 @@ async def test_stop_after_process_group_is_gone(vscode_service):
 async def test_stop_no_process(vscode_service):
     """Test stopping VSCode service with no running process."""
     await vscode_service.stop()  # Should not raise any exceptionz
-
-
-@pytest.mark.asyncio
-async def test_set_connection_token_restarts_running_server(
-    vscode_service, mock_openvscode_binary
-):
-    """openvscode-server reads its token only at startup, so a running server
-    is restarted with the new token."""
-    vscode_service.openvscode_server_root = mock_openvscode_binary
-    vscode_service.connection_token = "boot-token"
-    vscode_service.process = AsyncMock(pid=4321, returncode=None)
-    new_process = AsyncMock(returncode=None)
-    new_process.stdin.write = MagicMock()
-    new_process.stdin.close = MagicMock()
-
-    with (
-        patch("openhands.agent_server.vscode_service.os.killpg") as mock_killpg,
-        patch.object(vscode_service, "_is_port_available", return_value=True),
-        patch("asyncio.create_subprocess_exec", return_value=new_process),
-        patch.object(vscode_service, "_wait_for_startup"),
-    ):
-        await vscode_service.set_connection_token("session-key")
-
-    mock_killpg.assert_called_once_with(4321, signal.SIGTERM)
-    assert vscode_service.process is new_process
-    assert json.loads(new_process.stdin.write.call_args[0][0])["token"] == "session-key"
-    assert vscode_service.get_vscode_url() == (
-        "http://localhost:8001/?tkn=session-key&folder=workspace"
-    )
-
-
-@pytest.mark.asyncio
-async def test_set_connection_token_same_token_keeps_server(vscode_service):
-    """Setting the current token again leaves the server running."""
-    process = AsyncMock(returncode=None)
-    vscode_service.connection_token = "session-key"
-    vscode_service.process = process
-
-    with patch.object(vscode_service, "stop") as mock_stop:
-        await vscode_service.set_connection_token("session-key")
-
-    mock_stop.assert_not_called()
-    assert vscode_service.process is process
-
-
-@pytest.mark.asyncio
-async def test_set_connection_token_without_running_server(vscode_service):
-    """A server that is not running keeps its token, so no URL is advertised
-    for a VSCode that never started."""
-    with patch.object(vscode_service, "start") as mock_start:
-        await vscode_service.set_connection_token("session-key")
-
-    mock_start.assert_not_called()
-    assert vscode_service.connection_token is None
-    assert vscode_service.get_vscode_url() is None
 
 
 def test_get_vscode_url_no_token(vscode_service):
@@ -584,88 +530,53 @@ async def test_wait_for_startup_timeout(vscode_service):
         await vscode_service._wait_for_startup()
 
 
-# Tests for get_vscode_service with enable_vscode configuration
+# Tests for create_vscode_service with enable_vscode configuration
 
 
-def test_get_vscode_service_enabled(tmp_path):
-    """Test get_vscode_service returns VSCodeService when enabled."""
-    with (
-        patch("openhands.agent_server.config.get_default_config") as mock_config,
-        patch("openhands.agent_server.vscode_service._vscode_service", None),
-    ):
-        mock_config.return_value.enable_vscode = True
-        mock_config.return_value.vscode_port = 8001
-        mock_config.return_value.vscode_base_path = None
-        mock_config.return_value.session_api_keys = []
+def test_create_vscode_service_enabled():
+    """An enabled config gets a service built from its port and base path."""
+    config = Config(
+        enable_vscode=True,
+        vscode_port=9001,
+        vscode_base_path="/runtime-123/vscode",
+        session_api_keys=["first-key", "second-key"],
+    )
 
-        service = get_vscode_service()
+    service = create_vscode_service(config)
 
-        assert isinstance(service, VSCodeService)
-
-
-def test_get_vscode_service_disabled():
-    """Test get_vscode_service returns None when disabled."""
-    with (
-        patch("openhands.agent_server.config.get_default_config") as mock_config,
-        patch("openhands.agent_server.vscode_service._vscode_service", None),
-    ):
-        mock_config.return_value.enable_vscode = False
-
-        service = get_vscode_service()
-
-        assert service is None
+    assert isinstance(service, VSCodeService)
+    assert service.port == 9001
+    assert service.server_base_path == "/runtime-123/vscode"
+    assert service.connection_token is None
 
 
-def test_get_vscode_service_singleton():
-    """Test get_vscode_service returns the same instance on multiple calls."""
-    with (
-        patch("openhands.agent_server.config.get_default_config") as mock_config,
-        patch("openhands.agent_server.vscode_service._vscode_service", None),
-    ):
-        mock_config.return_value.enable_vscode = True
-        mock_config.return_value.vscode_port = 8001
-        mock_config.return_value.vscode_base_path = None
-        mock_config.return_value.session_api_keys = []
+def test_create_vscode_service_token_is_not_a_session_key(vscode_service):
+    config = Config(enable_vscode=True, session_api_keys=["first-key"])
 
-        service1 = get_vscode_service()
-        service2 = get_vscode_service()
+    service = create_vscode_service(config)
 
-        assert service1 is service2
-        assert isinstance(service1, VSCodeService)
+    assert service is not None
+    assert service.connection_token not in config.session_api_keys
 
 
-def test_get_vscode_service_with_custom_port():
-    """Test get_vscode_service uses the configured port."""
-    with (
-        patch("openhands.agent_server.config.get_default_config") as mock_config,
-        patch("openhands.agent_server.vscode_service._vscode_service", None),
-    ):
-        mock_config.return_value.enable_vscode = True
-        mock_config.return_value.vscode_port = 9001
-        mock_config.return_value.vscode_base_path = None
-        mock_config.return_value.session_api_keys = []
-
-        service = get_vscode_service()
-
-        assert isinstance(service, VSCodeService)
-        assert service.port == 9001
+def test_create_vscode_service_disabled():
+    """A config with VSCode disabled gets no service."""
+    assert create_vscode_service(Config(enable_vscode=False)) is None
 
 
-def test_get_vscode_service_with_base_path():
-    """Test get_vscode_service passes vscode_base_path from config."""
-    with (
-        patch("openhands.agent_server.config.get_default_config") as mock_config,
-        patch("openhands.agent_server.vscode_service._vscode_service", None),
-    ):
-        mock_config.return_value.enable_vscode = True
-        mock_config.return_value.vscode_port = 8001
-        mock_config.return_value.vscode_base_path = "/runtime-123/vscode"
-        mock_config.return_value.session_api_keys = []
+def test_create_vscode_service_keeps_no_process_state():
+    """A later config is never answered with an earlier config's service."""
+    first = create_vscode_service(
+        Config(enable_vscode=True, vscode_port=8001, session_api_keys=[])
+    )
+    second = create_vscode_service(
+        Config(enable_vscode=True, vscode_port=9001, session_api_keys=[])
+    )
 
-        service = get_vscode_service()
-
-        assert isinstance(service, VSCodeService)
-        assert service.server_base_path == "/runtime-123/vscode"
+    assert first is not None and second is not None
+    assert first is not second
+    assert (first.port, second.port) == (8001, 9001)
+    assert create_vscode_service(Config(enable_vscode=False)) is None
 
 
 def test_vscode_service_with_different_ports():

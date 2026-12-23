@@ -20,12 +20,31 @@ Steps (one per request):
   {"finish": "message"}                             the finish tool
   {"status": 429, "message": "..."}                 an HTTP error
   {"empty": true}                                   a reply with no choices
+  {"text": "", "finish_reason": "length"}          the choice's finish_reason
+  {"raw": "...", "raw_status": 200}                 a non-JSON body
   {"delay": 2.0, ...}                               wait before answering
   {"stall": 2.0, ...}                               (stream) pause after two events
   {"thinking": "...", "redacted": "..."}           Anthropic thinking blocks
+  {"reasoning_details": [{...}, ...]}               chat: OpenRouter-style
+                                                    `reasoning_details` on the
+                                                    message (stream: one delta
+                                                    per block, beside its
+                                                    `reasoning` text)
   {"usage": {"prompt_tokens": 10, "completion_tokens": 5, "cached": 0}}
   {"encrypted": "..."}                              Responses: encrypted reasoning
   {"incomplete": true}                              Responses stream: no completed event
+  {"usage": {"cache_write": 600}}                   cache writes (chat:
+                                                    prompt_tokens_details
+                                                    .cache_creation_tokens;
+                                                    Responses: input_tokens_details
+                                                    .cache_write_tokens)
+  {"reasoning": "...", "stream_summary": true}       Responses stream: summary
+                                                    text deltas
+  {"end_turn": false, ...}                          provider turn marker: a
+                                                    top-level `end_turn` on the
+                                                    chat reply, the final chat
+                                                    stream chunk and the
+                                                    Responses reply
 A request whose body has `"stream": true` is answered as server-sent events.
 """
 
@@ -115,6 +134,14 @@ class FakeProvider:
                     return
                 if step.get("delay"):
                     time.sleep(float(step["delay"]))
+                if "raw" in step:
+                    data = str(step["raw"]).encode()
+                    self.send_response(int(step.get("raw_status", 200)))
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if "status" in step:
                     self._send(
                         int(step["status"]),
@@ -208,15 +235,26 @@ class FakeProvider:
                 "prompt_tokens": usage["prompt_tokens"],
                 "completion_tokens": usage["completion_tokens"],
                 "total_tokens": usage["prompt_tokens"] + usage["completion_tokens"],
-                "prompt_tokens_details": {"cached_tokens": usage["cached"]},
+                "prompt_tokens_details": {
+                    "cached_tokens": usage["cached"],
+                    **(
+                        {"cache_creation_tokens": usage["cache_write"]}
+                        if "cache_write" in usage
+                        else {}
+                    ),
+                },
             },
         }
+        if "end_turn" in step:
+            base["end_turn"] = step["end_turn"]
         if step.get("empty"):
             return {**base, "choices": []}
         calls = _calls(step)
         message: dict[str, Any] = {"role": "assistant", "content": step.get("text", "")}
         if step.get("reasoning"):
             message["reasoning_content"] = step["reasoning"]
+        if step.get("reasoning_details"):
+            message["reasoning_details"] = step["reasoning_details"]
         if calls:
             message["tool_calls"] = [
                 {
@@ -235,7 +273,9 @@ class FakeProvider:
                 {
                     "index": 0,
                     "message": message,
-                    "finish_reason": "tool_calls" if calls else "stop",
+                    "finish_reason": step.get(
+                        "finish_reason", "tool_calls" if calls else "stop"
+                    ),
                 }
             ],
         }
@@ -261,6 +301,13 @@ class FakeProvider:
         reasoning = step.get("reasoning", "")
         for i in range(0, len(reasoning), 4):
             out.append((None, chunk({"reasoning_content": reasoning[i : i + 4]})))
+        for k, detail in enumerate(step.get("reasoning_details", [])):
+            # OpenRouter sends each detail beside its `reasoning` text.
+            delta = {
+                "reasoning": detail.get("text", ""),
+                "reasoning_details": [{"index": k, **detail}],
+            }
+            out.append((None, chunk(delta)))
         text = step.get("text", "")
         for i in range(0, len(text), 4):
             out.append((None, chunk({"content": text[i : i + 4]})))
@@ -300,13 +347,15 @@ class FakeProvider:
                         ),
                     )
                 )
-        last = chunk({}, "tool_calls" if calls else "stop")
+        last = chunk({}, step.get("finish_reason", "tool_calls" if calls else "stop"))
         last["usage"] = {
             "prompt_tokens": usage["prompt_tokens"],
             "completion_tokens": usage["completion_tokens"],
             "total_tokens": usage["prompt_tokens"] + usage["completion_tokens"],
             "prompt_tokens_details": {"cached_tokens": usage["cached"]},
         }
+        if "end_turn" in step:
+            last["end_turn"] = step["end_turn"]
         out.append((None, last))
         return out
 
@@ -401,7 +450,9 @@ class FakeProvider:
 
     def responses_reply(self, step: dict[str, Any]) -> dict[str, Any]:
         usage = _usage(step)
+        marker = {"end_turn": step["end_turn"]} if "end_turn" in step else {}
         return {
+            **marker,
             "id": f"resp_{len(self.requests)}",
             "object": "response",
             "created_at": int(time.time()),
@@ -415,7 +466,14 @@ class FakeProvider:
                 "input_tokens": usage["prompt_tokens"],
                 "output_tokens": usage["completion_tokens"],
                 "total_tokens": usage["prompt_tokens"] + usage["completion_tokens"],
-                "input_tokens_details": {"cached_tokens": usage["cached"]},
+                "input_tokens_details": {
+                    "cached_tokens": usage["cached"],
+                    **(
+                        {"cache_write_tokens": usage["cache_write"]}
+                        if "cache_write" in usage
+                        else {}
+                    ),
+                },
                 "output_tokens_details": {
                     "reasoning_tokens": 7 if step.get("reasoning") else 0
                 },
@@ -441,6 +499,21 @@ class FakeProvider:
                     },
                 )
             )
+            if item["type"] == "reasoning" and step.get("stream_summary"):
+                summary = item["summary"][0]["text"]
+                for i in range(0, len(summary), 4):
+                    out.append(
+                        (
+                            "response.reasoning_summary_text.delta",
+                            {
+                                "type": "response.reasoning_summary_text.delta",
+                                "item_id": item["id"],
+                                "output_index": index,
+                                "summary_index": 0,
+                                "delta": summary[i : i + 4],
+                            },
+                        )
+                    )
             if item["type"] == "message":
                 text = item["content"][0]["text"]
                 for i in range(0, len(text), 4):

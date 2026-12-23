@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+import os
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
@@ -24,11 +25,8 @@ from pydantic import (
     Discriminator,
     Field,
     SecretStr,
-    SerializationInfo,
     Tag,
     TypeAdapter,
-    ValidationInfo,
-    field_serializer,
     field_validator,
     model_validator,
 )
@@ -65,10 +63,8 @@ from openhands.sdk.tool.defaults import (
     merge_duplicate_tools,
     resolve_tool_specs,
 )
-from openhands.sdk.utils.pydantic_secrets import (
-    serialize_secret,
-    validate_secret,
-)
+from openhands.sdk.utils.command import which_on_windows_path
+from openhands.sdk.utils.pydantic_secrets import SecretField, client_context
 from openhands.sdk.workspace import LocalWorkspace
 
 from .acp_providers import (
@@ -318,7 +314,6 @@ class LLMSummarizingCondenserSettings(CondenserSettings):
         from openhands.sdk.context.condenser import LLMSummarizingCondenser
 
         condenser_llm = llm.model_copy(update={"usage_id": "condenser"})
-        condenser_llm.reset_metrics()
         condenser_kwargs = self.model_dump(
             exclude={"enabled", "condenser_kind"},
             exclude_none=True,
@@ -471,7 +466,9 @@ class VerificationSettings(BaseModel):
             ).model_dump()
         },
     )
-    critic_api_key: str | SecretStr | None = Field(
+    critic_api_key: Annotated[
+        str | SecretStr | None, SecretField(serialized_as=Any)
+    ] = Field(
         default=None,
         description=(
             "API key used to authenticate with the critic service. "
@@ -487,43 +484,19 @@ class VerificationSettings(BaseModel):
         },
     )
 
-    @field_validator("critic_api_key")
-    @classmethod
-    def _validate_critic_api_key(
-        cls, v: str | SecretStr | None, info: ValidationInfo
-    ) -> SecretStr | None:
-        return validate_secret(v, info)
-
-    @field_serializer("critic_api_key", when_used="always")
-    def _serialize_critic_api_key(
-        self, v: SecretStr | None, info: SerializationInfo
-    ) -> Any:
-        return serialize_secret(v, info)
-
 
 class ACPVerificationSettings(BaseModel):
     """The server-wide part of :class:`VerificationSettings`."""
 
-    critic_api_key: str | SecretStr | None = Field(
+    critic_api_key: Annotated[
+        str | SecretStr | None, SecretField(serialized_as=Any)
+    ] = Field(
         default=None,
         description=(
             "API key used to authenticate with the critic service. ACP agents "
             "run no critic; the key is kept for OpenHands profiles on this server."
         ),
     )
-
-    @field_validator("critic_api_key")
-    @classmethod
-    def _validate_critic_api_key(
-        cls, v: str | SecretStr | None, info: ValidationInfo
-    ) -> SecretStr | None:
-        return validate_secret(v, info)
-
-    @field_serializer("critic_api_key", when_used="always")
-    def _serialize_critic_api_key(
-        self, v: SecretStr | None, info: SerializationInfo
-    ) -> Any:
-        return serialize_secret(v, info)
 
 
 def _default_llm_settings() -> LLM:
@@ -535,7 +508,7 @@ def _default_llm_settings() -> LLM:
 _RequestT = TypeVar("_RequestT")
 
 type AgentKind = Literal["openhands", "llm", "acp"]
-AGENT_SETTINGS_SCHEMA_VERSION = 10
+AGENT_SETTINGS_SCHEMA_VERSION = 11
 CONVERSATION_SETTINGS_SCHEMA_VERSION = 1
 
 _RUNTIME_SECTION_METADATA = SettingsSectionMetadata(
@@ -590,7 +563,7 @@ class AgentSettingsBase(BaseModel):
         :meth:`OpenHandsAgentSettings.from_persisted`.
 
         When loading an encrypted persisted mapping, pass the same validation
-        context used to write it (for example ``{"cipher": cipher}``) so
+        context used to write it (for example ``cipher_context(cipher)``) so
         secret-bearing fields can be decrypted. An already-validated instance
         of this concrete variant is returned unchanged, preserving its secrets
         without a lossy serialization round trip.
@@ -609,7 +582,7 @@ class AgentSettingsBase(BaseModel):
         if isinstance(data, cls):
             return data
         if isinstance(data, BaseModel):
-            data = data.model_dump(mode="json", context={"expose_secrets": "plaintext"})
+            data = data.model_dump(mode="json", context=client_context("plaintext"))
         payload = _migrate_agent_settings_payload(data, persisted=True)
         return cls.model_validate(payload, context=context)
 
@@ -811,6 +784,29 @@ def _migrate_agent_settings_v9_to_v10(payload: dict[str, Any]) -> dict[str, Any]
     if isinstance(mcp_config, Mapping):
         migrated["mcp_config"] = drop_mcp_servers_without_endpoint(mcp_config)
     migrated["schema_version"] = 10
+    return migrated
+
+
+def _rename_log_completions(llm: Any) -> Any:
+    if not isinstance(llm, Mapping) or "log_completions" not in llm:
+        return llm
+    renamed = dict(llm)
+    legacy = renamed.pop("log_completions")
+    renamed.setdefault("log_completions_to_file", legacy)
+    return renamed
+
+
+def _migrate_agent_settings_v10_to_v11(payload: dict[str, Any]) -> dict[str, Any]:
+    """Move the removed ``llm.log_completions`` key to ``log_completions_to_file``."""
+    migrated = dict(payload)
+    if "llm" in migrated:
+        migrated["llm"] = _rename_log_completions(migrated["llm"])
+    profile_llms = migrated.get("meta_profile_llms")
+    if isinstance(profile_llms, Mapping):
+        migrated["meta_profile_llms"] = {
+            name: _rename_log_completions(llm) for name, llm in profile_llms.items()
+        }
+    migrated["schema_version"] = 11
     return migrated
 
 
@@ -1143,6 +1139,7 @@ _AGENT_SETTINGS_MIGRATIONS: dict[int, PersistedSettingsMigrator] = {
     7: _migrate_agent_settings_v7_to_v8,
     8: _migrate_agent_settings_v8_to_v9,
     9: _migrate_agent_settings_v9_to_v10,
+    10: _migrate_agent_settings_v10_to_v11,
 }
 _REQUEST_AGENT_SETTINGS_MIGRATIONS: dict[int, PersistedSettingsMigrator] = {
     **_AGENT_SETTINGS_MIGRATIONS,
@@ -1235,6 +1232,22 @@ class ConversationSettings(BaseModel):
         json_schema_extra={
             SETTINGS_METADATA_KEY: SettingsFieldMetadata(
                 label="Max iterations",
+                prominence=SettingProminence.MAJOR,
+            ).model_dump()
+        },
+    )
+    max_budget_per_run: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Default maximum accumulated LLM cost, in USD, for new "
+            "conversations. Each new conversation stops once its cost reaches "
+            "it. Changing it does not affect existing conversations. Leave "
+            "empty for no limit."
+        ),
+        json_schema_extra={
+            SETTINGS_METADATA_KEY: SettingsFieldMetadata(
+                label="Default budget per conversation (USD)",
                 prominence=SettingProminence.MAJOR,
             ).model_dump()
         },
@@ -1476,6 +1489,7 @@ class ConversationSettings(BaseModel):
         payload.setdefault("confirmation_policy", self._build_confirmation_policy())
         payload.setdefault("security_analyzer", self._build_security_analyzer())
         payload.setdefault("max_iterations", self.max_iterations)
+        payload.setdefault("max_budget_per_run", self.max_budget_per_run)
         return payload
 
     def create_request(
@@ -1493,12 +1507,19 @@ class ConversationSettings(BaseModel):
 
 
 ACPServerKind = Literal[
-    "claude-code", "codex", "gemini-cli", "kimi-code", "pi", "opencode", "custom"
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "antigravity",
+    "kimi-code",
+    "pi",
+    "opencode",
+    "custom",
 ]
 """Known ACP backend servers the GUI can pick from.
 
 ``custom`` means the user supplies the raw ``acp_command`` themselves;
-the other choices map to a default npx command stored in
+the other choices map to a default ACP launch command stored in
 :data:`~openhands.sdk.settings.acp_providers.ACP_PROVIDERS`.
 """
 
@@ -2175,7 +2196,14 @@ class ACPAgentSettings(AgentSettingsBase):
         same_package = self._npm_package_name(actual_pkg) == self._npm_package_name(
             default_pkg
         )
-        if not same_package or shutil.which(info.binary_name) is None:
+        if not same_package:
+            return command
+        executable = (
+            which_on_windows_path(info.binary_name, os.environ.get("PATH", ""))
+            if os.name == "nt"
+            else shutil.which(info.binary_name)
+        )
+        if executable is None:
             return command
 
         return [info.binary_name, *extra]
@@ -2373,7 +2401,9 @@ def apply_agent_settings_diff(
     base_settings = validate_agent_settings(base, context=context, persisted=True)
     if not diff:
         return base_settings
-    merge_base = base_settings.model_dump(mode="json", context={"expose_secrets": True})
+    merge_base = base_settings.model_dump(
+        mode="json", context=client_context("plaintext")
+    )
     new_kind = diff.get("agent_kind")
     if new_kind and new_kind != base_settings.agent_kind:
         merge_base = {"agent_kind": new_kind, **_server_wide_settings(merge_base)}
