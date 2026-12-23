@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import patch
 
 import pytest
@@ -9,11 +10,15 @@ from openhands.sdk.conversation.state import (
     ConversationState,
 )
 from openhands.sdk.event import (
+    ConfirmationDecision,
     ConfirmationDecisionEvent,
     Event,
+    ObservationBaseEvent,
     ObservationEvent,
     UserRejectObservation,
 )
+from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.tool.builtins import ThinkObservation
 from tests.sdk.conversation.confirmation_batch import (
     decisions,
     make_agent,
@@ -47,8 +52,26 @@ def _rejections(conversation: LocalConversation) -> list[UserRejectObservation]:
     ]
 
 
-def test_approval_names_the_waiting_calls_and_stays_out_of_llm_input(tmp_path):
-    conversation = _conversation(tmp_path)
+def _errors(events: list[Event]) -> list[ConversationErrorEvent]:
+    return [event for event in events if isinstance(event, ConversationErrorEvent)]
+
+
+def _run_with_reply(conversation: LocalConversation, use_arun: bool):
+    method = "litellm_acompletion" if use_arun else "litellm_completion"
+    with patch(f"openhands.sdk.llm.llm.{method}", return_value=_reply()) as completion:
+        if use_arun:
+            asyncio.run(conversation.arun())
+        else:
+            conversation.run()
+    return completion
+
+
+@pytest.mark.parametrize("use_arun", [False, True], ids=["run", "arun"])
+def test_approval_names_the_waiting_calls_and_stays_out_of_llm_input(
+    tmp_path, use_arun
+):
+    received: list[Event] = []
+    conversation = _conversation(tmp_path, callbacks=[received.append])
     calls = park_batch(conversation, think_call("call_a"), think_call("call_b"))
 
     event = conversation.decide_pending_actions(
@@ -58,12 +81,10 @@ def test_approval_names_the_waiting_calls_and_stays_out_of_llm_input(tmp_path):
     assert event is not None
     assert (event.decision, event.action_ids) == ("approved", [c.id for c in calls])
     assert decisions(conversation) == [event]
-    with patch(
-        "openhands.sdk.llm.llm.litellm_completion", return_value=_reply()
-    ) as completion:
-        conversation.run()
+    completion = _run_with_reply(conversation, use_arun)
     results = [e for e in conversation.state.events if isinstance(e, ObservationEvent)]
     assert [r.action_id for r in results] == event.action_ids
+    assert _errors(received) == []
     sent = completion.call_args.kwargs["messages"]
     assert [m["role"] for m in sent] == ["system", "user", "assistant", "tool", "tool"]
 
@@ -103,12 +124,44 @@ def test_repeated_and_late_decisions_record_nothing(tmp_path):
     assert _rejections(conversation) == []
 
 
-def test_plain_run_does_not_implicitly_approve_waiting_actions(tmp_path):
-    conversation = _conversation(tmp_path)
-    [call] = park_batch(conversation, think_call("call_a"))
+@pytest.mark.parametrize("use_arun", [False, True], ids=["run", "arun"])
+@pytest.mark.parametrize(
+    "reason, expected_code",
+    [
+        ("missing", "ConfirmationApprovalMissing"),
+        ("partial", "ConfirmationApprovalPartial"),
+        ("stale", "ConfirmationApprovalStale"),
+    ],
+)
+def test_run_reports_unmatched_approval_and_leaves_actions_waiting(
+    tmp_path, use_arun, reason, expected_code
+):
+    received: list[Event] = []
+    conversation = _conversation(tmp_path, callbacks=[received.append])
+    first, second = park_batch(conversation, think_call("call_a"), think_call("call_b"))
+    pending_ids = [first.id, second.id]
+    if reason == "stale":
+        conversation._on_event_with_state_lock(
+            ConfirmationDecisionEvent(
+                decision=ConfirmationDecision.APPROVED, action_ids=["old-action"]
+            )
+        )
+    elif reason == "partial":
+        approval = conversation.decide_pending_actions(True, action_ids=pending_ids)
+        assert approval is not None
+        conversation._on_event_with_state_lock(
+            ObservationEvent(
+                tool_name=first.tool_name,
+                tool_call_id=first.tool_call_id,
+                action_id=first.id,
+                observation=ThinkObservation.from_text(text="Done."),
+            )
+        )
+        pending_ids = [second.id]
 
-    with patch("openhands.sdk.llm.llm.litellm_completion") as completion:
-        conversation.run()
+    previous_decisions = decisions(conversation)
+    received.clear()
+    completion = _run_with_reply(conversation, use_arun)
 
     assert conversation.state.execution_status == (
         ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
@@ -118,17 +171,24 @@ def test_plain_run_does_not_implicitly_approve_waiting_actions(tmp_path):
         for action in ConversationState.get_unmatched_actions(
             conversation.state.active_branch()
         )
-    ] == [call.id]
-    assert completion.call_count == 0
-    assert decisions(conversation) == []
-    assert [event.action_id for event in _rejections(conversation)] == []
+    ] == pending_ids
+    completion.assert_not_called()
+    assert decisions(conversation) == previous_decisions
+    assert not any(isinstance(event, ObservationBaseEvent) for event in received)
+    [refusal] = _errors(received)
+    assert refusal.code == expected_code
+    assert first.id in refusal.detail and second.id in refusal.detail
+    if reason == "stale":
+        assert "old-action" in refusal.detail
 
 
 def test_stale_approval_ids_cannot_decide_the_current_batch(tmp_path):
-    conversation = _conversation(tmp_path)
+    received: list[Event] = []
+    conversation = _conversation(tmp_path, callbacks=[received.append])
     [shown] = park_batch(conversation, think_call("shown"))
     conversation.reject_pending_actions("Superseded")
     [current] = park_batch(conversation, think_call("current"))
+    received.clear()
 
     with pytest.raises(ValueError, match="Pending actions changed"):
         conversation.respond_to_confirmation(True, action_ids=[shown.id])
@@ -143,6 +203,9 @@ def test_stale_approval_ids_cannot_decide_the_current_batch(tmp_path):
         ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
     )
     assert decisions(conversation) == []
+    [refusal] = _errors(received)
+    assert refusal.code == "ConfirmationApprovalStale"
+    assert shown.id in refusal.detail and current.id in refusal.detail
 
 
 def test_delayed_approval_of_superseded_batch_cannot_run_new_batch(tmp_path):
@@ -169,14 +232,36 @@ def test_delayed_approval_of_superseded_batch_cannot_run_new_batch(tmp_path):
 
 
 def test_confirmation_approval_requires_action_ids(tmp_path):
-    conversation = _conversation(tmp_path)
-    park_batch(conversation, think_call("call_a"))
+    received: list[Event] = []
+    conversation = _conversation(tmp_path, callbacks=[received.append])
+    [call] = park_batch(conversation, think_call("call_a"))
 
     with pytest.raises(ValueError, match="action ids shown"):
         conversation.respond_to_confirmation(True)
 
+    [refusal] = _errors(received)
+    assert refusal.code == "ConfirmationApprovalMissing"
+    assert call.id in refusal.detail
     assert decisions(conversation) == []
     assert conversation.decide_pending_actions(approve=True) is None
+
+
+def test_partial_approval_reports_both_calls_and_runs_neither(tmp_path):
+    received: list[Event] = []
+    conversation = _conversation(tmp_path, callbacks=[received.append])
+    first, second = park_batch(conversation, think_call("call_a"), think_call("call_b"))
+
+    with pytest.raises(ValueError, match="Pending actions changed"):
+        conversation.respond_to_confirmation(True, action_ids=[first.id])
+
+    pending = ConversationState.get_unmatched_actions(
+        conversation.state.active_branch()
+    )
+    assert [action.id for action in pending] == [first.id, second.id]
+    assert decisions(conversation) == []
+    [refusal] = _errors(received)
+    assert refusal.code == "ConfirmationApprovalPartial"
+    assert first.id in refusal.detail and second.id in refusal.detail
 
 
 def test_new_message_rejects_the_unapproved_action_batch(tmp_path):
