@@ -2,7 +2,8 @@
  * Conversation manager for handling multiple conversations
  */
 
-import { HttpClient } from '../client/http-client';
+import { HttpClient, type CallOptions } from '../client/http-client';
+import type { TransportOptions } from '../client/http-client';
 import type { CredentialOptions } from '../client/credentials';
 import { ConversationClient } from '../client/conversation-client';
 import { AgentProfilesClient } from '../client/agent-profiles-client';
@@ -47,27 +48,35 @@ export class ACPConversationNamespace {
   constructor(private readonly manager: ConversationManager) {}
 
   searchConversations(
-    options: ConversationSearchRequest = {}
+    options: ConversationSearchRequest = {},
+    callOptions?: CallOptions
   ): Promise<ACPConversationSearchResponse> {
-    return this.manager.searchACPConversations(options);
+    return this.manager.searchACPConversations(options, callOptions);
   }
 
   countConversations(
-    options: { status?: ConversationExecutionStatus; archived?: boolean } = {}
+    options: { status?: ConversationExecutionStatus; archived?: boolean } = {},
+    callOptions?: CallOptions
   ): Promise<number> {
-    return this.manager.countACPConversations(options);
+    return this.manager.countACPConversations(options, callOptions);
   }
 
-  getConversations(conversationIds: ConversationID[]): Promise<Array<ACPConversationInfo | null>> {
-    return this.manager.getACPConversations(conversationIds);
+  getConversations(
+    conversationIds: ConversationID[],
+    callOptions?: CallOptions
+  ): Promise<Array<ACPConversationInfo | null>> {
+    return this.manager.getACPConversations(conversationIds, callOptions);
   }
 
-  getAllConversations(): Promise<ACPConversationInfo[]> {
-    return this.manager.getAllACPConversations();
+  getAllConversations(callOptions?: CallOptions): Promise<ACPConversationInfo[]> {
+    return this.manager.getAllACPConversations(callOptions);
   }
 
-  getConversation(conversationId: ConversationID): Promise<ACPConversationInfo> {
-    return this.manager.getACPConversation(conversationId);
+  getConversation(
+    conversationId: ConversationID,
+    callOptions?: CallOptions
+  ): Promise<ACPConversationInfo> {
+    return this.manager.getACPConversation(conversationId, callOptions);
   }
 
   createConversation(
@@ -78,13 +87,14 @@ export class ACPConversationNamespace {
       maxBudgetPerRun?: number | null;
       stuckDetection?: boolean;
       workingDir?: string;
-    } = {}
+    } = {},
+    callOptions?: CallOptions
   ): Promise<ACPConversationInfo> {
-    return this.manager.createACPConversation(agent, options);
+    return this.manager.createACPConversation(agent, options, callOptions);
   }
 }
 
-export interface ConversationManagerOptions extends CredentialOptions {
+export interface ConversationManagerOptions extends CredentialOptions, TransportOptions {
   host: string;
 }
 
@@ -92,7 +102,7 @@ export class ConversationManager {
   private readonly client: HttpClient;
   public readonly host: string;
   public readonly apiKey?: string;
-  private readonly credentials: CredentialOptions;
+  private readonly credentials: CredentialOptions & TransportOptions;
   public readonly server: ServerClient;
   public readonly llm: LLMMetadataClient;
   public readonly profiles: ProfilesClient;
@@ -119,6 +129,7 @@ export class ConversationManager {
       ...(this.apiKey ? { apiKey: this.apiKey } : {}),
       apiKeyProvider: options.apiKeyProvider,
       authScheme: options.authScheme,
+      fetch: options.fetch,
     };
 
     this.client = new HttpClient({
@@ -156,12 +167,14 @@ export class ConversationManager {
    * Search/list conversations
    */
   async searchConversations(
-    options: ConversationSearchRequest = {}
+    options: ConversationSearchRequest = {},
+    callOptions?: CallOptions
   ): Promise<ConversationSearchResponse> {
     const response = await this.client.get<ConversationSearchResponse>(
       '/api/conversations/search',
       {
         params: options as Record<string, unknown>,
+        ...callOptions,
       }
     );
     return response.data;
@@ -171,10 +184,12 @@ export class ConversationManager {
    * Count conversations matching the provided filters.
    */
   async countConversations(
-    options: { status?: ConversationExecutionStatus; archived?: boolean } = {}
+    options: { status?: ConversationExecutionStatus; archived?: boolean } = {},
+    callOptions?: CallOptions
   ): Promise<number> {
     const response = await this.client.get<number>('/api/conversations/count', {
       params: options as Record<string, unknown>,
+      ...callOptions,
     });
     return response.data;
   }
@@ -183,26 +198,34 @@ export class ConversationManager {
    * Batch get conversations by ID.
    */
   async getConversations(
-    conversationIds: ConversationID[]
+    conversationIds: ConversationID[],
+    callOptions?: CallOptions
   ): Promise<Array<ConversationInfo | null>> {
     return new ConversationClient({ host: this.host, ...this.credentials }).getConversations(
-      conversationIds
+      conversationIds,
+      callOptions
     );
   }
 
   /**
    * Get all conversations (convenience method)
    */
-  async getAllConversations(options?: { tag?: string[] }): Promise<ConversationInfo[]> {
+  async getAllConversations(
+    options?: { tag?: string[] },
+    callOptions?: CallOptions
+  ): Promise<ConversationInfo[]> {
     const conversations: ConversationInfo[] = [];
     let nextPageId: string | undefined;
 
     do {
-      const response = await this.searchConversations({
-        page_id: nextPageId,
-        limit: 100,
-        ...(options?.tag ? { tag: options.tag } : {}),
-      });
+      const response = await this.searchConversations(
+        {
+          page_id: nextPageId,
+          limit: 100,
+          ...(options?.tag ? { tag: options.tag } : {}),
+        },
+        callOptions
+      );
 
       conversations.push(...response.items);
       nextPageId = response.next_page_id;
@@ -214,9 +237,13 @@ export class ConversationManager {
   /**
    * Get a specific conversation by ID
    */
-  async getConversation(conversationId: ConversationID): Promise<ConversationInfo> {
+  async getConversation(
+    conversationId: ConversationID,
+    callOptions?: CallOptions
+  ): Promise<ConversationInfo> {
     const response = await this.client.get<ConversationInfo>(
-      `/api/conversations/${conversationId}`
+      `/api/conversations/${conversationId}`,
+      callOptions
     );
     return response.data;
   }
@@ -233,7 +260,8 @@ export class ConversationManager {
       stuckDetection?: boolean;
       workingDir?: string;
       userId?: string;
-    } = {}
+    } = {},
+    callOptions?: CallOptions
   ): Promise<RemoteConversation> {
     const workspace = new RemoteWorkspace({
       host: this.host,
@@ -248,13 +276,16 @@ export class ConversationManager {
       userId: options.userId,
     });
 
-    await conversation.start({
-      initialMessage: options.initialMessage,
-      maxIterations: options.maxIterations,
-      maxBudgetPerRun: options.maxBudgetPerRun,
-      stuckDetection: options.stuckDetection,
-      userId: options.userId,
-    });
+    await conversation.start(
+      {
+        initialMessage: options.initialMessage,
+        maxIterations: options.maxIterations,
+        maxBudgetPerRun: options.maxBudgetPerRun,
+        stuckDetection: options.stuckDetection,
+        userId: options.userId,
+      },
+      callOptions
+    );
 
     return conversation;
   }
@@ -264,9 +295,10 @@ export class ConversationManager {
    */
   async loadConversation(
     conversationId: ConversationID,
-    workingDir: string = '/tmp'
+    workingDir: string = '/tmp',
+    callOptions?: CallOptions
   ): Promise<RemoteConversation> {
-    const conversationInfo = await this.getConversation(conversationId);
+    const conversationInfo = await this.getConversation(conversationId, callOptions);
 
     const workspace = new RemoteWorkspace({
       host: this.host,
@@ -279,7 +311,7 @@ export class ConversationManager {
       conversationId,
     });
 
-    await conversation.start();
+    await conversation.start({}, callOptions);
     return conversation;
   }
 
@@ -287,12 +319,14 @@ export class ConversationManager {
    * Search ACP-capable conversations.
    */
   async searchACPConversations(
-    options: ConversationSearchRequest = {}
+    options: ConversationSearchRequest = {},
+    callOptions?: CallOptions
   ): Promise<ACPConversationSearchResponse> {
     const response = await this.client.get<ACPConversationSearchResponse>(
       '/api/conversations/search',
       {
         params: options as Record<string, unknown>,
+        ...callOptions,
       }
     );
     return response.data;
@@ -302,10 +336,12 @@ export class ConversationManager {
    * Count ACP-capable conversations.
    */
   async countACPConversations(
-    options: { status?: ConversationExecutionStatus; archived?: boolean } = {}
+    options: { status?: ConversationExecutionStatus; archived?: boolean } = {},
+    callOptions?: CallOptions
   ): Promise<number> {
     const response = await this.client.get<number>('/api/conversations/count', {
       params: options,
+      ...callOptions,
     });
     return response.data;
   }
@@ -314,25 +350,30 @@ export class ConversationManager {
    * Batch get ACP-capable conversations by ID.
    */
   async getACPConversations(
-    conversationIds: ConversationID[]
+    conversationIds: ConversationID[],
+    callOptions?: CallOptions
   ): Promise<Array<ACPConversationInfo | null>> {
     return new ConversationClient({ host: this.host, ...this.credentials }).getConversations(
-      conversationIds
+      conversationIds,
+      callOptions
     );
   }
 
   /**
    * Get all ACP-capable conversations (convenience method).
    */
-  async getAllACPConversations(): Promise<ACPConversationInfo[]> {
+  async getAllACPConversations(callOptions?: CallOptions): Promise<ACPConversationInfo[]> {
     const conversations: ACPConversationInfo[] = [];
     let nextPageId: string | undefined;
 
     do {
-      const response = await this.searchACPConversations({
-        page_id: nextPageId,
-        limit: 100,
-      });
+      const response = await this.searchACPConversations(
+        {
+          page_id: nextPageId,
+          limit: 100,
+        },
+        callOptions
+      );
 
       conversations.push(...response.items);
       nextPageId = response.next_page_id;
@@ -344,9 +385,13 @@ export class ConversationManager {
   /**
    * Get a specific ACP-capable conversation by ID.
    */
-  async getACPConversation(conversationId: ConversationID): Promise<ACPConversationInfo> {
+  async getACPConversation(
+    conversationId: ConversationID,
+    callOptions?: CallOptions
+  ): Promise<ACPConversationInfo> {
     const response = await this.client.get<ACPConversationInfo>(
-      `/api/conversations/${conversationId}`
+      `/api/conversations/${conversationId}`,
+      callOptions
     );
     return response.data;
   }
@@ -363,7 +408,8 @@ export class ConversationManager {
       stuckDetection?: boolean;
       workingDir?: string;
       userId?: string;
-    } = {}
+    } = {},
+    callOptions?: CallOptions
   ): Promise<ACPConversationInfo> {
     let initialMessage: CreateACPConversationRequest['initial_message'];
     if (options.initialMessage) {
@@ -383,25 +429,41 @@ export class ConversationManager {
       user_id: options.userId ?? null,
     };
 
-    const response = await this.client.post<ACPConversationInfo>('/api/conversations', request);
+    const response = await this.client.post<ACPConversationInfo>(
+      '/api/conversations',
+      request,
+      callOptions
+    );
     return response.data;
   }
 
   /**
    * Switch a conversation to a named LLM profile.
    */
-  async switchProfile(conversationId: ConversationID, profileName: string): Promise<void> {
-    await this.client.post<Success>(`/api/conversations/${conversationId}/switch_profile`, {
-      profile_name: profileName,
-    });
+  async switchProfile(
+    conversationId: ConversationID,
+    profileName: string,
+    callOptions?: CallOptions
+  ): Promise<void> {
+    await this.client.post<Success>(
+      `/api/conversations/${conversationId}/switch_profile`,
+      {
+        profile_name: profileName,
+      },
+      callOptions
+    );
   }
 
   /**
    * Return model-router state for a conversation.
    */
-  async getModelRouter(conversationId: ConversationID): Promise<ModelRouterStatus> {
+  async getModelRouter(
+    conversationId: ConversationID,
+    callOptions?: CallOptions
+  ): Promise<ModelRouterStatus> {
     const response = await this.client.get<ModelRouterStatus>(
-      `/api/conversations/${conversationId}/model_router`
+      `/api/conversations/${conversationId}/model_router`,
+      callOptions
     );
     return response.data;
   }
@@ -413,11 +475,13 @@ export class ConversationManager {
     conversationId: ConversationID,
     profileName: string,
     routeName?: string,
-    baseRouteName = 'default'
+    baseRouteName = 'default',
+    callOptions?: CallOptions
   ): Promise<ModelRouterStatus> {
     const response = await this.client.post<ModelRouterStatus>(
       `/api/conversations/${conversationId}/model_router/routes`,
-      { profile_name: profileName, route_name: routeName, base_route_name: baseRouteName }
+      { profile_name: profileName, route_name: routeName, base_route_name: baseRouteName },
+      callOptions
     );
     return response.data;
   }
@@ -427,11 +491,13 @@ export class ConversationManager {
    */
   async updateModelRouter(
     conversationId: ConversationID,
-    selection: ModelRouterSelection
+    selection: ModelRouterSelection,
+    callOptions?: CallOptions
   ): Promise<ModelRouterStatus> {
     const response = await this.client.patch<ModelRouterStatus>(
       `/api/conversations/${conversationId}/model_router`,
-      { selection }
+      { selection },
+      callOptions
     );
     return response.data;
   }
@@ -441,19 +507,27 @@ export class ConversationManager {
    */
   async switchModelRouter(
     conversationId: ConversationID,
-    routeName: string
+    routeName: string,
+    callOptions?: CallOptions
   ): Promise<ModelRouterStatus> {
-    return this.updateModelRouter(conversationId, {
-      mode: 'manual',
-      manual_route_name: routeName,
-    });
+    return this.updateModelRouter(
+      conversationId,
+      {
+        mode: 'manual',
+        manual_route_name: routeName,
+      },
+      callOptions
+    );
   }
 
   /**
    * Return a RouterLLM-backed conversation to automatic routing.
    */
-  async resumeAutoModelRouting(conversationId: ConversationID): Promise<ModelRouterStatus> {
-    return this.updateModelRouter(conversationId, { mode: 'auto' });
+  async resumeAutoModelRouting(
+    conversationId: ConversationID,
+    callOptions?: CallOptions
+  ): Promise<ModelRouterStatus> {
+    return this.updateModelRouter(conversationId, { mode: 'auto' }, callOptions);
   }
 
   /**
@@ -462,19 +536,24 @@ export class ConversationManager {
    */
   async switchReasoningEffort(
     conversationId: ConversationID,
-    effort: string | null
+    effort: string | null,
+    callOptions?: CallOptions
   ): Promise<void> {
     await this.client.post<Success>(
       `/api/conversations/${conversationId}/switch_reasoning_effort`,
-      { effort }
+      { effort },
+      callOptions
     );
   }
 
   /**
    * Delete a conversation
    */
-  async deleteConversation(conversationId: ConversationID): Promise<void> {
-    await this.client.delete<Success>(`/api/conversations/${conversationId}`);
+  async deleteConversation(
+    conversationId: ConversationID,
+    callOptions?: CallOptions
+  ): Promise<void> {
+    await this.client.delete<Success>(`/api/conversations/${conversationId}`, callOptions);
   }
 
   /**
@@ -484,10 +563,11 @@ export class ConversationManager {
    */
   async updateConversation(
     conversationId: ConversationID,
-    update: UpdateConversationRequest
+    update: UpdateConversationRequest,
+    callOptions?: CallOptions
   ): Promise<ConversationInfo> {
-    await this.client.patch<Success>(`/api/conversations/${conversationId}`, update);
-    return this.getConversation(conversationId);
+    await this.client.patch<Success>(`/api/conversations/${conversationId}`, update, callOptions);
+    return this.getConversation(conversationId, callOptions);
   }
 
   /**

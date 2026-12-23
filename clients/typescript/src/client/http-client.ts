@@ -6,8 +6,34 @@ import type { ValidationError as AgentServerValidationError } from '../generated
 import { credentialHeaders, resolveCredential } from './credentials';
 import type { CredentialOptions } from './credentials';
 
-export interface HttpClientOptions extends CredentialOptions {
+/**
+ * A `fetch` implementation the client sends its HTTP requests through, such as
+ * a host's guarded or instrumented transport. It must accept the URL as a
+ * string and honor `init.signal`. WebSocket connections do not use it.
+ */
+export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
+
+export interface TransportOptions {
+  /** Sends every HTTP request. Defaults to the global `fetch`. */
+  fetch?: FetchLike;
+}
+
+export interface HttpClientOptions extends CredentialOptions, TransportOptions {
   baseUrl: string;
+  timeout?: number;
+}
+
+/**
+ * Per-call request options accepted by every public client method that talks
+ * to the server.
+ */
+export interface CallOptions {
+  /**
+   * Cancels the call. A cancelled call rejects with the abort error as raised
+   * (normally the signal's reason), never with a timeout error.
+   */
+  signal?: AbortSignal;
+  /** Milliseconds before the call fails with a timeout. Overrides the client timeout. */
   timeout?: number;
 }
 
@@ -75,11 +101,22 @@ export class HttpError extends Error {
     public status: number,
     public statusText: string,
     public response?: unknown,
-    message?: string
+    message?: string,
+    /** Response headers, with lower-case names. */
+    public headers: Record<string, string> = {}
   ) {
     super(message || `HTTP ${status}: ${statusText}`);
     this.name = 'HttpError';
     Object.defineProperty(this, HTTP_ERROR_BRAND, { value: true });
+  }
+
+  /**
+   * How long the server asked the caller to wait, from the `Retry-After`
+   * header (delay seconds or an HTTP date), in milliseconds. `undefined` when
+   * the header is missing or unreadable; a date in the past gives `0`.
+   */
+  get retryAfterMs(): number | undefined {
+    return parseRetryAfter(this.headers['retry-after']);
   }
 
   /**
@@ -124,6 +161,36 @@ export class HttpError extends Error {
   }
 }
 
+const RUN_NOT_STARTED_BRAND = Symbol.for('@openhands/typescript-client/RunNotStartedError');
+
+/**
+ * The server saved the input (a message or an `ask_user` answer) but did not
+ * start the run, because its run capacity is full (HTTP 429). Do not send the
+ * input again, or the agent gets it twice: start the run with
+ * `runConversation` (`POST /run`) later, after {@link HttpError.retryAfterMs}
+ * when the server gives it.
+ */
+export class RunNotStartedError extends HttpError {
+  constructor(error: HttpError) {
+    super(error.status, error.statusText, error.response, error.message, error.headers);
+    this.name = 'RunNotStartedError';
+    this.cause = error;
+    Object.defineProperty(this, RUN_NOT_STARTED_BRAND, { value: true });
+  }
+}
+
+/**
+ * Whether `value` is a {@link RunNotStartedError}, including one created by
+ * another copy of this package.
+ */
+export function isRunNotStartedError(value: unknown): value is RunNotStartedError {
+  return (
+    value instanceof RunNotStartedError ||
+    (isHttpError(value) &&
+      (value as unknown as Record<symbol, unknown>)[RUN_NOT_STARTED_BRAND] === true)
+  );
+}
+
 /**
  * Whether `value` is an {@link HttpError}, including one created by another
  * copy of this package (for example when an app and a library each bundle
@@ -137,6 +204,15 @@ export function isHttpError(value: unknown): value is HttpError {
       value !== null &&
       (value as Record<symbol, unknown>)[HTTP_ERROR_BRAND] === true)
   );
+}
+
+function parseRetryAfter(value: string | undefined): number | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (/^\d+$/.test(text)) return Number(text) * 1000;
+  const date = /GMT$/i.test(text) ? Date.parse(text) : NaN;
+  if (Number.isNaN(date)) return undefined;
+  return Math.max(0, date - Date.now());
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -183,6 +259,7 @@ export class HttpClient {
   private baseUrl: string;
   private credentials: CredentialOptions;
   private timeout: number;
+  private readonly fetchImpl?: FetchLike;
 
   constructor(options: HttpClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/$/, '');
@@ -192,6 +269,11 @@ export class HttpClient {
       authScheme: options.authScheme,
     };
     this.timeout = options.timeout || 60000;
+    this.fetchImpl = options.fetch;
+  }
+
+  private send(url: string, init: RequestInit): Promise<Response> {
+    return this.fetchImpl ? this.fetchImpl(url, init) : fetch(url, init);
   }
 
   /**
@@ -272,7 +354,7 @@ export class HttpClient {
     }
 
     try {
-      const response = await fetch(url.toString(), requestInit);
+      const response = await this.send(url.toString(), requestInit);
 
       const isAcceptable =
         options.acceptableStatusCodes?.has(response.status) ||
@@ -295,16 +377,13 @@ export class HttpClient {
           response.status,
           response.statusText,
           errorContent,
-          `HTTP request failed (${response.status} ${response.statusText}): ${JSON.stringify(errorContent)}`
+          `HTTP request failed (${response.status} ${response.statusText}): ${JSON.stringify(errorContent)}`,
+          headersOf(response)
         );
       }
 
       const data = (await this.parseResponse<T>(response, options.responseType || 'auto')) as T;
-
-      const responseHeaders: Record<string, string> = {};
-      response.headers.forEach((value, key) => {
-        responseHeaders[key] = value;
-      });
+      const responseHeaders = headersOf(response);
 
       return {
         data,
@@ -313,17 +392,14 @@ export class HttpClient {
         headers: responseHeaders,
       };
     } catch (error) {
-      if (error instanceof HttpError) {
+      // A caller-owned signal that already fired means the request was
+      // cancelled by its owner, not that the client timeout elapsed.
+      if (error instanceof HttpError || options.signal?.aborted) {
         throw error;
       }
 
       if (error instanceof Error) {
         if (error.name === 'AbortError' || error.name === 'TimeoutError') {
-          // A caller-owned signal that already fired means the request was
-          // cancelled by its owner, not that the client timeout elapsed.
-          if (options.signal?.aborted) {
-            throw error;
-          }
           throw new Error(`Request timeout after ${options.timeout || this.timeout}ms`, {
             cause: error,
           });
@@ -341,10 +417,18 @@ export class HttpClient {
    * body`, so this is the only way to call the agent-server's GET-with-body
    * batch endpoints. Mirrors the URL/header/error/parse behavior of the fetch
    * path in {@link request}. Node-only by nature (browsers forbid GET bodies).
+   * Refused when a custom `fetch` is set, so the request never leaves through
+   * another transport than the one the host chose.
    */
   private async requestWithBodyOnGet<T = unknown>(
     options: RequestOptions
   ): Promise<HttpResponse<T>> {
+    if (this.fetchImpl) {
+      throw new Error(
+        `${options.url} needs a GET request with a body, which a custom fetch cannot send`
+      );
+    }
+    options.signal?.throwIfAborted();
     const url = this.buildUrl(options.url, options.params);
 
     const body = typeof options.data === 'string' ? options.data : JSON.stringify(options.data);
@@ -398,7 +482,8 @@ export class HttpClient {
                   status,
                   statusText,
                   errorContent,
-                  `HTTP request failed (${status} ${statusText}): ${JSON.stringify(errorContent)}`
+                  `HTTP request failed (${status} ${statusText}): ${JSON.stringify(errorContent)}`,
+                  responseHeaders
                 )
               );
               return;
@@ -418,12 +503,23 @@ export class HttpClient {
       });
 
       req.on('error', (error: Error) => {
+        if (options.signal?.aborted) {
+          reject(options.signal.reason);
+          return;
+        }
         reject(new Error(`Request failed: ${error.message}`, { cause: error }));
       });
 
       req.setTimeout(timeoutMs, () => {
         req.destroy(new Error(`Request timeout after ${timeoutMs}ms`));
       });
+
+      const signal = options.signal;
+      if (signal) {
+        const onAbort = () => req.destroy();
+        signal.addEventListener('abort', onAbort, { once: true });
+        req.on('close', () => signal.removeEventListener('abort', onAbort));
+      }
 
       req.end(body);
     });
@@ -531,6 +627,14 @@ export class HttpClient {
  * aborts on whichever fires first. Returns the timeout signal unchanged when no
  * caller signal is supplied, keeping the single-signal behavior identical.
  */
+function headersOf(response: Response): Record<string, string> {
+  const headers: Record<string, string> = {};
+  response.headers.forEach((value, key) => {
+    headers[key] = value;
+  });
+  return headers;
+}
+
 function combineAbortSignals(
   callerSignal: AbortSignal | undefined,
   timeoutSignal: AbortSignal
