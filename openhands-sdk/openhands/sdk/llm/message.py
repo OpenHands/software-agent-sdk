@@ -16,6 +16,7 @@ from openhands.sdk.llm._message_normalization import (
     normalize_response_output,
     normalize_text_part,
 )
+from openhands.sdk.llm.chat_replay import ChatReplay
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils import DEFAULT_TEXT_CONTENT_LIMIT, maybe_truncate
 from openhands.sdk.utils.deprecation import handle_deprecated_model_fields
@@ -33,6 +34,11 @@ class MessageToolCall(BaseModel):
     """
 
     id: str = Field(..., description="Canonical tool call id")
+    attempt_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Local SDK attempt ID, omitted from model requests.",
+    )
     responses_item_id: str | None = Field(
         default=None,
         description="Original Responses function_call.id, echoed verbatim on replay",
@@ -220,10 +226,16 @@ class ImageContent(BaseContent):
 
 
 class Message(BaseModel):
+    chat_replay: ChatReplay | None = Field(default=None, repr=False)
     # NOTE: this is not the same as EventSource
     # These are the roles in the LLM's APIs
     role: Literal["user", "system", "assistant", "tool"]
     content: Sequence[TextContent | ImageContent] = Field(default_factory=list)
+    attempt_id: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Local SDK attempt ID, omitted from model requests.",
+    )
     # - tool calls (from LLM)
     tool_calls: list[MessageToolCall] | None = None
     # - tool execution result (to LLM)

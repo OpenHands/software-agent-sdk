@@ -16,7 +16,7 @@ Source: `openhands-agent-server/openhands/agent_server/event_router.py`, `openha
 
 Needs: `llm`
 
-Launch: `--env TZ=UTC`
+Launch: `--env TZ=Asia/Kolkata`
 
 Routes: `GET /api/conversations/{conversation_id}/events/search`,
 `GET /api/conversations/{conversation_id}/events/count`,
@@ -33,7 +33,7 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.search-validation`: search rejects `limit` 0 or 101, an unknown `sort_order` and an unparsable timestamp with 422.
 - `F06.search-filters`: `source`, `body` (case-insensitive, message text only) and fully-qualified `kind` filters narrow search results and combine.
 - `F06.search-kind-short`: `kind=MessageEvent`, the short name the API docs and the TypeScript client use, filters by the wire `kind`.
-- `F06.search-time-window`: `timestamp__gte` is inclusive, `timestamp__lt` exclusive, and a value with a UTC offset is converted to server time.
+- `F06.search-time-window`: event timestamps are UTC with an explicit `+00:00` offset whatever the server's time zone; `timestamp__gte` is inclusive, `timestamp__lt` exclusive, a filter value with any UTC offset selects by its instant, and a naive filter value (no offset) is read as server local time.
 - `F06.count`: count returns a bare integer equal to the number of search results for the same filters.
 - `F06.get-one`: `GET .../events/{event_id}` returns the event that search lists under that id, and the same event is on disk.
 - `F06.unknown-event`: an unknown event id returns 404 from get-one and `null` in its slot from batch-get.
@@ -51,10 +51,12 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.ws-snapshot`: the first frame after authentication is a transient `full_state` `ConversationStateUpdateEvent` that never appears in search; without `resend_mode` nothing else is replayed.
 - `F06.ws-handshake`: the socket accepts first-frame, deprecated query and deprecated header keys; a wrong first-frame key, a first frame that is not an auth frame, or no auth frame within 10 s closes with 4001, a wrong deprecated query or header key is refused at the upgrade (HTTP 403), and an unknown conversation closes with 4004.
 - `F06.ws-delete-close`: deleting a conversation closes the sockets that follow it.
+- `F06.archived-history`: an archived conversation's history stays readable (search, count, get-one and batch-get return the same events), while `POST .../events` answers 404 `Conversation not found`, appends nothing, and the events and session sockets close with 4004; after unarchiving, a message is appended again.
 - `F06.ws-replay-all`: `resend_mode=all` (and the deprecated `resend_all=true`) replays the persisted log in search order after the snapshot.
 - `F06.ws-replay-since`: `resend_mode=since` with `after_timestamp` replays exactly the events at or after that timestamp; without `after_timestamp` it replays nothing.
 - `F06.ws-bad-frame`: an invalid inbound frame returns a `ServerErrorEvent` (`ValidationError`, `AssertionError`, `JSONDecodeError` for text that is not JSON), appends nothing and leaves the socket open; a redundant auth frame is ignored.
 - `F06.ws-send`: a user message frame sent on the socket is persisted and runs the agent to `finished`, streaming the run on the same socket.
+- `F06.naive-stored-timestamp`: an event file whose `timestamp` has no UTC offset (naive, the form older servers wrote) is read as server local time and served by get-one and search in UTC with `+00:00`; the file on disk is left as it is. Same promise: `S05.naive-stored-timestamp`.
 - `F06.restart-persist`: a socket open during a server restart is closed with 1012; event ids, order and count survive the restart, the socket replays the same log, and new messages append after it.
 - `F06.send-run-limit`: with every run slot taken, `POST .../events` with `run: true` returns 429 `Message saved...` and the message is persisted; a socket send gets a `ConversationRunLimitExceeded` `ServerErrorEvent`.
 - `F06.send-while-running`: `POST .../events` with `run: true` on a conversation that is already running returns 200 (not the 409 of `POST /run`), persists the message, keeps the conversation `running` and starts no second run.
@@ -62,7 +64,7 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
 - `F06.send-sender-conversation`: `POST .../events` with `sender_conversation_id` naming another existing conversation saves the user `MessageEvent` with `sender: "conversation:<sender id hex>"` and a first text part `[Sent by [<sender title>](conversation:<hex>), another conversation, not by the user. ...]` before the posted parts, the same in search, get-one and the socket replay; a message without the field has `sender: null` and no such line.
 - `F06.send-sender-errors`: a `sender_conversation_id` naming an unknown conversation (422 `Sender conversation not found`), the receiving conversation itself (422 `A conversation cannot message itself`) or a non-UUID (422 at `sender_conversation_id`) is refused and nothing is appended.
 
-- `F06.send-during-tool-call`: `POST .../events` to a conversation whose agent is inside a long tool call saves the message and answers at once, before the tool call ends.
+- `F06.send-during-tool-call`: `POST .../events` to a conversation whose agent is inside a long tool call answers at once, before the tool call ends; the message is held in memory and saved to the log when the step ends (after its observations) or the run stops.
 
 ## How to get to it (agent POV)
 
@@ -107,15 +109,19 @@ Routes: `GET /api/conversations/{conversation_id}/events/search`,
   `ws listen` (one connection, optional `--send` frames) and `ws start`/
   `ws stop` (a background capture around a REST action).
 - Config: `max_concurrent_runs` (`OH_MAX_CONCURRENT_RUNS`) bounds runs and so
-  the 429 path; the server's local time zone (`TZ`) is the zone of every event
-  timestamp and of naive filter values.
+  the 429 path. Event timestamps are always UTC (`+00:00`); the server's
+  local time zone (`TZ`) only says how a naive `timestamp__gte`,
+  `timestamp__lt` or `after_timestamp` value, and a naive timestamp in an
+  event file, is read.
 
 ## Driving it with control-agent-server
 
 Preconditions:
 
-- A run launched with this family's `Launch:` flags (`--env TZ=UTC`, so
-  naive event timestamps are UTC) is live and exported, and `doctor` is ok.
+- A run launched with this family's `Launch:` flags (`--env
+  TZ=Asia/Kolkata`, UTC+05:30 with no daylight saving, so server local time
+  and UTC differ and the time-zone bullets can tell them apart) is live and
+  exported, and `doctor` is ok.
 - `$DEEPSEEK_API_KEY` is set; the preset makes `deepseek-flash` the active
   profile, which `conversation start` copies into each conversation.
 - `CID` is a conversation with no autotitle and `--tools none` (only the
@@ -223,22 +229,39 @@ Preconditions:
   (`event_service.py`, `_event_matches_filters`) accepts either the bare
   class name or the fully-qualified `<module>.<ClassName>`.
 - **Time window (`F06.search-time-window`).** `T1` is the first message's
-  timestamp, a naive server-local (here UTC) ISO string.
+  timestamp. `T1_LOCAL` is the same instant written as naive server local
+  (Kolkata, +05:30) wall-clock time, and `T1_WALL` is `T1`'s own UTC
+  wall-clock time with the offset dropped, which a Kolkata server reads as
+  five and a half hours earlier.
   ```sh
-  T1=$(control-agent-server api GET "/api/conversations/$CID/events/search" --field items.1.timestamp)
+  control-agent-server api GET "/api/conversations/$CID/events/search" --field items \
+    | jq -e 'length == 5 and all(.[]; .timestamp | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00$"))'
+  T1=$(control-agent-server api GET "/api/conversations/$CID/events/search" --check items.1.timestamp matches '[+]00:00$' \
+    --save F06.search-time-window/utc-timestamps --field items.1.timestamp)
   E1=$(control-agent-server api GET "/api/conversations/$CID/events/search" --field items.1.id)
   control-agent-server api GET "/api/conversations/$CID/events/search" --query timestamp__gte="$T1" \
     --check items len-eq 4 --check items.0.id eq "$E1" --save F06.search-time-window/gte
   control-agent-server api GET "/api/conversations/$CID/events/search" --query timestamp__lt="$T1" \
     --check items len-eq 1 --check items.0.kind eq SystemPromptEvent
-  T1_PLUS2=$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1]).replace(tzinfo=d.timezone.utc); print(t.astimezone(d.timezone(d.timedelta(hours=2))).isoformat())' "$T1")
+  T1_PLUS2=$(python3 -c 'import datetime as d, sys; print(d.datetime.fromisoformat(sys.argv[1]).astimezone(d.timezone(d.timedelta(hours=2))).isoformat())' "$T1")
   control-agent-server api GET "/api/conversations/$CID/events/search" --query timestamp__gte="$T1_PLUS2" \
     --check items len-eq 4 --check items.0.id eq "$E1" --save F06.search-time-window/gte-offset
   control-agent-server api GET "/api/conversations/$CID/events/count" --query timestamp__gte="$T1" --query timestamp__lt="$T1_PLUS2" --check . eq 0
+  T1_LOCAL=$(python3 -c 'import datetime as d, sys; print(d.datetime.fromisoformat(sys.argv[1]).astimezone(d.timezone(d.timedelta(hours=5, minutes=30))).replace(tzinfo=None).isoformat())' "$T1")
+  T1_WALL=${T1%+00:00}
+  control-agent-server api GET "/api/conversations/$CID/events/search" --query timestamp__gte="$T1_LOCAL" \
+    --check items len-eq 4 --check items.0.id eq "$E1" --save F06.search-time-window/gte-naive-local
+  control-agent-server api GET "/api/conversations/$CID/events/count" --query timestamp__lt="$T1_LOCAL" --check . eq 1
+  control-agent-server api GET "/api/conversations/$CID/events/count" --query timestamp__gte="$T1_WALL" --check . eq 5 \
+    --save F06.search-time-window/gte-naive-utc-wall-clock
   ```
+  Every timestamp ends in `+00:00` although the server runs in Kolkata.
   `>=` keeps the first message itself, `<` keeps only the system prompt, the
   same instant written as `+02:00` selects the same events, and an empty
-  window counts 0.
+  window counts 0. The same instant as naive Kolkata time selects the same
+  events, while `T1`'s UTC wall-clock time without its offset is read as
+  Kolkata time, five and a half hours before the conversation began, so
+  all five events are at or after it.
 - **Count (`F06.count`).** Same filters as search, a bare JSON integer.
   ```sh
   control-agent-server api GET "/api/conversations/$CID/events/count" --expect 200 --check . eq 5 --save F06.count/all
@@ -473,6 +496,43 @@ Preconditions:
   which closes each `_WebSocketSubscriber`'s socket, before the DELETE
   answers, so the close has arrived by the time the capture is stopped. The
   SDK treats 4004 as final and stops instead of reconnecting.
+- **History of an archived conversation (`F06.archived-history`).** A
+  conversation with one message is archived (`POST .../archive`, owned by
+  F04), its history is read through every read route, a send and a socket
+  are refused, and unarchiving makes it writable again.
+  ```sh
+  QA_ARC=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  control-agent-server api POST "/api/conversations/$QA_ARC/events" \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F06_ARCHIVED"}],"run":false}' --expect 200 --quiet
+  N_ARC=$(control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --field .)
+  ARC_EID=$(control-agent-server api GET "/api/conversations/$QA_ARC/events/search" --query body=QA_F06_ARCHIVED --field items.0.id)
+  control-agent-server api POST "/api/conversations/$QA_ARC/archive" --expect 200 --check archived_at exists --quiet
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --check . eq "$N_ARC" --save F06.archived-history/count
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/search" --query body=QA_F06_ARCHIVED \
+    --check items len-eq 1 --check items.0.id eq "$ARC_EID" --quiet --save F06.archived-history/search
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/$ARC_EID" --check id eq "$ARC_EID" --quiet
+  control-agent-server api POST "/api/conversations/$QA_ARC/events/batch" --json "[\"$ARC_EID\"]" \
+    --check . len-eq 1 --check 0.id eq "$ARC_EID" --quiet
+  control-agent-server api POST "/api/conversations/$QA_ARC/events" \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F06_ARCHIVED_SEND"}],"run":false}' \
+    --expect 404 --check detail contains 'Conversation not found' --save F06.archived-history/send
+  control-agent-server ws listen "/sockets/events/$QA_ARC" --query resend_mode=all --expect-close 4004 --duration 5 \
+    --save F06.archived-history/socket
+  control-agent-server ws listen "/sockets/session/$QA_ARC" --expect-close 4004 --duration 5
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --check . eq "$N_ARC"
+  control-agent-server api POST "/api/conversations/$QA_ARC/unarchive" --expect 200 --check archived_at eq null --quiet
+  control-agent-server api POST "/api/conversations/$QA_ARC/events" \
+    --json '{"role":"user","content":[{"type":"text","text":"QA_F06_UNARCHIVED_SEND"}],"run":false}' --expect 200 --quiet
+  control-agent-server api GET "/api/conversations/$QA_ARC/events/count" --query body=QA_F06_UNARCHIVED_SEND --check . eq 1
+  ```
+  The read routes resolve the conversation from its persisted log, so all
+  four answer 200 with the same events while it is archived. Archiving
+  releases the runtime, so the write route and the socket treat it as
+  absent: `POST .../events` is 404 `Conversation not found: <id>` and the
+  count is unchanged, and `/sockets/events/{id}` closes with 4004
+  `Conversation not found`, as does `/sockets/session/{id}` (F07); the
+  run/pause/interrupt routes answer 404 too (`F05.archived-refused`). `POST .../unarchive`
+  answers `archived_at: null` and the next message is appended.
 - **Replay everything (`F06.ws-replay-all`).**
   ```sh
   IDS=$(control-agent-server api GET "/api/conversations/$CID/events/search" --field items | jq -c '[.[].id]')
@@ -661,6 +721,29 @@ Preconditions:
   first read after the restart
   rehydrates the conversation; ids, order and count are unchanged, the socket replays the same log, and the new
   message lands after it.
+- **A stored naive timestamp is served in UTC (`F06.naive-stored-timestamp`).**
+  The second message's event file is rewritten with the same instant as
+  naive Kolkata wall-clock time, the form older servers wrote, and the
+  server is restarted so it reads the log from disk again.
+
+  Requires: `F06.get-one`
+  ```sh
+  E2=$(control-agent-server api GET "/api/conversations/$CID/events/search" --query body=QA_F06_SECOND --field items.0.id)
+  T2=$(control-agent-server api GET "/api/conversations/$CID/events/$E2" --check timestamp matches '[+]00:00$' --field timestamp)
+  NAIVE=$(python3 -c 'import datetime as d, sys; print(d.datetime.fromisoformat(sys.argv[1]).astimezone(d.timezone(d.timedelta(hours=5, minutes=30))).replace(tzinfo=None).isoformat())' "$T2")
+  EVENT_FILE="$AGENT_SERVER_VERIFY_RUN/server/workspace/conversations/${CID//-/}/events/event-00003-$E2.json"
+  jq -c --arg t "$NAIVE" '.timestamp = $t' "$EVENT_FILE" > "$EVENT_FILE.qa" && mv "$EVENT_FILE.qa" "$EVENT_FILE"
+  control-agent-server restart
+  control-agent-server state cat "server/workspace/conversations/${CID//-/}/events/event-00003-$E2.json" \
+    --check id eq "$E2" --check timestamp eq "$NAIVE"
+  control-agent-server api GET "/api/conversations/$CID/events/$E2" --check timestamp eq "$T2" \
+    --save F06.naive-stored-timestamp/get-one
+  control-agent-server api GET "/api/conversations/$CID/events/search" --query body=QA_F06_SECOND \
+    --check items.0.id eq "$E2" --check items.0.timestamp eq "$T2" --save F06.naive-stored-timestamp/search
+  ```
+  The file still holds the naive value, and get-one and search serve the
+  original `+00:00` timestamp: the naive value was read as Kolkata time,
+  not as UTC (which would have served it five and a half hours later).
 - **Run capacity full (`F06.send-run-limit`).** It restarts the run with one
   run slot and holds that slot with a scripted provider that hangs (a real
   model cannot hang on demand); the next bullet reuses the holder and frees
@@ -801,7 +884,7 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$QA_TO/events/count" --query body=QA_F06_GHOST --check . eq 0
   ```
   All three are 422 and the receiving log keeps its count.
-- **A message during a tool call (`F06.send-during-tool-call`), known bug #6729.**
+- **A message during a tool call (`F06.send-during-tool-call`).**
   Last bullet. A scripted model asks for `terminal` `sleep 40` on every
   call (a real model cannot be held inside a tool call on demand); once its
   `ActionEvent` is logged and no observation is, a message is appended with
@@ -819,20 +902,21 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$TC/events/count" --query kind=ObservationEvent --check . eq 0
   control-agent-server api POST "/api/conversations/$TC/events" \
     --json '{"content":[{"type":"text","text":"QA_F06_DURING_TOOL"}],"run":false}' --expect 200 --expect-max-ms 3000 --timeout 60 \
-    --save F06.send-during-tool-call/post  # bug: status eq 200 && elapsed_ms ge 15000
-  control-agent-server api GET "/api/conversations/$TC/events/count" --query body=QA_F06_DURING_TOOL --check . eq 1
+    --save F06.send-during-tool-call/post
+  control-agent-server api GET "/api/conversations/$TC/events/count" --query body=QA_F06_DURING_TOOL --check . eq 0
   control-agent-server api GET "/api/conversations/$TC/events/count" --query kind=ObservationEvent --check . eq 0
   control-agent-server api POST "/api/conversations/$TC/interrupt" --expect 200
   control-agent-server conversation wait "$TC" --until paused --timeout 60
+  control-agent-server api GET "/api/conversations/$TC/events/count" --query body=QA_F06_DURING_TOOL --check . eq 1 --until-ok 15 \
+    --save F06.send-during-tool-call/saved-after-step
   ```
-  Expected: the POST answers within 3 s and the message is in the log
-  while the command still runs (no observation yet); the agent sees it at
-  its next step. Today the POST waits for the state lock, which the run
-  loop holds for the whole tool call, so it answers 200 only when
-  `sleep 40` ends, up to 40 s later and at least 15 s even on a loaded
-  machine that is slow to send it (#6729; the same lock makes `/pause`
-  wait, F05). The message is then saved. A user's correction to a busy
-  agent waits as long as the running command.
+  Expected: the POST answers within 3 s while the command still runs (no
+  observation yet). The message is not in the log yet: the run loop holds
+  the conversation's state lock for the whole step, so the message waits in
+  an in-memory inbox and is saved once, in arrival order, when the step
+  ends (after its observations, before the next model call) or when the run
+  stops, here on the interrupt. A `/pause` sent at that point also answers
+  at once and takes effect when the step ends (`F05.pause-tool-step`).
 
 ## Gotchas
 
@@ -853,12 +937,17 @@ Preconditions:
 - `page_id` is inclusive and an unknown `page_id` silently restarts from the
   first event (the newest for `TIMESTAMP_DESC`), so a stale cursor looks like
   a fresh first page.
-- Timestamps are naive server-local ISO strings compared as strings. Recipes
-  run the server with `TZ=UTC`; a value with an offset is converted to server
-  time first. Search is in log order, which is timestamp order: a `stats`
+- Timestamps are ISO strings in UTC with `+00:00`, compared as strings with
+  the filter value converted to UTC. A filter value without an offset is
+  server local time, not UTC: send the offset (`Z` or `+00:00`) to mean UTC.
+  Recipes run the server with `TZ=Asia/Kolkata` so the two differ. Search is in log order, which is timestamp order: a `stats`
   update appended after an action and its observation is stamped when it
   is appended, so a `timestamp__gte` or `resend_mode=since` cut taken at
   that observation's timestamp keeps it (`F06.search-timestamp-order`).
+- Agent Canvas reads a timestamp without an offset as UTC, so its chat times
+  are right only with an Agent Server that sends the `+00:00` offset; Canvas
+  users get that once Canvas pins an Agent Server release that has it
+  (follow-up: OpenHands/OpenHands#19833, #19543).
 - Each conversation's event bus takes at most 50 subscribers, internal ones
   (webhooks, auto-title) included; one more socket closes with 1013
   `Too many connections for this conversation`, which the SDK treats as
