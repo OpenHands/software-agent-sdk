@@ -16,6 +16,7 @@ from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.impl.remote_conversation import RemoteConversation
 from openhands.sdk.conversation.persistence_const import BASE_STATE
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
+from openhands.sdk.io import LocalFileStore
 from openhands.sdk.llm import LLM
 from openhands.sdk.secret import LookupSecret, SecretSource, StaticSecret
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
@@ -906,13 +907,16 @@ def test_context_secrets_filled_in_on_a_load_under_the_right_key_are_saved(
 def test_secret_passed_on_a_resume_is_saved_when_the_state_holds_a_token_of_another_system(  # noqa: E501
     tmp_path, agent_with_key, reopen, saved
 ):
-    """One value the key reads means the key is right: a token of another
-    system in a field that is never encrypted must not stop later saves."""
-    token = FERNET_TOKEN_PREFIX + "-a-token-of-another-system"
+    """One value the key reads means the key is right: a real Fernet token of
+    another system, in a field that is never encrypted, must not stop later
+    saves."""
+    token = Cipher("the-key-of-another-system").encrypt(SecretStr("their-value"))
+    assert token is not None
     foreign = LookupSecret(url=URL, headers={"X-Tenant": token})
     conversation_id = saved(
         "right-key", agent=agent_with_key, secrets={"FOREIGN": foreign}
     )
+    assert token in _saved_state_file(tmp_path).read_text()
 
     reopen("right-key", conversation_id, secrets={"LATER": "later-value"}).close()
 
@@ -1032,6 +1036,77 @@ def test_undecrypted_copy_passed_for_a_state_without_encrypted_values_is_not_sav
     assert restored.state.secret_registry.secret_sources == {"S": static, "L": lookup}
 
 
+def test_undecrypted_copy_is_not_saved_with_a_secret_passed_next_to_it(
+    tmp_path, agent_without_key, reopen, saved
+):
+    """The save of a secret passed in the same call must not write the copy
+    that is kept in memory: both are usable, one is on disk."""
+    conversation_id = saved("right-key", agent_without_key)
+    copy = _read_back_under("another-key", StaticSecret(value=SecretStr("v")))
+
+    opened = reopen(
+        "another-key",
+        conversation_id,
+        secrets={"COPY": copy, "PLAIN": LookupSecret(url=URL)},
+    )
+    in_session = set(opened.state.secret_registry.secret_sources)
+    opened.close()
+
+    assert in_session == {"COPY", "PLAIN"}
+    assert _persisted_secret_names(str(tmp_path)) == {"PLAIN"}
+
+
+def test_lookup_kept_in_memory_for_a_state_without_encrypted_values_is_reported(
+    tmp_path, agent_without_key, reopen, saved, caplog
+):
+    """A lookup with a token of another system, kept in memory because the
+    saved state cannot show that the key is right, is usable, is reported as
+    unsaved, and is named in a warning that does not carry the token."""
+    token = FERNET_TOKEN_PREFIX + "-a-token-of-another-system"
+    source = LookupSecret(url=URL, headers={"X-Auth-Token": token})
+    conversation_id = saved("right-key", agent_without_key)
+    base_state = _saved_state_file(tmp_path)
+    before = base_state.read_bytes()
+
+    with caplog.at_level(logging.WARNING):
+        opened = reopen("right-key", conversation_id, secrets={"FOREIGN": source})
+
+    assert opened.state.secret_registry.secret_sources["FOREIGN"] == source
+    assert opened.holds_unsaved_secrets is True
+    _assert_not_written(base_state, before)
+    assert any(
+        record.levelno == logging.WARNING and "FOREIGN" in record.getMessage()
+        for record in caplog.records
+    )
+    assert token not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "look_alike",
+    [FERNET_TOKEN_PREFIX + "B", FERNET_TOKEN_PREFIX + "A" * 94],
+    ids=["bad-padding", "long-but-not-whole-blocks"],
+)
+def test_string_that_cannot_be_a_token_is_not_an_encrypted_value(
+    tmp_path, agent_without_key, reopen, caplog, look_alike
+):
+    """A value that starts like cipher text but cannot be decoded as a token,
+    or does not have a token's length, is the caller's own: the load does not
+    fail on it, and the secret passed on the next resume is saved."""
+    created = reopen("right-key", agent=agent_without_key)
+    created.state.tags = {"note": look_alike}
+    conversation_id = created.id
+    created.close()
+    assert look_alike in _saved_state_file(tmp_path).read_text()
+
+    with caplog.at_level(logging.WARNING):
+        reopen(
+            "right-key", conversation_id, secrets={"NEW": LookupSecret(url=URL)}
+        ).close()
+
+    assert "NEW" in _persisted_secret_names(str(tmp_path))
+    assert not any("NEW" in record.getMessage() for record in caplog.records)
+
+
 def test_lookup_with_a_token_of_another_system_is_saved_when_the_state_shows_the_key(
     tmp_path, agent_with_key, reopen, saved
 ):
@@ -1130,6 +1205,101 @@ def test_secret_added_after_a_load_that_cannot_decrypt_leaves_the_saved_state_al
     assert _agent_key(restored) == "agent-key"
     registry = restored.state.secret_registry
     assert registry.get_secrets_as_env_vars("$SAVED") == {"SAVED": "saved-value"}
+
+
+def test_secret_added_to_a_state_whose_only_token_is_one_of_another_system(
+    tmp_path, agent_without_key, reopen, saved
+):
+    """A stated limit. A real token of another system kept as a plain value,
+    in a state that holds nothing the cipher reads, counts as an encrypted
+    value under the right key too: a secret added then is kept in memory, and
+    the next save of the state writes it and ends that."""
+    foreign = Cipher("the-key-of-another-system").encrypt(SecretStr("payload"))
+    assert foreign is not None
+    lookup = LookupSecret(url=URL, headers={"X-Tenant": foreign})
+    conversation_id = saved("right-key", agent_without_key, {"OS": lookup})
+
+    resumed = reopen("right-key", conversation_id)
+    resumed.update_secrets({"POSTED": "posted-value"})
+
+    assert _persisted_secret_names(str(tmp_path)) == {"OS"}
+    assert resumed.holds_unsaved_secrets is True
+    resumed.set_confirmation_policy(AlwaysConfirm())
+    assert _persisted_secret_names(str(tmp_path)) == {"OS", "POSTED"}
+    resumed.close()
+    reopen("right-key", conversation_id, secrets={"NEXT": "next-value"}).close()
+    assert "NEXT" in _persisted_secret_names(str(tmp_path))
+
+
+def test_secret_written_by_a_retried_save_is_not_reported_as_unsaved(
+    tmp_path, agent_with_key, reopen, saved, monkeypatch
+):
+    """A state change whose write failed stays pending, and the block that
+    registers a secret retries it on exit. The file then holds the secret, so
+    it is not reported as held in memory only."""
+    conversation_id = saved("right-key", agent_with_key, {"OLD": "old"})
+    resumed = reopen("another-key", conversation_id)
+    write = LocalFileStore.write
+    failures = [OSError(28, "No space left on device")]
+
+    def fail_once(self, path, contents):
+        if path.endswith(BASE_STATE) and failures:
+            raise failures.pop()
+        return write(self, path, contents)
+
+    monkeypatch.setattr(LocalFileStore, "write", fail_once)
+    with pytest.raises(OSError):
+        resumed.set_confirmation_policy(AlwaysConfirm())
+
+    resumed.update_secrets({"POSTED": "posted-value"})
+
+    assert "POSTED" in _persisted_secret_names(str(tmp_path))
+    assert resumed.holds_unsaved_secrets is False
+
+
+def test_secret_kept_in_memory_stays_unsaved_when_the_next_save_fails(
+    tmp_path, agent_with_key, reopen, saved, monkeypatch
+):
+    """Only a write that succeeded ends the protection: after a save that
+    failed the file still holds what the load could not read, and the next
+    secret is kept in memory as well."""
+    conversation_id = saved("right-key", agent_with_key)
+    base_state = _saved_state_file(tmp_path)
+    before = base_state.read_bytes()
+    opened = reopen("another-key", conversation_id)
+    opened.update_secrets({"LATER": "later-value"})
+
+    def refuse(self, path, contents):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(LocalFileStore, "write", refuse)
+        with pytest.raises(OSError):
+            opened.state.tags = {"note": "x"}
+
+    assert opened.holds_unsaved_secrets is True
+    opened.update_secrets({"MORE": "more-value"})
+    _assert_not_written(base_state, before)
+
+
+def test_undecrypted_copy_is_not_saved_when_the_state_only_holds_a_look_alike(
+    tmp_path, agent_without_key, reopen
+):
+    """A plain value that only starts like cipher text does not show that the
+    key is right either: the copy read under another key stays in memory."""
+    created = reopen("right-key", agent=agent_without_key)
+    created.state.tags = {"note": FERNET_TOKEN_PREFIX + "tenant"}
+    conversation_id = created.id
+    created.close()
+    base_state = _saved_state_file(tmp_path)
+    before = base_state.read_bytes()
+    copy = _read_back_under("another-key", StaticSecret(value=SecretStr("v")))
+
+    opened = reopen("another-key", conversation_id, secrets={"COPY": copy})
+
+    assert "COPY" in opened.state.secret_registry.secret_sources
+    assert opened.holds_unsaved_secrets is True
+    _assert_not_written(base_state, before)
 
 
 def test_secret_added_after_the_state_was_saved_anyway_is_saved(
