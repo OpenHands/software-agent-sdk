@@ -608,6 +608,22 @@ def _stored_metadata_signature(stored: StoredConversation) -> int:
     return hash(json.dumps(metadata, sort_keys=True, default=str))
 
 
+def _write_unloaded_meta(meta_file: Path, metadata: dict[str, Any]) -> None:
+    """Write the record of a conversation this server has not loaded.
+
+    Keys of the file that the record lacks are another server version's, such
+    as an older server's start-time secrets. They stay until a load takes them
+    over.
+    """
+    try:
+        on_disk = json.loads(meta_file.read_text())
+    except (OSError, ValueError):
+        on_disk = None
+    if isinstance(on_disk, dict):
+        metadata = {**on_disk, **metadata}
+    atomic_write_text(meta_file, json.dumps(metadata))
+
+
 def _read_execution_status_sync(
     base_state_path: str,
 ) -> ConversationExecutionStatus | None:
@@ -2336,11 +2352,17 @@ class ConversationService:
             if live_service is not None:
                 live_service.stored = record.stored
 
-            metadata = record.stored.model_dump_json(
-                context=cipher_context(self._cipher_for(conversation_id))
-            )
+            context = cipher_context(self._cipher_for(conversation_id))
             meta_file = self.conversations_dir / conversation_id.hex / "meta.json"
-            await asyncio.to_thread(atomic_write_text, meta_file, metadata)
+            if live_service is None:
+                await asyncio.to_thread(
+                    _write_unloaded_meta,
+                    meta_file,
+                    record.stored.model_dump(mode="json", context=context),
+                )
+            else:
+                metadata = record.stored.model_dump_json(context=context)
+                await asyncio.to_thread(atomic_write_text, meta_file, metadata)
 
             if archived and live_service is not None:
                 await live_service.close()

@@ -62,6 +62,7 @@ Routes: `POST /api/conversations/{conversation_id}/events/respond_to_confirmatio
 - `F08.fork-after-restart`: a fork made after a server restart has the source's current confirmation policy, security analyzer and secrets (runtime changes included) in its own `base_state.json`, and its commands get the current secret value.
 - `F08.child-inherits-current`: a child started with `POST .../children` has the parent's current confirmation policy, security analyzer and secrets (runtime changes included), its commands get the current secret value, and its `meta.json` has none of them.
 - `F08.reload-after-pause`: a policy and an analyzer set at runtime are still in force after `POST /api/conversations/prepare-for-sandbox-pause` unloads the conversation and the next request loads it again.
+- `F08.reload-after-unload`: a policy, an analyzer and a secret set at runtime are still in force after `POST /api/conversations/unload` closes the conversation, and again after it is archived and unarchived.
 - `F08.upgrade-from-release`: conversations created and never run by the last release that kept start-time secrets in `meta.json` keep their start-time secret, policy and analyzer after the same state is restarted on this checkout.
 
 ## How to get to it (agent POV)
@@ -1229,6 +1230,39 @@ KID=$(control-agent-server api POST /api/conversations \
   ```
   The reloaded conversation still has `AlwaysConfirm` and
   `PatternSecurityAnalyzer`.
+- **Runtime values after an unload, and after archive and unarchive (`F08.reload-after-unload`).**
+  Two more ways a loaded conversation leaves memory without a restart:
+  `POST /api/conversations/unload` closes every loaded conversation, and
+  archiving closes the one it archives.
+  ```sh
+  UL=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/knobs\"}, \"agent\": $OFFLINE_AGENT, \"autotitle\": false}" \
+    --expect 201 --check confirmation_policy.kind eq NeverConfirm --check security_analyzer eq null --field id)
+  control-agent-server api POST "/api/conversations/$UL/confirmation_policy" --json '{"policy": {"kind": "AlwaysConfirm"}}' --expect 200
+  control-agent-server api POST "/api/conversations/$UL/security_analyzer" --json '{"security_analyzer": {"kind": "PatternSecurityAnalyzer"}}' --expect 200
+  control-agent-server api POST "/api/conversations/$UL/secrets" --json '{"secrets": {"QA_F08_UNL": "qa-f08-unl-value"}}' --expect 200
+  control-agent-server state ls --conversation "$UL" owner_lease.json --expect-count 1
+  control-agent-server api POST /api/conversations/unload --json '{}' --expect 200 --check unloaded ge 1
+  control-agent-server state ls --conversation "$UL" owner_lease.json --expect-count 0
+  control-agent-server api GET "/api/conversations/$UL/events/count" --expect 200
+  control-agent-server state ls --conversation "$UL" owner_lease.json --expect-count 1
+  control-agent-server api GET "/api/conversations/$UL" --check confirmation_policy.kind eq AlwaysConfirm \
+    --check security_analyzer.kind eq PatternSecurityAnalyzer --check secret_registry.secret_sources.QA_F08_UNL.kind eq StaticSecret \
+    --save F08.reload-after-unload/after-unload
+  control-agent-server api POST "/api/conversations/$UL/archive" --expect 200 --check archived_at ne null
+  control-agent-server state ls --conversation "$UL" owner_lease.json --expect-count 0
+  control-agent-server api POST "/api/conversations/$UL/unarchive" --expect 200 --check archived_at eq null
+  control-agent-server api GET "/api/conversations/$UL/events/count" --expect 200
+  control-agent-server api GET "/api/conversations/$UL" --check confirmation_policy.kind eq AlwaysConfirm \
+    --check security_analyzer.kind eq PatternSecurityAnalyzer --check secret_registry.secret_sources.QA_F08_UNL.kind eq StaticSecret \
+    --save F08.reload-after-unload/after-unarchive
+  control-agent-server state cat base_state.json --conversation "$UL" --max-chars 200 \
+    --check confirmation_policy.kind eq AlwaysConfirm --check security_analyzer.kind eq PatternSecurityAnalyzer \
+    --check secret_registry.secret_sources.QA_F08_UNL.value matches '^gAAAAA' --not-contains qa-f08-unl-value
+  ```
+  After each reload the conversation still has `AlwaysConfirm`,
+  `PatternSecurityAnalyzer` and the secret, which `base_state.json` holds
+  encrypted.
 - **Upgrade from an older release (`F08.upgrade-from-release`).** A second
   run starts on the newest release tag that still keeps start-time secrets
   in `meta.json` (its `models.py` has no `StoredConversationConfig`); until a
@@ -1317,7 +1351,8 @@ KID=$(control-agent-server api POST /api/conversations \
   same (`F08.secrets-no-cipher`). The loaded conversation is then the only
   place that has the values, so such a server does not evict an idle
   conversation that holds secrets or an analyzer with a key of its own; a
-  sandbox pause loses them as a restart does. `launch` sets both keys; only `launch --no-auth --no-secret-key`
+  sandbox pause, `POST /api/conversations/unload` and archiving a loaded
+  conversation lose them as a restart does. `launch` sets both keys; only `launch --no-auth --no-secret-key`
   gives a run without a cipher.
 - A `LookupSecret` is fetched with `httpx` from inside the server process,
   so its URL must be reachable from the server, not from the client. A
@@ -1343,18 +1378,21 @@ KID=$(control-agent-server api POST /api/conversations \
 - The confirmation policy, the security analyzer and the secrets live only
   in `base_state.json`: the start body seeds them, the runtime routes write
   them before answering, and `meta.json` never holds them
-  (`F08.state-on-disk`). A reload (restart, idle eviction, sandbox pause)
+  (`F08.state-on-disk`). A reload (restart, idle eviction, sandbox pause,
+  unload, archive then unarchive)
   therefore keeps the current values (`F08.policy-restart`,
   `F08.analyzer-restart`, `F08.analyzer-clear-restart`,
   `F08.secrets-restart`, `F08.secrets-unsaved-restart`,
-  `F08.secrets-override-restart`, `F08.reload-after-pause`), and a fork or
+  `F08.secrets-override-restart`, `F08.reload-after-pause`,
+  `F08.reload-after-unload`), and a fork or
   a child starts from them (`F08.fork-after-restart`,
   `F08.child-inherits-current`).
 - A server from before this layout kept start-time secrets in `meta.json`
   and could leave them out of `base_state.json`. The first load by a newer
   server takes over the names `base_state.json` lacks, or none when it
   cannot decrypt what the two files hold, and then drops the key
-  (`F08.upgrade-from-release`). Going back to such an older server is
+  (`F08.upgrade-from-release`). An archive or unarchive before that first
+  load leaves the key where it is. Going back to such an older server is
   not symmetric: it re-applies its own defaults on load, so the policy
   becomes `NeverConfirm` and the analyzer is cleared.
 - Unknown conversations answer 404 `{"detail": "Not Found"}` on the

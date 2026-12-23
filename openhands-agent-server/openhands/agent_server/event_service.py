@@ -429,7 +429,7 @@ class EventService:
 
         Older servers kept them there and could leave them out of
         base_state.json. ``start`` takes over the names base_state.json lacks;
-        the next write of meta.json drops the key.
+        the loaded conversation's next write of meta.json drops the key.
         """
         try:
             entries = _LegacyMetaSecrets.model_validate_json(

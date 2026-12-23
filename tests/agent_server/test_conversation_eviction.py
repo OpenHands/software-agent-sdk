@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from uuid import UUID
 
 import pytest
 from pydantic import SecretStr
@@ -321,10 +322,30 @@ async def test_eviction_preserves_reassigned_stored_metadata(tmp_path):
         assert rehydrated.stored.title == "new-title"
 
 
+async def _evict(service: ConversationService, conversation_id: UUID) -> None:
+    assert service._event_services is not None
+    event_service = service._event_services[conversation_id]
+    event_service._last_active_monotonic = time.monotonic() - 10_000
+    await service._evict_idle_conversations(1800)
+
+
+async def _unload(service: ConversationService, conversation_id: UUID) -> None:
+    assert await service.unload_conversations(5) == (1, 0)
+
+
+async def _archive_then_unarchive(
+    service: ConversationService, conversation_id: UUID
+) -> None:
+    await service.set_conversation_archived(conversation_id, archived=True)
+    await service.set_conversation_archived(conversation_id, archived=False)
+
+
 @pytest.mark.asyncio
-async def test_eviction_keeps_runtime_policy_analyzer_and_secrets(tmp_path):
-    """What a client set after creation is still in force once the idle
-    conversation is evicted and loaded again (#4810)."""
+@pytest.mark.parametrize("leave_memory", [_evict, _unload, _archive_then_unarchive])
+async def test_reload_keeps_runtime_policy_analyzer_and_secrets(tmp_path, leave_memory):
+    """What a client set after creation is still in force once the
+    conversation has left memory (idle eviction, an explicit unload, or
+    archive and unarchive) and is loaded again (#4810)."""
     conversations_dir = tmp_path / "conversations"
     request = _make_request(tmp_path / "workspace").model_copy(
         update={"secrets": {"TOKEN": StaticSecret(value=SecretStr("start-value"))}}
@@ -340,10 +361,11 @@ async def test_eviction_keeps_runtime_policy_analyzer_and_secrets(tmp_path):
         event_service = service._event_services[info.id]
         await event_service.set_confirmation_policy(AlwaysConfirm())
         await event_service.set_security_analyzer(LLMSecurityAnalyzer())
-        await event_service.update_secrets({"TOKEN": "runtime-value"})
+        await event_service.update_secrets(
+            {"TOKEN": "runtime-value", "ADDED": "added-value"}
+        )
 
-        event_service._last_active_monotonic = time.monotonic() - 10_000
-        await service._evict_idle_conversations(1800)
+        await leave_memory(service, info.id)
         assert info.id not in service._event_services
 
         rehydrated = await service.get_event_service(info.id)
@@ -351,8 +373,9 @@ async def test_eviction_keeps_runtime_policy_analyzer_and_secrets(tmp_path):
         state = await rehydrated.get_state()
         assert isinstance(state.confirmation_policy, AlwaysConfirm)
         assert isinstance(state.security_analyzer, LLMSecurityAnalyzer)
-        token = state.secret_registry.secret_sources["TOKEN"]
-        assert token.get_value() == "runtime-value"
+        sources = state.secret_registry.secret_sources
+        assert sources["TOKEN"].get_value() == "runtime-value"
+        assert sources["ADDED"].get_value() == "added-value"
 
 
 @pytest.mark.asyncio
