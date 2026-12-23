@@ -404,6 +404,25 @@ async def test_skipping_the_coordinators_card_skips_the_members_question(
 
 
 @pytest.mark.asyncio
+async def test_closing_the_coordinators_card_leaves_the_members_question_open(
+    client, service, tmp_path
+):
+    _, cat, worker = await _project(client, service, tmp_path)
+    asked_id, passed_id = await _ask_through(service, cat, worker)
+    closed = UserInputAnswerEvent(
+        request_id=passed_id, answer=UserInputAnswer(action="cancel")
+    )
+    await _record(service, cat, closed)
+    await _passed_on(service, cat, worker)  # waits, then finds nothing passed
+
+    assert await _answers(service, worker) == []
+    member = await service.get_event_service(worker)
+    assert member is not None
+    pending = member.pending_user_input()
+    assert pending is not None and pending.request_id == asked_id
+
+
+@pytest.mark.asyncio
 async def test_a_tap_on_the_coordinators_card_answers_the_member(
     client, service, tmp_path
 ):

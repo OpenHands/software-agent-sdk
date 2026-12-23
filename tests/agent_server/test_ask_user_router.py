@@ -202,8 +202,13 @@ async def test_answers_to_no_pending_question_are_refused(client, service, tmp_p
         f"/api/conversations/{cid}/user_input/{ask_id}/answer",
         json={"action": "accept"},
     )
+    a_list = await client.post(
+        f"/api/conversations/{cid}/user_input/{ask_id}/answer",
+        json={"action": "accept", "content": {"choice": ["Flag"]}},
+    )
 
     assert [wrong_question.status_code, wrong_option.status_code] == [400, 400]
+    assert a_list.status_code == 400
     assert nothing.status_code == 400
     assert not [
         e for e in await _events(service, cid) if isinstance(e, UserInputAnswerEvent)

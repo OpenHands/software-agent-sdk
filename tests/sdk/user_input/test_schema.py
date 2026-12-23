@@ -78,6 +78,10 @@ def test_ask_user_answers():
         UserInputAnswer(action="accept", content={"choice": "Mongo"}).check(
             ASK_USER.request
         )
+    with pytest.raises(ValueError, match="not one of the options"):
+        UserInputAnswer(action="accept", content={"choice": ["SQLite"]}).check(
+            ASK_USER.request
+        )
 
 
 def test_empty_accept_is_refused_and_decline_means_skip():

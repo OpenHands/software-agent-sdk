@@ -197,7 +197,7 @@ class ChoiceInput(_Input):
         return self
 
     def check(self, value: object) -> None:
-        if value not in {o.const for o in self.options}:
+        if not isinstance(value, str) or value not in {o.const for o in self.options}:
             raise ValueError("is not one of the options")
 
 

@@ -276,6 +276,10 @@ class TurnTracker:
     def observe(self, event: Event) -> list[TurnSignal]:
         """What ``event`` means for the current turn."""
         if isinstance(event, UserInputAnswerEvent):
+            if event.answer.action == "cancel":
+                # Closed without an answer: nothing to pass on, so a member's
+                # question behind the card stays open for the user.
+                return []
             content = event.answer.content or {}
             picked, words = content.get(ASK_USER_CHOICE), content.get(ASK_USER_WORDS)
             return [
@@ -283,7 +287,7 @@ class TurnTracker:
                     event.id,
                     picked if isinstance(picked, str) else None,
                     words if isinstance(words, str) else None,
-                    declined=event.answer.action != "accept",
+                    declined=event.answer.action == "decline",
                 )
             ]
         if isinstance(event, MessageEvent):
