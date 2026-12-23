@@ -2187,10 +2187,11 @@ class EventService:
             return
 
         def _snapshot_and_judge() -> GoalStep:
-            # Snapshot events under the conversation lock, then judge (an LLM
-            # call) with the lock released -- both on this worker thread.
+            # Snapshot the agent's condensed context (never the whole log)
+            # under the conversation lock, then judge (an LLM call) with the
+            # lock released -- both on this worker thread.
             with conversation._state:
-                events = list(conversation._state.events)
+                events = list(conversation._state.view.events)
             with bind_capture(conversation):
                 return controller.on_run_finished(events)
 
