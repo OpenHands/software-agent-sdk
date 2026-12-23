@@ -283,7 +283,8 @@ class TaskManager:
             if factory.definition.max_iteration_per_run
             else self.parent_conversation.max_iteration_per_run
         )
-        # Sub-agent budget: definition value, else inherit the parent's.
+        # Sub-agent budget: definition value, else inherit the parent's. Either
+        # way its cost also counts against the parent's budget while it runs.
         effective_max_budget = (
             factory.definition.max_budget_per_run
             or self.parent_conversation.max_budget_per_run
@@ -431,6 +432,8 @@ class TaskManager:
         if hasattr(parent, "_visualizer") and parent._visualizer is not None:
             parent_name = getattr(parent._visualizer, "_name", None)
 
+        usage_id = self._usage_id(task)
+        parent._attach_delegate(usage_id, task.conversation)
         try:
             task.conversation.send_message(prompt, sender=parent_name)
             rejected = self._run_until_finished(task.id, task.conversation)
@@ -457,6 +460,7 @@ class TaskManager:
             logger.warning(f"Task {task.id} failed with error: {e}")
         finally:
             self._update_parent_metrics(parent, task)
+            parent._detach_delegate(usage_id)
             self._evict_task(task)
 
         return task
@@ -535,13 +539,18 @@ class TaskManager:
         else:
             conversation.set_confirmation_policy(confirmation_policy)
 
+    @staticmethod
+    def _usage_id(task: Task) -> str:
+        """Key of the task's metrics in the parent's stats."""
+        return f"task:{task.id}"
+
     def _update_parent_metrics(self, parent: LocalConversation, task: Task) -> None:
         """
         Sync sub-agent metrics into parent before eviction destroys the conversation.
         Replace (not merge) because sub-agent metrics are cumulative across resumes.
         """
         if task.conversation is not None:
-            parent.conversation_stats.usage_to_metrics[f"task:{task.id}"] = (
+            parent.conversation_stats.usage_to_metrics[self._usage_id(task)] = (
                 task.conversation.conversation_stats.get_combined_metrics()
             )
 
