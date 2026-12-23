@@ -6046,7 +6046,7 @@ class TestSetACPModel:
         )
         with pytest.raises(ValueError, match="'qa-nope'") as info:
             agent.set_acp_model("qa-nope")
-        assert "haiku, sonnet" in str(info.value)
+        assert "set_config_option(model)" in str(info.value)
         assert "no such model" in str(info.value)
         assert agent.llm.model != "qa-nope"
 
@@ -6061,7 +6061,7 @@ class TestSetACPModel:
         _agent_conn(agent).set_config_option.side_effect = ACPRequestError(
             code=-32603, message="Internal error"
         )
-        with pytest.raises(ValueError, match="not one of the session's models"):
+        with pytest.raises(ValueError, match="qa-nope/high"):
             agent.set_acp_model("qa-nope/high")
         with pytest.raises(ACPRequestError):
             agent.set_acp_model("sonnet/high")
@@ -6163,6 +6163,89 @@ class TestSetACPModel:
             agent.set_acp_model("some-model")
         # The sentinel LLM must not be mutated when the switch fails.
         assert agent.llm.model != "some-model"
+
+    def test_unlisted_model_internal_error_raises_value_error(self):
+        # claude-agent-acp 0.119.2 forwards an unlisted id to Claude Code and
+        # reports a refusal without a known errorCode as JSON-RPC -32603.
+        # That is still a client error: name the requested model and carry the
+        # adapter reason, keep the previous model, and allow a later listed
+        # switch on the same session.
+        secret = "sk-unlisted-model-secret"
+        agent = self._wire(
+            _make_agent(acp_model="sonnet"),
+            "claude-agent-acp",
+            via_config_option=True,
+        )
+        agent._available_models = [
+            ACPModelInfo(model_id="sonnet"),
+            ACPModelInfo(model_id="haiku"),
+        ]
+        agent._current_model_id = "sonnet"
+        agent.llm.model = "sonnet"
+        conn = _agent_conn(agent)
+        conn.set_config_option.side_effect = ACPRequestError(
+            -32603,
+            "Internal error",
+            {"message": f"Model 'qa-f09-nope' not found api_key='{secret}'"},
+        )
+        with pytest.raises(ValueError, match="qa-f09-nope") as exc_info:
+            agent.set_acp_model("qa-f09-nope")
+        detail = str(exc_info.value)
+        assert "set_config_option(model)" in detail
+        assert "Model 'qa-f09-nope' not found" in detail
+        assert secret not in detail
+        assert agent.acp_model == "sonnet"
+        assert agent.current_model_id == "sonnet"
+        assert agent.llm.model == "sonnet"
+
+        conn.set_config_option.side_effect = None
+        conn.set_config_option.return_value = None
+        agent.set_acp_model("haiku")
+        assert agent.current_model_id == "haiku"
+        assert agent.llm.model == "haiku"
+
+    def test_listed_model_internal_error_propagates(self):
+        # A -32603 for an id the session lists is a genuine server failure,
+        # not a rejected model id, and must still propagate as 5xx.
+        agent = self._wire(
+            _make_agent(acp_model="sonnet"),
+            "claude-agent-acp",
+            via_config_option=True,
+        )
+        agent._available_models = [
+            ACPModelInfo(model_id="sonnet"),
+            ACPModelInfo(model_id="haiku"),
+        ]
+        agent._current_model_id = "sonnet"
+        agent.llm.model = "sonnet"
+        _agent_conn(agent).set_config_option.side_effect = ACPRequestError(
+            -32603, "Internal error", {"message": "upstream 500"}
+        )
+        with pytest.raises(ACPRequestError):
+            agent.set_acp_model("haiku")
+        assert agent.acp_model == "sonnet"
+        assert agent.current_model_id == "sonnet"
+        assert agent.llm.model == "sonnet"
+
+    def test_empty_available_models_internal_error_propagates(self):
+        # Without a session model list there is no evidence the id was
+        # unlisted, so a -32603 stays a server failure.
+        agent = self._wire(
+            _make_agent(acp_model="sonnet"),
+            "claude-agent-acp",
+            via_config_option=True,
+        )
+        agent._available_models = []
+        agent._current_model_id = "sonnet"
+        agent.llm.model = "sonnet"
+        _agent_conn(agent).set_config_option.side_effect = ACPRequestError(
+            -32603, "Internal error"
+        )
+        with pytest.raises(ACPRequestError):
+            agent.set_acp_model("qa-f09-nope")
+        assert agent.acp_model == "sonnet"
+        assert agent.current_model_id == "sonnet"
+        assert agent.llm.model == "sonnet"
 
     def test_passes_timeout_to_run_async(self):
         # The protocol round-trip runs under the conversation state lock, so it

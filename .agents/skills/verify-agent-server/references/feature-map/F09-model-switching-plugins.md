@@ -54,7 +54,7 @@ Routes: `POST /api/conversations/{conversation_id}/switch_profile`,
 - `F09.acp-model-blank`: a blank or whitespace-only ACP model is refused before the first run, as it is on a live session, and the stored model is kept.
 - `F09.switch-llm-acp-refused`: `switch_llm` and `switch_profile` on an ACP conversation are refused, as `switch_acp_model` is on a regular one, and leave the ACP agent's placeholder LLM (`usage_id` `acp-managed`) alone.
 - `F09.acp-model-live`: on an ACP conversation with a live session, `switch_acp_model` switches the subprocess's model in place (same ACP session) and `current_model_id`, `acp_model` and `base_state.json` follow; a blank model is 400, a model the provider does not offer is refused and changes nothing, and the next turn runs on the switched model in the same session.
-- `F09.acp-model-live-unknown`: a live switch to a model id the provider does not offer (not in `available_models`) is a client error: 400 naming the model, the session's models and the adapter's reason, also when the adapter answers JSON-RPC -32603 `Internal error`; the model is kept.
+- `F09.acp-model-live-unknown`: a live switch to a model id the provider does not offer (not in `available_models`) is a client error (400, as for a blank model), not a 500.
 - `F09.acp-model-live-timeout`: a live switch whose `session/set_model` round-trip outlasts `acp_prompt_timeout` is 504 with `detail` `Internal Server Error` and leaves the model unchanged.
 - `F09.reasoning-effort-native`: on a regular conversation whose model has configurable effort (DeepSeek), `GET` reports `current_effort` (the LLM's `reasoning_effort`, `high` by default) and `available_efforts` `none`, `low`, `medium`, `high`, `xhigh`; `switch_reasoning_effort` to one of them answers 200 and changes only the effort of the installed LLM (same model and `usage_id`; `GET`, `agent.llm.reasoning_effort` and `base_state.json` follow), never the saved profile it came from, also after a `switch_profile`, and the next turn runs and finishes. Same promise: `S03.switch-reasoning-effort`.
 - `F09.reasoning-effort-request`: the next model request carries the switched level (`reasoning_effort` on an `openai/o4-mini` request), and after `{"effort": null}` it carries no effort at all.
@@ -590,22 +590,24 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$LID" --quiet --check supports_runtime_model_switch eq true \
     --check available_models contains '"model_id": "sonnet"' --check available_models not-contains qa-f09-nope
   control-agent-server api POST "/api/conversations/$LID/switch_acp_model" --json '{"model": "qa-f09-nope"}' --expect 400 \
-    --check detail contains "rejected model 'qa-f09-nope'" --check detail contains 'not one of the session' \
-    --save F09.acp-model-live-unknown/switch
+    --check detail contains 'qa-f09-nope' --save F09.acp-model-live-unknown/switch
   control-agent-server api GET "/api/conversations/$LID" --quiet --check current_model_id eq haiku --check agent.acp_model eq haiku
   ```
-  The switch answers 400: claude-agent-acp passes an id it does not list
-  to Claude Code, and when Claude Code refuses it without a known error
-  code the adapter answers JSON-RPC -32603 `Internal error`; because the id
-  is not in the session's `available_models`, `ACPAgent.set_acp_model`
-  treats that as a refusal of the caller's choice (`ValueError`, 400), and
-  the `detail` reads `ACP server rejected model 'qa-f09-nope', which is not
-  one of the session's models (default, fable, haiku, opus, sonnet): [-32603]
-  Internal error: ...` with Claude Code's reason. The model stays `haiku`.
-  A -32603 for a listed model stays a server-side failure (5xx), and any
-  other JSON-RPC error from the adapter (such as -32602 `Invalid params`) is
-  a 400 whose `detail` names the model (`ACP server rejected
-  set_config_option(model)(model=...): ...`).
+  A client error, as `ACPAgent.set_acp_model` documents ("the ACP server
+  rejects the model-switch call (e.g. ... an invalid model id)" is a
+  `ValueError`, which the route turns into 400) and as a blank model is.
+  claude-agent-acp 0.119.2 forwards an unlisted id to Claude Code and, when
+  that refusal has no known errorCode, answers JSON-RPC -32603
+  `Internal error`. Because `qa-f09-nope` is absent from this session's
+  non-empty `available_models`, `set_acp_model` maps that refusal to the
+  same 400 `ValueError` path, and the `detail` names the requested model
+  and carries the adapter's reason. The model stays `haiku`. A later
+  switch to a listed model still answers 200, as `F09.acp-model-live`
+  checks. A -32603 for an id the session lists, or on a session that lists
+  no models, is still re-raised as a server-side failure (500). Any other
+  JSON-RPC error from the adapter (such as -32602 `Invalid params`) is a
+  400 whose `detail` names the model (`ACP server rejected
+  set_config_option(model)(model='qa-f09-nope'): ...`).
 - **Live switch that times out (`F09.acp-model-live-timeout`).** The same
   translated provider, on a conversation created with
   `acp_prompt_timeout: 0.001`: the server's own timer is what is under test.

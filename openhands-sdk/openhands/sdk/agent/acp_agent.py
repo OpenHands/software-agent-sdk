@@ -2564,10 +2564,6 @@ class ACPAgent(AgentBase):
         """
         return list(self._available_models or [])
 
-    def _listed_model_ids(self) -> set[str]:
-        """The model ids the live session advertised (empty when unknown)."""
-        return {m.model_id for m in self._available_models or []}
-
     @property
     def supports_runtime_model_switch(self) -> bool:
         """Whether a live, mid-conversation model switch will be attempted.
@@ -2609,6 +2605,24 @@ class ACPAgent(AgentBase):
             and self._session_id is not None
             and self._executor is not None
         )
+
+    def _requested_acp_model_is_unlisted(self, model: str) -> bool:
+        """Whether ``model`` is absent from a non-empty session model list.
+
+        An empty list means the session did not advertise models, so a later
+        ``-32603`` cannot be classified as an unlisted-id refusal. Matching
+        uses ``ACPModelInfo.model_id``, the value clients pass back to switch.
+        Config-option sessions may receive a legacy ``<model>/<effort>`` id;
+        the base id is what ``_apply_acp_model`` sends.
+        """
+        listed = {info.model_id for info in self.available_models}
+        if not listed or model in listed:
+            return False
+        if self._model_via_config_option:
+            base_model, _effort = _split_effort_suffix(self._agent_name, model)
+            if base_model in listed:
+                return False
+        return True
 
     def _require_executor(self) -> Any:
         """Return the live executor, or raise if teardown already started.
@@ -5184,22 +5198,17 @@ class ACPAgent(AgentBase):
         except ACPRequestError as e:
             # Server-internal failures (JSON-RPC -32603) are not the caller's
             # fault, and the prompt path already treats them as retriable. Let
-            # them propagate (-> 5xx) instead of mislabeling them as a 400 --
-            # unless the caller asked for a model the session does not list.
-            # claude-agent-acp passes such an id on to Claude Code and answers
-            # -32603 whenever Claude Code refuses it without a known error
-            # code, so for an unlisted id the -32603 is the refusal of the
-            # caller's choice, not a server fault.
-            if e.code in _RETRIABLE_SERVER_ERROR_CODES:
-                listed = self._listed_model_ids()
-                base_model, _ = _split_effort_suffix(self._agent_name, model)
-                if not listed or base_model in listed:
-                    raise
-                raise ValueError(
-                    f"ACP server rejected model {model!r}, which is not one of "
-                    f"the session's models ({', '.join(sorted(listed))}): "
-                    f"{_acp_error_detail(e)}"
-                ) from e
+            # them propagate (-> 5xx) instead of mislabeling them as a 400.
+            # claude-agent-acp 0.119.2 is the exception: it forwards an unlisted
+            # id to Claude Code and, when that refusal has no known errorCode,
+            # answers -32603. If this session listed models and the requested
+            # id is not among them, treat the refusal as a client error.
+            unlisted_refusal = (
+                e.code in _RETRIABLE_SERVER_ERROR_CODES
+                and self._requested_acp_model_is_unlisted(model)
+            )
+            if e.code in _RETRIABLE_SERVER_ERROR_CODES and not unlisted_refusal:
+                raise
             # acp.exceptions.RequestError derives from Exception (not
             # RuntimeError); surface a true client/protocol rejection (invalid
             # model id, or method-not-found on a mis-detected server) as a
@@ -5212,8 +5221,12 @@ class ACPAgent(AgentBase):
                 if self._model_via_config_option
                 else "set_session_model"
             )
+            # -32603's ``str(e)`` is only "Internal error"; keep the adapter's
+            # code/data and redact secrets. Other codes keep ``str(e)`` so
+            # existing ValueError messages stay unchanged.
+            reason = _acp_error_detail(e) if unlisted_refusal else str(e)
             raise ValueError(
-                f"ACP server rejected {method}(model={model!r}): {e}"
+                f"ACP server rejected {method}(model={model!r}): {reason}"
             ) from e
         # Reflect the live model on the sentinel LLM + metrics so cost/token
         # accounting and serialized state show the model actually in use
