@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from openhands.sdk.conversation.goal.controller import GoalAsked
     from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+    from openhands.sdk.event import Event
 
 
 @dataclass(frozen=True)
@@ -39,10 +40,13 @@ type _StopReason = Literal["finished", "stuck", "iteration_limit"]
 
 @dataclass(frozen=True)
 class GoalContext:
+    """Inspect one settled attempt, excluding its prompt and earlier history."""
+
     conversation: LocalConversation
     stop_reason: _StopReason
     round: int
     remaining_followups: int
+    attempt_events: tuple[Event, ...] = ()
 
 
 @dataclass(frozen=True)

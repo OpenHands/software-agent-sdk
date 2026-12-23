@@ -441,6 +441,7 @@ class LocalConversation(BaseConversation):
         # when called (see _start_running).
         self._pause_requests = 0
         self._navigation_count = 0
+        self._submitted_messages = 0
         self._step_holds_state_lock = False
         # Messages sent while a step holds the state lock, saved when it ends.
         self._inbox: list[tuple[Message, str | None]] = []
@@ -2781,6 +2782,8 @@ class LocalConversation(BaseConversation):
                 extended_content=extended_content,
                 sender=sender,
             )
+            # Internal retry nudges can also have source="user".
+            self._submitted_messages += 1
             self._on_event(user_msg_event)
 
     def react(

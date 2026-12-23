@@ -28,10 +28,7 @@ from openhands.sdk.conversation.goal.policy import (
 )
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.impl.remote_conversation import RemoteConversation
-from openhands.sdk.conversation.state import (
-    ConversationExecutionStatus as Execution,
-    ConversationState,
-)
+from openhands.sdk.conversation.state import ConversationExecutionStatus as Execution
 from openhands.sdk.conversation.types import GOAL_LOOP_SENDER
 from openhands.sdk.event import (
     Event,
@@ -43,7 +40,7 @@ from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID
-from openhands.sdk.llm import LLM
+from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.trajectory.capture import bind_capture
 
 
@@ -73,19 +70,14 @@ def _ask(events: Iterable[Event]) -> GoalAsked | None:
     return GoalAsked(ask_id=pending.ask_id, question=pending.question)
 
 
-def _settled_reason(state: ConversationState, start: int) -> _StopReason | None:
-    status = state.execution_status
+def _settled_reason(status: Execution, events: tuple[Event, ...]) -> _StopReason | None:
     if status == Execution.FINISHED:
         return "finished"
     if status == Execution.STUCK:
         return "stuck"
     if status == Execution.ERROR:
         error = next(
-            (
-                e
-                for e in reversed(state.events[start:])
-                if isinstance(e, ConversationErrorEvent)
-            ),
+            (e for e in reversed(events) if isinstance(e, ConversationErrorEvent)),
             None,
         )
         if error is not None and error.code == "MaxIterationsReached":
@@ -95,7 +87,7 @@ def _settled_reason(state: ConversationState, start: int) -> _StopReason | None:
 
 def _run_local_goal(
     conversation: LocalConversation,
-    objective: str,
+    objective: str | Message,
     evaluate: _Evaluate,
     max_followups: int,
 ) -> GoalResult:
@@ -125,14 +117,18 @@ def _run_local_goal(
             pauses = conversation._pause_requests
             navigation = conversation._navigation_count
             conversation._ensure_agent_ready()
+            expected_messages = conversation._submitted_messages + 1
             conversation.send_message(message, sender=GOAL_LOOP_SENDER)
             if state.last_user_message_id in state.blocked_messages:
                 return GoalResult("interrupted", iterations, "blocked")
-            start = len(state.events)
+            boundary = state.leaf_event_id
         conversation._run_goal_attempt((pauses, navigation))
         with state:
             _require_confirmation_off(state)
-            if conversation._navigation_count != navigation:
+            if (
+                conversation._navigation_count != navigation
+                or conversation._submitted_messages != expected_messages
+            ):
                 return GoalResult("interrupted", iterations, "new_input")
             if (
                 conversation._pause_requests != pauses
@@ -141,7 +137,11 @@ def _run_local_goal(
                 return GoalResult("interrupted", iterations, "paused")
             if ask := _ask(state.walk_back()):
                 return GoalResult("interrupted", iterations, "needs_answer", ask=ask)
-            if reason := _settled_reason(state, start):
+            recent = list(state.walk_back(until=boundary))
+            if not recent or recent[-1].id != boundary:
+                return GoalResult("interrupted", iterations, "new_input")
+            attempt_events = tuple(reversed(recent[:-1]))
+            if reason := _settled_reason(state.execution_status, attempt_events):
                 _require_no_pending_actions(state.active_branch())
                 revision = (
                     _revision(state.walk_back()),
@@ -158,7 +158,9 @@ def _run_local_goal(
                 return GoalResult("interrupted", iterations, interruption)
         remaining = max_followups - round + 1
         with bind_capture(conversation):
-            decision = evaluate(GoalContext(conversation, reason, round, remaining))
+            decision = evaluate(
+                GoalContext(conversation, reason, round, remaining, attempt_events)
+            )
         iterations += 1
         result = _resolve(decision, round, remaining)
         if result is not None:
@@ -277,7 +279,7 @@ def run_goal(
 @overload
 def run_goal(
     conversation: LocalConversation,
-    objective: str,
+    objective: str | Message,
     *,
     evaluate: _Evaluate,
     max_followups: int = 9,
@@ -286,7 +288,7 @@ def run_goal(
 
 def run_goal(
     conversation: BaseConversation,
-    objective: str,
+    objective: str | Message,
     judge_llm: LLM | None = None,
     *,
     max_iterations: int = 10,
@@ -296,11 +298,21 @@ def run_goal(
     """Run a bounded goal using an application check or the existing judge LLM."""
     if (judge_llm is None) == (evaluate is None):
         raise ValueError("Provide either an evaluator or a judge LLM.")
-    if not objective.strip():
-        raise ValueError("Goal objective must not be empty.")
     if evaluate is not None:
         if not isinstance(conversation, LocalConversation):
             raise TypeError("Goal evaluators require a LocalConversation.")
+        if isinstance(objective, Message):
+            if objective.role != "user":
+                raise ValueError("Goal objective must be a user message.")
+            if not any(
+                part.text.strip()
+                if isinstance(part, TextContent)
+                else any(url.strip() for url in part.image_urls)
+                for part in objective.content
+            ):
+                raise ValueError("Goal objective must not be empty.")
+        elif not objective.strip():
+            raise ValueError("Goal objective must not be empty.")
         if max_iterations != 10:
             raise ValueError("Use max_followups with an evaluator.")
         followups = 9 if max_followups is None else max_followups
@@ -311,6 +323,8 @@ def run_goal(
         return _run_local_goal(conversation, objective, evaluate, followups)
 
     assert judge_llm is not None
+    if not isinstance(objective, str):
+        raise TypeError("A judge LLM requires a string objective.")
     if max_followups is not None:
         raise ValueError("Use max_iterations with a judge LLM.")
     controller = GoalController(objective, judge_llm, max_iterations=max_iterations)

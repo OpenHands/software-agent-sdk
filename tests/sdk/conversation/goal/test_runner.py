@@ -20,7 +20,14 @@ from openhands.sdk.conversation.goal.controller import GoalPromptBlocked
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.event import ActionEvent, HookExecutionEvent, MessageEvent
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
-from openhands.sdk.llm import Message, MessageToolCall, TextContent, content_to_str
+from openhands.sdk.llm import (
+    ImageContent,
+    Message,
+    MessageToolCall,
+    TextContent,
+    content_to_str,
+)
+from openhands.sdk.llm.exceptions import FunctionCallValidationError
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool.builtins.finish import FinishAction
@@ -222,6 +229,79 @@ def test_run_goal_rejects_invalid_input(objective, max_iterations):
             _text_llm("{}"),
             max_iterations=max_iterations,
         )
+
+
+@pytest.mark.parametrize("with_text", [True, False], ids=["mixed", "image-only"])
+def test_message_objective_and_attempt_events(with_text):
+    image = ImageContent(image_urls=["https://example.org/diagram.png"])
+    objective = Message(
+        role="user",
+        content=[TextContent(text="Label this"), image] if with_text else [image],
+    )
+    attempts = []
+
+    def evaluate(check):
+        attempts.append(check.attempt_events)
+        return Continue("Check the units") if check.round == 1 else Complete()
+
+    with closing(_conversation("prior answer", "draft", "corrected")) as conversation:
+        conversation.agent.llm.capability_overrides = {"supports_vision": True}
+        conversation.agent.llm.inline_image_urls = False
+        conversation.send_message("prior task")
+        conversation.run()
+        result = run_goal(conversation, objective, evaluate=evaluate)
+        assert result.status == "complete"
+        prompts = [
+            e.llm_message.content
+            for e in conversation.state.active_branch()
+            if isinstance(e, MessageEvent) and e.sender == "goal"
+        ]
+        assert prompts == [objective.content, [TextContent(text="Check the units")]]
+        for events, expected in zip(attempts, ["draft", "corrected"], strict=True):
+            messages = [e.llm_message for e in events if isinstance(e, MessageEvent)]
+            assert [content_to_str(m.content) for m in messages] == [[expected]]
+
+
+@pytest.mark.parametrize(
+    "objective",
+    [
+        Message(role="assistant", content=[TextContent(text="done")]),
+        Message(role="user", content=[TextContent(text="  ")]),
+        Message(role="user", content=[ImageContent(image_urls=[])]),
+    ],
+)
+def test_invalid_message_objective_rejected_before_delivery(objective):
+    with closing(_conversation("unreachable")) as conversation:
+        with pytest.raises(ValueError, match="objective"):
+            run_goal(conversation, objective, evaluate=lambda _: Complete())
+        assert conversation.state.last_user_message_id is None
+
+
+def test_internal_tool_retry_stays_in_the_same_attempt():
+    llm = TestLLM.from_messages(
+        [
+            FunctionCallValidationError("Malformed tool arguments"),
+            Message(role="assistant", content=[TextContent(text="fixed")]),
+        ]
+    )
+    with closing(Conversation(agent=Agent(llm=llm, tools=[]))) as conversation:
+        result = run_goal(conversation, "work", evaluate=lambda _: Complete())
+        assert result == GoalResult("complete", 1)
+        assert llm.call_count == 2
+
+
+def test_user_input_during_attempt_cannot_satisfy_goal():
+    def steer(event):
+        if isinstance(event, MessageEvent) and event.source == "agent":
+            if event.llm_message.content == [TextContent(text="first")]:
+                conversation.send_message("a different task")
+
+    agent = Agent(llm=_text_llm("first", "different answer"), tools=[])
+    with closing(Conversation(agent=agent, callbacks=[steer])) as conversation:
+        result = run_goal(
+            conversation, "first task", evaluate=lambda _: pytest.fail("stale check")
+        )
+        assert result == GoalResult("interrupted", 0, "new_input")
 
 
 def test_callable_followup_limit():
