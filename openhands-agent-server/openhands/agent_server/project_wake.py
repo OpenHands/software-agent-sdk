@@ -68,7 +68,7 @@ from openhands.sdk.conversation.types import (
     TURN_TAG_KEY,
     conversation_sender,
 )
-from openhands.sdk.event import ActionEvent, Event, MessageEvent
+from openhands.sdk.event import ActionEvent, Event, MessageEvent, SenderKind
 from openhands.sdk.event.ask_user import ANSWER_HEADER_PREFIX, PendingAsk
 from openhands.sdk.logger import get_logger
 from openhands.sdk.tool.builtins.finish import FinishAction
@@ -159,6 +159,7 @@ async def _deliver(
     coordinator_id: UUID,
     coordinator: "EventService",
     member_id: UUID,
+    kind: SenderKind,
     content: list[TextContent],
     *,
     run: bool,
@@ -179,6 +180,7 @@ async def _deliver(
                 message,
                 run=run,
                 sender=conversation_sender(member_id),
+                sender_kind=kind,
                 keep_goal_loop=True,
             )
             return
@@ -286,6 +288,7 @@ async def notify_coordinator(
         coordinator_id,
         coordinator,
         member_id,
+        "reply_to_user" if by_user else "update",
         [TextContent(text=line), TextContent(text=update_text(text))],
         run=not by_user,
     )
@@ -335,6 +338,7 @@ async def notify_coordinator_of_stop(
         coordinator_id,
         coordinator,
         member_id,
+        "paused" if paused else "update",
         [TextContent(text=line), TextContent(text=update_text(text))],
         run=not paused,
     )
@@ -355,7 +359,7 @@ async def relay_user_message(
     back. Returns whether a copy was saved.
     """
     return await _relay_quietly(
-        service, member_id, project_hex, text, line=user_message_line
+        service, member_id, project_hex, text, "user_message", user_message_line
     )
 
 
@@ -371,7 +375,7 @@ async def relay_user_reaction(
     wakes an agent. Returns whether a copy was saved.
     """
     return await _relay_quietly(
-        service, member_id, project_hex, text, line=user_reaction_line
+        service, member_id, project_hex, text, "user_reaction", user_reaction_line
     )
 
 
@@ -380,7 +384,7 @@ async def _relay_quietly(
     member_id: UUID,
     project_hex: str,
     text: str,
-    *,
+    kind: SenderKind,
     line: Callable[[str | None, UUID], str],
 ) -> bool:
     """Save ``text`` in the coordinator under ``line``, without a run."""
@@ -396,6 +400,7 @@ async def _relay_quietly(
         coordinator_id,
         coordinator,
         member_id,
+        kind,
         [
             TextContent(text=line(member.title if member else None, member_id)),
             TextContent(text=update_text(text)),

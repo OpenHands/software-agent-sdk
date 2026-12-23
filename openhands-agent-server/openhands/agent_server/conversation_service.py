@@ -116,7 +116,7 @@ from openhands.sdk.credential import (
     CredentialBindingError,
     VersionedCredentialBinding,
 )
-from openhands.sdk.event import MessageEvent
+from openhands.sdk.event import MessageEvent, SenderKind
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
@@ -1994,6 +1994,7 @@ class ConversationService:
             gateway_run=gateway_run,
             initial_message=first_message,
             initial_sender=initial_sender,
+            initial_sender_kind="agent_message" if initial_sender else None,
             reuse_request=request,
             max_budget_per_run=request.max_budget_per_run,
         )
@@ -2006,6 +2007,7 @@ class ConversationService:
         run_slot: RunSlot,
         initial_message: Message | None,
         initial_sender: str | None = None,
+        initial_sender_kind: SenderKind | None = None,
         reuse_request: StartConversationRequest | None = None,
         max_budget_per_run: float | None = None,
         gateway_run: bool = False,
@@ -2047,7 +2049,10 @@ class ConversationService:
         try:
             if initial_message is not None:
                 await event_service.send_message(
-                    initial_message, False, sender=initial_sender
+                    initial_message,
+                    False,
+                    sender=initial_sender,
+                    sender_kind=initial_sender_kind,
                 )
                 await event_service.run(run_slot=run_slot)
 

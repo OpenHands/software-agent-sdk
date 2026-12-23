@@ -26,6 +26,8 @@ import {
   isAgentErrorEvent,
   isObservationLike,
   generateEventId,
+  type ConversationEvent,
+  type SenderKind,
 } from '../events/types';
 
 describe('Event Type Guards', () => {
@@ -43,6 +45,27 @@ describe('Event Type Guards', () => {
       };
 
       expect(isMessageEvent(event)).toBe(true);
+    });
+
+    it('types sender_kind on a message another conversation sent', () => {
+      const event: ConversationEvent = {
+        id: generateEventId(),
+        kind: 'MessageEvent',
+        timestamp: new Date().toISOString(),
+        source: 'user',
+        llm_message: {
+          role: 'user',
+          content: [{ type: 'text', text: '[Update from worker]' }],
+        },
+        sender: 'conversation:abc',
+        sender_kind: 'update',
+      };
+
+      expect(isMessageEvent(event)).toBe(true);
+      if (isMessageEvent(event)) {
+        const kind: SenderKind | null | undefined = event.sender_kind;
+        expect(kind).toBe('update');
+      }
     });
 
     it('should return false for non-MessageEvent', () => {
