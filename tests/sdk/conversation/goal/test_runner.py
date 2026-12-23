@@ -500,6 +500,7 @@ def test_remote_judge_requires_a_settled_run(status):
     from openhands.sdk.security.confirmation_policy import NeverConfirm
 
     conversation = MagicMock(spec=RemoteConversation)
+    conversation._pause_requests = 0
     state = MagicMock(spec=RemoteState)
     conversation.state = state
     active = {

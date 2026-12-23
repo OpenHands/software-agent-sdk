@@ -17,6 +17,8 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -705,6 +707,51 @@ def _agent() -> Agent:
     # A known model keeps agent setup from looking up vision profiles over HTTP.
     llm = LLM(model="gpt-4o-mini", api_key=SecretStr("test"), usage_id="parity")
     return Agent(llm=llm, tools=[Tool(name="ParityEchoTool")])
+
+
+@pytest.mark.parametrize(
+    ("complete", "limit", "expected"),
+    [(True, 2, "complete"), (False, 1, "capped"), (False, 2, "paused")],
+)
+def test_remote_goal_pause_during_last_tool(
+    server, scripted_llm, complete, limit, expected
+):
+    from openhands.sdk.conversation.goal import GoalOutcome, run_goal
+    from openhands.sdk.testing import TestLLM
+
+    turn = _echo_call("slow", BLOCK_TEXT)
+    finish = _tool_call("done", "finish", '{"message": "done"}')
+    assert turn.tool_calls and finish.tool_calls
+    turn.tool_calls.extend(finish.tool_calls)
+    scripted_llm.replies.extend([turn, _reply("unexpected correction")])
+    judge = TestLLM.from_messages([_reply(json.dumps({"complete": complete}))])
+    workspace = RemoteWorkspace(
+        host=server["host"], working_dir=str(server["workspace_path"])
+    )
+    TOOL_ENTERED.clear()
+    TOOL_RELEASED.clear()
+    with (
+        closing(
+            Conversation(agent=_agent(), workspace=workspace, visualizer=None)
+        ) as conversation,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        future = pool.submit(
+            run_goal, conversation, "Echo and finish.", judge, max_iterations=limit
+        )
+        try:
+            assert TOOL_ENTERED.wait(10)
+            conversation.pause()
+        finally:
+            TOOL_RELEASED.set()
+        if expected == "paused":
+            with pytest.raises(RuntimeError, match="Goal interrupted: paused"):
+                future.result(15)
+        else:
+            outcome = future.result(15)
+            assert isinstance(outcome, GoalOutcome) and outcome.status == expected
+        assert conversation.state.execution_status.value == "finished"
+        assert len(scripted_llm.sent) == judge.call_count == 1
 
 
 def _same_for_callers(local: Any, remote: Any) -> bool:

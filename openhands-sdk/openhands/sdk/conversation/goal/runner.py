@@ -219,6 +219,8 @@ def _run_remote_judge(
         raise RuntimeError("Goal interrupted: busy")
     if _remote_budget_exhausted(info):
         raise RuntimeError("Goal interrupted: budget")
+    remote = conversation if isinstance(conversation, RemoteConversation) else None
+    pauses = remote._pause_requests if remote else 0
     message = controller.start()
     while True:
         conversation.send_message(message, sender=GOAL_LOOP_SENDER)
@@ -237,8 +239,6 @@ def _run_remote_judge(
         )
         if status not in (Execution.FINISHED, Execution.STUCK):
             raise RuntimeError(f"Goal interrupted: {status.value}")
-        remote = conversation if isinstance(conversation, RemoteConversation) else None
-        pauses = remote._pause_requests if remote else 0
         with bind_capture(conversation):
             step = controller.on_run_finished(events)
         if isinstance(step, GoalDone):
