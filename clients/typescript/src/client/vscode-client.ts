@@ -1,6 +1,6 @@
 import { createRuntimeHttpClients } from './runtime-transport';
 import type { RuntimeServiceClientOptions } from './runtime-transport';
-import type { HttpClient } from './http-client';
+import type { HttpClient, CallOptions } from './http-client';
 import { VSCodeStatusResponse, VSCodeUrlResponse } from '../models/api';
 
 export type VSCodeClientOptions = RuntimeServiceClientOptions;
@@ -22,18 +22,22 @@ export class VSCodeClient {
     this.client = runtimeClient;
   }
 
-  async getUrl(options: GetVSCodeUrlOptions = {}): Promise<string | null> {
+  async getUrl(
+    options: GetVSCodeUrlOptions = {},
+    callOptions?: CallOptions
+  ): Promise<string | null> {
     const response = await this.client.get<VSCodeUrlResponse>('/api/vscode/url', {
       params: {
         ...(options.baseUrl ? { base_url: options.baseUrl } : {}),
         ...(options.workspaceDir ? { workspace_dir: options.workspaceDir } : {}),
       },
+      ...callOptions,
     });
     return response.data.url;
   }
 
-  async getStatus(): Promise<VSCodeStatusResponse> {
-    const response = await this.client.get<VSCodeStatusResponse>('/api/vscode/status');
+  async getStatus(callOptions?: CallOptions): Promise<VSCodeStatusResponse> {
+    const response = await this.client.get<VSCodeStatusResponse>('/api/vscode/status', callOptions);
     return response.data;
   }
 
