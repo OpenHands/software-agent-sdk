@@ -954,6 +954,7 @@ async def test_a_new_projects_coordinator_runs_a_profile_with_coordinator_tools(
     assert [tool.name for tool in agent.tools] == [
         "terminal",
         *PROJECT_COORDINATOR_TOOLS,
+        "ask_user",
     ]
     assert info.tags == {"project": project_hex}
     assert info.title == "Cat"
@@ -1004,27 +1005,21 @@ async def test_a_new_coordinator_runs_on_the_servers_first_note(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ask_user", [True, False])
+@pytest.mark.parametrize("profile_tools", [[], ["ask_user"]])
 async def test_a_new_coordinator_can_pass_on_its_members_questions(
-    tmp_path, workspace_dir, monkeypatch, ask_user
+    tmp_path, workspace_dir, monkeypatch, profile_tools
 ):
     from openhands.agent_server import conversation_service as module
-    from openhands.agent_server.persistence import PersistedSettings
 
     monkeypatch.setattr(
         module,
         "launch_source",
         lambda request, stores, cipher: Agent(
-            llm=LLM(model="gpt-4o", usage_id="cat-profile"), tools=[]
+            llm=LLM(model="gpt-4o", usage_id="cat-profile"),
+            tools=[Tool(name=name) for name in profile_tools],
         ),
     )
     stores = ServerStores.from_config(Config())
-
-    def turn_on(settings: PersistedSettings) -> PersistedSettings:
-        settings.experimental_features = {"ask_user": ask_user}
-        return settings
-
-    stores.settings.update(turn_on)
     services: dict[UUID, Any] = {}
     with patch(
         "openhands.agent_server.conversation_service.EventService",
@@ -1041,11 +1036,9 @@ async def test_a_new_coordinator_can_pass_on_its_members_questions(
 
     tools = services[info.id].get_conversation().agent.tools
     asks = [tool for tool in tools if tool.name == "ask_user"]
-    if ask_user:
-        # One ask_user, the coordinator's: it names the member it asks for.
-        assert [tool.params for tool in asks] == [{"for_conversations": True}]
-    else:
-        assert asks == []
+    # One ask_user, the coordinator's, with no switch to turn on: it names
+    # the member it asks for, and replaces a plain one the profile picked.
+    assert [tool.params for tool in asks] == [{"for_conversations": True}]
 
 
 @pytest.mark.asyncio
@@ -1113,7 +1106,10 @@ async def test_a_new_coordinator_keeps_the_clients_start_options(
     assert request.max_iterations == 7
     agent = services[info.id].get_conversation().agent
     assert agent.system_prompt_filename == PROJECT_COORDINATOR_PROMPT
-    assert [tool.name for tool in agent.tools] == list(PROJECT_COORDINATOR_TOOLS)
+    assert [tool.name for tool in agent.tools] == [
+        *PROJECT_COORDINATOR_TOOLS,
+        "ask_user",
+    ]
     assert agent.system_prompt_filename == PROJECT_COORDINATOR_PROMPT
     assert agent.agent_context.system_message_suffix == "<INSIDER_CONTROLLER/>"
 

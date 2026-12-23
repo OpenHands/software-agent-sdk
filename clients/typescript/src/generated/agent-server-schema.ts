@@ -26666,7 +26666,7 @@ export type AnswerAskUserApiConversationsConversationIdAskUserAnswerPostErrors =
    */
   404: unknown;
   /**
-   * Decision cards are turned off
+   * Gateway run in progress; answer not saved
    */
   409: unknown;
   /**

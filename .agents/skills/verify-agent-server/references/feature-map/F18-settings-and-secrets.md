@@ -50,8 +50,8 @@ Routes: `GET /api/settings/agent-schema`, `GET /api/settings/conversation-schema
 - `F18.sdk-clone-repos`: with the server secret `GITHUB_TOKEN` stored, the SDK's `RemoteWorkspace.clone_repos()` reads it from `GET /api/settings/secrets/GITHUB_TOKEN` and clones with it (a local git remote reachable only through the token-bearing URL), a provider whose token secret is missing (`GITLAB_TOKEN`) clones anonymously, and `get_repos_context()` names both clones.
 - `F18.ts-client`: the TypeScript `SettingsClient` reads both schemas, reads settings redacted, `plaintext` and `encrypted`, applies a sparse `updateSettings` that a second read shows, upserts, lists (also with `agentProfileId`), reads as text and deletes a secret, lists the six experimental features in order (`factory_dashboards` among them) and switches one (`factories` on, then off again), and rejects an unknown secret (404), a bad name (422), an unknown feature (404) and a wrong key (401) with an `HttpError`.
 - `F18.persist-restart`: settings (plaintext key, model, conversation settings) and secrets read back unchanged after a restart with the same cipher key.
-- `F18.experimental-features`: `GET /api/settings/experimental` lists the experimental features the user can switch (`ask_user`, `message_edits`, `factories`, `factory_dashboards`, `projects` and `marketplace`, all off) without writing `settings.json`, and `PATCH /api/settings/experimental/{key}` answers 404 for a key the server does not know and stores nothing (`experimental_features` keeps only switches made through the route).
-- `F18.experimental-switch`: `PATCH /api/settings/experimental/{key}` `{"enabled": true}` turns each of the six features on (the response and the list agree), `settings.json` `experimental_features` holds all six, they stay on after a restart, and `{"enabled": false}` stores each one off; with only `factories` and `factory_dashboards` on, a new conversation gets no tools from them.
+- `F18.experimental-features`: `GET /api/settings/experimental` lists the experimental features the user can switch (`message_edits`, `factories`, `factory_dashboards`, `projects` and `marketplace`, all off) without writing `settings.json`, and `PATCH /api/settings/experimental/{key}` answers 404 for a key the server does not know and stores nothing (`experimental_features` keeps only switches made through the route).
+- `F18.experimental-switch`: `PATCH /api/settings/experimental/{key}` `{"enabled": true}` turns each of the five features on (the response and the list agree), `settings.json` `experimental_features` holds all five, they stay on after a restart, and `{"enabled": false}` stores each one off; with only `factories` and `factory_dashboards` on, a new conversation gets no tools from them.
 - `F18.experimental-file-changes`: a route that follows a switch at once (`GET /api/projects`) follows an edit of `settings.json` by another process on the next request, in both directions; an unparsable `settings.json` counts as every feature off (404) at once, and restoring the file turns it back on.
 - `F18.upgrade-from-release`: settings, an LLM key and a secret saved by the latest released server read back identical after the same state is restarted on this checkout (`restart --checkout`), the upgrade does not rewrite either file, and the experimental routes answer.
 - `F18.corrupted-files`: with an unparsable `settings.json`, GET and PATCH of the settings, and PATCH of an experimental feature, are 409 `Settings file is corrupted or encrypted with a different key` without touching the file, while the experimental list reads every feature off; with an unparsable `secrets.json` the list is empty, GET by name 404, PUT and DELETE 500; restoring the files restores the values.
@@ -81,11 +81,9 @@ Routes: `GET /api/settings/agent-schema`, `GET /api/settings/conversation-schema
   `PATCH /api/settings/experimental/{key}` `{"enabled": bool}` (404 for an
   unknown key, 409 when `settings.json` cannot be read); the switches are
   stored in `settings.json` `experimental_features` (what each one does is
-  mapped by its own family: `ask_user` in
-  F40, `message_edits` in F39, `projects` in
+  mapped by its own family: `message_edits` in F39, `projects` in
   F36; `factories`, `factory_dashboards` and `marketplace` are read by
-  clients only and give the agent no tools or routes). A route that follows a switch at once (`/api/projects`, the
-  `ask_user` answer route) reads it through a cache keyed on
+  clients only and give the agent no tools or routes). A route that follows a switch at once (`/api/projects`) reads it through a cache keyed on
   the file's modification time and size, so a save by this server or an
   edit by another process shows on the next request.
 - Neighbours used as arrange steps and second views, owned by other families:
@@ -275,7 +273,7 @@ Preconditions:
 
   const flags = await client.listExperimentalFeatures();
   assert.equal(flags.find((f) => f.key === 'factories')?.enabled, false);
-  assert.deepEqual(flags.map((f) => f.key), ['ask_user', 'message_edits', 'factories', 'factory_dashboards', 'projects', 'marketplace']);
+  assert.deepEqual(flags.map((f) => f.key), ['message_edits', 'factories', 'factory_dashboards', 'projects', 'marketplace']);
   assert.equal((await client.updateExperimentalFeature('factories', true)).enabled, true);
   assert.equal((await client.listExperimentalFeatures()).find((f) => f.key === 'factories')?.enabled, true);
   assert.equal((await client.updateExperimentalFeature('factories', false)).enabled, false);
@@ -727,22 +725,21 @@ Preconditions:
   ```sh
   S="$AGENT_SERVER_VERIFY_RUN/home/.openhands/settings.json"
   SUM=$({ cat "$S" 2>/dev/null || true; } | sha256sum)
-  control-agent-server api GET /api/settings/experimental --expect 200 --check . len-eq 6 --check 0.key eq ask_user \
-    --check 0.label eq 'Decision cards' --check 0.description exists --check 0.enabled eq false \
-    --check 1.key eq message_edits --check 1.enabled eq false \
-    --check 2.key eq factories --check 2.label eq 'Factories' --check 2.enabled eq false \
-    --check 3.key eq factory_dashboards --check 3.label eq 'Factory dashboards' --check 3.description contains 'Needs Factories' \
-    --check 3.enabled eq false --check 4.key eq projects --check 4.enabled eq false \
-    --check 5.key eq marketplace --check 5.label eq Marketplace --check 5.enabled eq false --save F18.experimental-features/list
+  control-agent-server api GET /api/settings/experimental --expect 200 --check . len-eq 5 --check 0.key eq message_edits \
+    --check 0.label eq 'Message edits' --check 0.description exists --check 0.enabled eq false \
+    --check 1.key eq factories --check 1.label eq 'Factories' --check 1.enabled eq false \
+    --check 2.key eq factory_dashboards --check 2.label eq 'Factory dashboards' --check 2.description contains 'Needs Factories' \
+    --check 2.enabled eq false --check 3.key eq projects --check 3.enabled eq false \
+    --check 4.key eq marketplace --check 4.label eq Marketplace --check 4.enabled eq false --save F18.experimental-features/list
   control-agent-server api PATCH /api/settings/experimental/qa_f18_unknown --json '{"enabled": true}' --expect 404 \
     --check detail eq 'Unknown experimental feature: qa_f18_unknown' --save F18.experimental-features/unknown
   control-agent-server api PATCH /api/settings/experimental/qa_f18_unknown --json '{}' --expect 422
   control-agent-server api GET /api/settings/experimental --auth none --expect 401
-  control-agent-server api PATCH /api/settings/experimental/ask_user --auth none --json '{"enabled": true}' --expect 401
+  control-agent-server api PATCH /api/settings/experimental/message_edits --auth none --json '{"enabled": true}' --expect 401
   test "$SUM" = "$({ cat "$S" 2>/dev/null || true; } | sha256sum)"
   if test -e "$S"; then jq -e '.experimental_features | . == {} or . == {"factories": false}' "$S"; fi
   ```
-  The list holds `ask_user` (F40 switches it), `message_edits` (F39 switches
+  The list holds `message_edits` (F39 switches
   it), `factories`, `factory_dashboards` (a factory's Overview cards; its
   description says it needs Factories on, but the server does not enforce
   that) and `marketplace` (client-only: no tools or routes) and
@@ -758,7 +755,7 @@ Preconditions:
   Requires: `F18.experimental-features`
   ```sh
   S="$AGENT_SERVER_VERIFY_RUN/home/.openhands/settings.json"
-  QA_FLAGS='ask_user message_edits factories factory_dashboards projects marketplace'
+  QA_FLAGS='message_edits factories factory_dashboards projects marketplace'
   control-agent-server api PATCH /api/settings/experimental/factories --json '{"enabled": true}' --expect 200 \
     --check key eq factories --check label eq Factories --check enabled eq true --save F18.experimental-switch/factories
   control-agent-server api PATCH /api/settings/experimental/factory_dashboards --json '{"enabled": true}' --expect 200 \
@@ -770,9 +767,9 @@ Preconditions:
     control-agent-server api PATCH "/api/settings/experimental/$K" --json '{"enabled": true}' --expect 200 \
       --check key eq "$K" --check enabled eq true --quiet
   done
-  control-agent-server api GET /api/settings/experimental --expect 200 --check . len-eq 6 --check . not-contains '"enabled": false' \
+  control-agent-server api GET /api/settings/experimental --expect 200 --check . len-eq 5 --check . not-contains '"enabled": false' \
     --save F18.experimental-switch/all-on
-  jq -e '.experimental_features == {"ask_user": true, "message_edits": true, "factories": true, "factory_dashboards": true, "projects": true, "marketplace": true}' "$S"
+  jq -e '.experimental_features == {"message_edits": true, "factories": true, "factory_dashboards": true, "projects": true, "marketplace": true}' "$S"
   control-agent-server restart
   control-agent-server api GET /api/settings/experimental --expect 200 --check . not-contains '"enabled": false' \
     --save F18.experimental-switch/after-restart
@@ -783,7 +780,7 @@ Preconditions:
   done
   control-agent-server api GET /api/settings/experimental --expect 200 --check . not-contains '"enabled": true' \
     --save F18.experimental-switch/all-off
-  jq -e '[.experimental_features[]] == [false, false, false, false, false, false]' "$S"
+  jq -e '[.experimental_features[]] == [false, false, false, false, false]' "$S"
   control-agent-server api GET /api/projects --expect 404
   ```
   `factories` and `factory_dashboards` add no tool to a new conversation. Each switch is
@@ -800,7 +797,7 @@ Preconditions:
   jq '.experimental_features.projects = false' "$S" > "$F18/qa-flags.json"
   cat "$F18/qa-flags.json" > "$S"
   control-agent-server api GET /api/projects --expect 404 --check detail eq 'Projects are turned off' --save F18.experimental-file-changes/edited-off
-  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq false
+  control-agent-server api GET /api/settings/experimental --check 3.key eq projects --check 3.enabled eq false
   jq '.experimental_features.projects = true' "$S" > "$F18/qa-flags.json"
   cat "$F18/qa-flags.json" > "$S"
   control-agent-server api GET /api/projects --expect 200 --save F18.experimental-file-changes/edited-on
@@ -836,7 +833,7 @@ Preconditions:
     --check agent_settings.llm.model eq openai/qa-f18-upgrade --check agent_settings.llm.api_key eq qa-f18-upgrade-key \
     --check conversation_settings.max_iterations eq 77 --check misc_settings.qa_f18 eq from-release --save F18.upgrade-from-release/settings
   control-agent-server api GET /api/settings/secrets/QA_F18_UPGRADE --run "$UP" --expect 200 --check . eq qa-f18-upgrade-secret
-  control-agent-server api GET /api/settings/experimental --run "$UP" --expect 200 --check 0.key eq ask_user \
+  control-agent-server api GET /api/settings/experimental --run "$UP" --expect 200 --check 0.key eq message_edits \
     --check 0.enabled eq false --save F18.upgrade-from-release/experimental
   test "$BEFORE" = "$(sha256sum "$UP/home/.openhands/settings.json" "$UP/home/.openhands/secrets.json")"
   ```
@@ -870,7 +867,7 @@ Preconditions:
   control-agent-server api PATCH /api/settings --json '{"misc_settings_diff": {"qa_f18_probe": 1}}' --expect 409 \
     --check detail contains 'Settings file is corrupted or encrypted with a different key' --save F18.corrupted-files/patch
   control-agent-server api GET /api/settings/experimental --expect 200 --check 0.enabled eq false
-  control-agent-server api PATCH /api/settings/experimental/ask_user --json '{"enabled": true}' --expect 409 \
+  control-agent-server api PATCH /api/settings/experimental/message_edits --json '{"enabled": true}' --expect 409 \
     --check detail eq 'Settings file is corrupted or encrypted with a different key' --save F18.corrupted-files/patch-experimental
   control-agent-server state cat home/.openhands/settings.json --contains qa-f18-corrupt
   control-agent-server api GET /api/settings/secrets --expect 200 --check secrets len-eq 0 --save F18.corrupted-files/list-secrets

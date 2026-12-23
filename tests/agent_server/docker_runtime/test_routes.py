@@ -1146,10 +1146,11 @@ async def test_expiration_is_independent_of_archive_and_unarchive(
 @pytest.mark.parametrize(
     ("feature", "tail", "body"),
     [
+        ("conversation_reactions", "reactions", {"emoji": "+1"}),
         ("ask_user", "ask_user/answer", {"ask_id": "a", "option_index": 0}),
     ],
 )
-def test_features_follow_the_host_switch_before_reaching_the_runtime(
+def test_graduated_features_ignore_old_host_switches(
     tmp_path, monkeypatch, enabled, feature, tail, body
 ):
     monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistence"))
@@ -1194,12 +1195,8 @@ def test_features_follow_the_host_switch_before_reaching_the_runtime(
             f"/api/conversations/{conversation_id}/{tail}", json=body
         )
 
-    if enabled:
-        assert response.status_code == 200
-        assert forwarded == [f"/api/conversations/{conversation_id}/{tail}"]
-    else:
-        assert response.status_code == 409
-        assert forwarded == []
+    assert response.status_code == 200
+    assert forwarded == [f"/api/conversations/{conversation_id}/{tail}"]
 
 
 @pytest.fixture
