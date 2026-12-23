@@ -10,7 +10,7 @@ message with its provenance.
 No LLM is needed to run this example.
 
 Usage:
-    uv run python examples/01_standalone_sdk/63_mcp_resources_prompts/main.py
+    uv run python examples/01_standalone_sdk/65_mcp_resources_prompts/main.py
 """
 
 import sys
