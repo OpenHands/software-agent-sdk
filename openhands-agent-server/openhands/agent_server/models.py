@@ -648,6 +648,15 @@ class UpdateConversationRequest(BaseModel):
             "the limit."
         ),
     )
+    max_iterations: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "New maximum number of iterations the agent can perform in a single "
+            "run. Applies to the running conversation from its next iteration. "
+            "Omit to leave unchanged."
+        ),
+    )
 
     @field_validator("title")
     @classmethod

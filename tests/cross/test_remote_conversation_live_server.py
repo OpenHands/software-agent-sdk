@@ -4266,10 +4266,10 @@ def test_secret_masked_timestamp_cursor_with_live_server(
         assert restored.timestamp == cursor
 
 
-def test_max_budget_per_run_set_updated_and_cleared_over_live_server(
+def test_run_limits_set_updated_and_cleared_over_live_server(
     server_env, monkeypatch: pytest.MonkeyPatch
 ):
-    """The budget set at creation and changed via PATCH governs the live run."""
+    """The budget and iteration limits, set at creation and changed, govern runs."""
     from openhands.sdk.conversation.exceptions import ConversationRunError
     from openhands.sdk.llm.llm_response import LLMResponse
 
@@ -4348,6 +4348,7 @@ def test_max_budget_per_run_set_updated_and_cleared_over_live_server(
             for invalid in (0, -1):
                 resp = client.patch(url, json={"max_budget_per_run": invalid})
                 assert resp.status_code == 422
+            assert client.patch(url, json={"max_iterations": 0}).status_code == 422
 
             # Omitting the field leaves the budget untouched.
             assert client.patch(url, json={"title": "renamed"}).status_code == 200
@@ -4362,8 +4363,11 @@ def test_max_budget_per_run_set_updated_and_cleared_over_live_server(
             resp = client.patch(url, json={"max_budget_per_run": None})
             assert resp.status_code == 200
             assert client.get(url).json()["max_budget_per_run"] is None
+            conv.max_iteration_per_run = 2
+            assert client.get(url).json()["max_iterations"] == 2
+            assert conv.max_iteration_per_run == 2
             assert run_and_get_error_code() == "MaxIterationsReached"
-            assert llm_calls == 18
+            assert llm_calls == 8
     finally:
         conv.close()
 

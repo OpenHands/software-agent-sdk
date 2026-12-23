@@ -761,6 +761,11 @@ class RemoteState(ConversationStateProtocol):
         return self._get_conversation_info().get("max_budget_per_run")
 
     @property
+    def max_iterations(self) -> int:
+        """The server's per-run iteration limit."""
+        return self._get_conversation_info()["max_iterations"]
+
+    @property
     def hook_config(self) -> HookConfig | None:
         """Get hook configuration (fetched from remote)."""
         info = self._get_conversation_info()
@@ -802,7 +807,6 @@ class RemoteConversation(BaseConversation):
     _ws_client: "WebSocketCallbackClient | None"
     agent: AgentBase
     _callbacks: list[ConversationCallbackType]
-    max_iteration_per_run: int
     workspace: RemoteWorkspace
     _client: httpx.Client
     _cleanup_initiated: bool
@@ -848,7 +852,9 @@ class RemoteConversation(BaseConversation):
                     is a PluginSource specifying source, ref, and repo_path.
             conversation_id: Optional existing conversation id to attach to
             callbacks: Optional callbacks to receive events (not yet streamed)
-            max_iteration_per_run: Max iterations configured on server
+            max_iteration_per_run: Per-run iteration limit. Only applied when
+                    creating a new conversation; read or set the current limit
+                    via ``max_iteration_per_run``.
             max_budget_per_run: Optional hard cost ceiling (USD) enforced on
                     the server. Only applied when creating a new conversation;
                     read the current limit from ``max_budget_per_run``.
@@ -1025,7 +1031,6 @@ class RemoteConversation(BaseConversation):
             conversation_id=conversation_id,
             callbacks=callbacks,
             token_callbacks=token_callbacks,
-            max_iteration_per_run=max_iteration_per_run,
             initial_state=initial_state,
             client_tools=[*(client_tools or []), *attached_client_tools],
             visualizer=visualizer,
@@ -1145,7 +1150,6 @@ class RemoteConversation(BaseConversation):
             workspace=workspace,
             conversation_id=uuid.UUID(info["id"]),
             callbacks=callbacks,
-            max_iteration_per_run=info["max_iterations"],
             initial_state=info,
             client_tools=[
                 ClientToolSpec.model_validate(spec)
@@ -1162,7 +1166,6 @@ class RemoteConversation(BaseConversation):
         workspace: RemoteWorkspace,
         conversation_id: ConversationID,
         callbacks: list[ConversationCallbackType] | None,
-        max_iteration_per_run: int,
         client_tools: list[ClientToolSpec],
         initial_state: dict | None = None,
         visualizer: (
@@ -1175,7 +1178,6 @@ class RemoteConversation(BaseConversation):
         self._callbacks = callbacks or []
         if token_callbacks:
             self._callbacks.append(_token_delta_callback(token_callbacks))
-        self.max_iteration_per_run = max_iteration_per_run
         self.workspace = workspace
         self._client = workspace.client
         self._cleanup_initiated = False
@@ -1404,6 +1406,22 @@ class RemoteConversation(BaseConversation):
     def max_budget_per_run(self) -> float | None:
         """The server's limit on accumulated conversation LLM cost."""
         return self._state.max_budget_per_run
+
+    @property
+    def max_iteration_per_run(self) -> int:
+        """The server's per-run iteration limit."""
+        return self._state.max_iterations
+
+    @max_iteration_per_run.setter
+    def max_iteration_per_run(self, value: int) -> None:
+        """Change the server's limit; it applies from the next iteration."""
+        _send_request(
+            self._client,
+            "PATCH",
+            f"{CONVERSATIONS_PATH}/{self._id}",
+            json={"max_iterations": value},
+        )
+        self._state.refresh_from_server()
 
     @property
     def conversation_stats(self):
@@ -2003,7 +2021,6 @@ class RemoteConversation(BaseConversation):
             agent=fork_agent,
             workspace=self.workspace,
             conversation_id=fork_uuid,
-            max_iteration_per_run=self.max_iteration_per_run,
             delete_on_close=self.delete_on_close,
             tags=server_tags,
         )

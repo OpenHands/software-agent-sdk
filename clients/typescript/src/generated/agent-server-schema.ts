@@ -17317,6 +17317,12 @@ export type UpdateConversationRequest = {
    */
   max_budget_per_run?: number | null;
   /**
+   * Max Iterations
+   *
+   * New maximum number of iterations the agent can perform in a single run. Applies to the running conversation from its next iteration. Omit to leave unchanged.
+   */
+  max_iterations?: number | null;
+  /**
    * Tags
    *
    * Key-value tags to set on the conversation. Keys must be lowercase alphanumeric. Values are arbitrary strings up to 256 characters. Replaces all existing tags when provided.

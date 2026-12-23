@@ -150,6 +150,8 @@ export interface UpdateConversationRequest {
   tags?: Record<string, string>;
   /** New positive USD limit; omit to keep it, null to remove the limit. */
   max_budget_per_run?: number | null;
+  /** New positive per-run iteration limit; omit to keep it. */
+  max_iterations?: number;
 }
 
 export interface StaticSecret {

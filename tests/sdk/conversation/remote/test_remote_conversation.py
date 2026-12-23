@@ -107,7 +107,13 @@ class TestRemoteConversation:
         # Mock the request method to return appropriate responses
         def request_side_effect(method, url, **kwargs):
             if method == "POST" and url == "/api/conversations":
+                # The server echoes the requested limit in ConversationInfo.
+                info = mock_conv_response.json.return_value
+                info["max_iterations"] = kwargs["json"]["max_iterations"]
                 return mock_conv_response
+            elif method == "PATCH" and url.startswith("/api/conversations/"):
+                mock_conv_response.json.return_value.update(kwargs["json"])
+                return Mock(status_code=200)
             elif method == "GET" and "/api/conversations/" in url and "/events" in url:
                 return mock_events_response
             elif method == "GET" and url.startswith("/api/conversations/"):
@@ -497,6 +503,31 @@ class TestRemoteConversation:
         assert [call.args[0] for call in client.request.call_args_list] == [
             expected_method
         ]
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_setting_max_iteration_per_run_updates_the_server(self, mock_ws_client):
+        conversation_id = str(uuid.uuid4())
+        client = self.setup_mock_client(conversation_id=conversation_id)
+        conversation = RemoteConversation(
+            agent=self.agent,
+            workspace=self.workspace,
+            max_iteration_per_run=100,
+            visualizer=None,
+        )
+        client.request.reset_mock()
+
+        conversation.max_iteration_per_run = 1
+
+        assert [c.args for c in client.request.call_args_list] == [
+            ("PATCH", f"/api/conversations/{conversation_id}"),
+            ("GET", f"/api/conversations/{conversation_id}"),
+        ]
+        assert client.request.call_args_list[0].kwargs["json"] == {"max_iterations": 1}
+        assert conversation.max_iteration_per_run == 1
+
+        conversation.close()
 
     @pytest.mark.parametrize(
         "budget_response",
