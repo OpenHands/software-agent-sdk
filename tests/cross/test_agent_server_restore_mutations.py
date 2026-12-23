@@ -855,6 +855,57 @@ async def test_plain_value_that_starts_like_cipher_text_does_not_stop_the_take_o
     assert "secrets" not in json.loads(meta_file.read_text())
 
 
+@pytest.mark.parametrize(
+    "load_cipher", [Cipher("another-key"), None], ids=["another-key", "no-key"]
+)
+@pytest.mark.asyncio
+async def test_legacy_token_with_a_stray_character_survives_a_load_that_cannot_decrypt(
+    tmp_path, load_cipher
+):
+    """An older secret whose token got one character outside ASCII, by a hand
+    edit, is still read by the key that wrote it. When it is the only token
+    in the two files, a load that cannot decrypt must still leave it in
+    meta.json, like any other token."""
+    cipher = Cipher("restore-mutations-key")
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    # No agent key and no start-time secret: base_state.json holds no token.
+    request = _request(workspace_dir).model_copy(update={"secrets": {}})
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=cipher
+    ) as service:
+        info, _ = await service.start_conversation(request)
+    meta_file = conversations_dir / info.id.hex / "meta.json"
+    assert "gAAAAA" not in (meta_file.parent / "base_state.json").read_text()
+    legacy = LEGACY_SECRETS["LEGACY_STATIC"].model_dump(
+        mode="json", context={"cipher": cipher}
+    )
+    legacy["value"] = legacy["value"][:40] + "\u00e9" + legacy["value"][40:]
+    assert cipher.try_decrypt_str(legacy["value"]) == "legacy-value"
+    meta = json.loads(meta_file.read_text())
+    meta["secrets"] = {"LEGACY_STATIC": legacy}
+    meta_file.write_text(json.dumps(meta))
+
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=load_cipher
+    ) as service:
+        assert await service.get_event_service(info.id) is not None
+        await service.update_conversation(
+            info.id, UpdateConversationRequest(title="renamed")
+        )
+    assert json.loads(meta_file.read_text())["secrets"] == {"LEGACY_STATIC": legacy}
+
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=cipher
+    ) as service:
+        restored = await service.get_event_service(info.id)
+        assert restored is not None
+        secrets = (await restored.get_state()).secret_registry.secret_sources
+        assert secrets["LEGACY_STATIC"].get_value() == "legacy-value"
+    assert "secrets" not in json.loads(meta_file.read_text())
+
+
 @pytest.mark.asyncio
 async def test_archiving_a_loaded_conversation_keeps_the_legacy_secrets(tmp_path):
     """Archiving writes meta.json for a conversation that is loaded. After a
