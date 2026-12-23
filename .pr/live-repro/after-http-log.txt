@@ -1,0 +1,8 @@
+Seeded conv A: HTTP 201 id=7779a803-1a15-4a63-afc0-61617d463301
+Seeded conv B: HTTP 201 id=1b9e8e27-42c0-4357-8f4f-216d4cd4e822
+Shared browser portal wedged inside hung handler.
+Idle eviction of B finished in 23.1ms while portal remained wedged.
+12 subsequent POST /api/conversations statuses: [201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201]
+GET /alive: HTTP 200
+Concurrent POST /api/conversations during wedged sole-owner close: HTTP 201
+Wedged sole-owner eviction bounded in 412.3ms.

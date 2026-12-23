@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 from openhands.sdk.logger import DEBUG, get_logger
 from openhands.sdk.tool import ToolExecutor
-from openhands.sdk.utils.async_executor import AsyncExecutor
+from openhands.sdk.utils.async_executor import DEFAULT_CLOSE_TIMEOUT, AsyncExecutor
 from openhands.tools.browser_use.definition import (
     BROWSER_RECORDING_OUTPUT_DIR,
     BrowserAction,
@@ -468,6 +468,7 @@ class BrowserToolExecutor(ToolExecutor[BrowserAction, BrowserObservation]):
         session_timeout_minutes: int = 30,
         init_timeout_seconds: int = 30,
         action_timeout_seconds: float = DEFAULT_BROWSER_ACTION_TIMEOUT_SECONDS,
+        cleanup_timeout_seconds: float = 30.0,
         full_output_save_dir: str | None = None,
         inject_scripts: list[str] | None = None,
         **config,
@@ -536,12 +537,16 @@ class BrowserToolExecutor(ToolExecutor[BrowserAction, BrowserObservation]):
 
         if action_timeout_seconds <= 0:
             raise ValueError("action_timeout_seconds must be greater than 0")
+        if cleanup_timeout_seconds <= 0:
+            raise ValueError("cleanup_timeout_seconds must be greater than 0")
 
         self.full_output_save_dir: str | None = full_output_save_dir
         self._initialized = False
         self._async_executor = AsyncExecutor()
         self._cleanup_initiated = False
         self._action_timeout_seconds = action_timeout_seconds
+        self._cleanup_timeout_seconds = cleanup_timeout_seconds
+        self._lease_owners: set[Any] = set()
         self._consecutive_failures = 0
 
     def __call__(
@@ -902,19 +907,53 @@ class BrowserToolExecutor(ToolExecutor[BrowserAction, BrowserObservation]):
         except Exception as e:
             logger.debug("Stopping the old browser session's event bus failed: %s", e)
 
-    def close(self):
+    def _acquire_lease(self, owner_id: Any) -> None:
+        close_lock = getattr(self, "_close_lock", None)
+        if close_lock is None:
+            return
+        with close_lock:
+            owners = getattr(self, "_lease_owners", None)
+            if owners is None:
+                owners = set()
+                self._lease_owners = owners
+            owners.add(owner_id)
+
+    def close_for_conversation(self, conversation_id: Any) -> None:
+        """Release one conversation's lease; tear down only when no leases remain."""
+        self.close(_owner_id=conversation_id)
+
+    def close(self, *, _owner_id: Any = None):
         """Close the browser executor and cleanup resources."""
         with self._close_lock:
+            owners = getattr(self, "_lease_owners", None)
+            if owners:
+                if _owner_id is not None:
+                    owners.discard(_owner_id)
+                else:
+                    owners.pop()
+                if owners:
+                    return
             shared_close_lock_acquired = self._detach_shared_executor_for_close()
             if self._cleanup_initiated:
                 if shared_close_lock_acquired:
                     self._release_shared_executor_creation_lock()
                 return
             self._cleanup_initiated = True
+            cleanup_timeout = getattr(self, "_cleanup_timeout_seconds", 30.0)
+            deadline = time.monotonic() + cleanup_timeout
+            cleanup_timed_out = False
             processes = self._browser_processes()
             try:
-                # Run cleanup in the async executor with a shorter timeout
-                self._async_executor.run_async(self.cleanup, timeout=30.0)
+                # Run cleanup in the async executor with a bounded timeout
+                self._async_executor.run_async(self.cleanup, timeout=cleanup_timeout)
+            except TimeoutError as e:
+                cleanup_timed_out = True
+                logger.error(
+                    "Browser cleanup timed out after %.1fs; abandoning blocked "
+                    "browser portal: %s",
+                    cleanup_timeout,
+                    e,
+                )
             except Exception as e:
                 logger.warning(f"Error during browser cleanup: {e}")
             finally:
@@ -929,8 +968,15 @@ class BrowserToolExecutor(ToolExecutor[BrowserAction, BrowserObservation]):
                     except Exception:
                         pass
                 try:
-                    # Always close the async executor
-                    self._async_executor.close()
+                    # Always close the async executor; bound wait when cleanup
+                    # already timed out or a shorter cleanup timeout was configured.
+                    if cleanup_timed_out or cleanup_timeout < DEFAULT_CLOSE_TIMEOUT:
+                        remaining = max(0.05, deadline - time.monotonic())
+                        self._async_executor.close(
+                            timeout=min(DEFAULT_CLOSE_TIMEOUT, remaining)
+                        )
+                    else:
+                        self._async_executor.close()
                 finally:
                     if shared_close_lock_acquired:
                         self._release_shared_executor_creation_lock()
@@ -974,6 +1020,9 @@ class BrowserToolExecutor(ToolExecutor[BrowserAction, BrowserObservation]):
     def __del__(self):
         """Cleanup on deletion."""
         try:
+            owners = getattr(self, "_lease_owners", None)
+            if owners:
+                owners.clear()
             self.close()
         except Exception:
             pass  # Ignore cleanup errors during deletion
