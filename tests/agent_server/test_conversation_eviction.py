@@ -2,8 +2,10 @@
 
 import asyncio
 import time
+from uuid import UUID
 
 import pytest
+from pydantic import SecretStr
 
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.conversation_service import ConversationService
@@ -14,8 +16,15 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.pub_sub import Subscriber
 from openhands.sdk import LLM, Agent, Event
+from openhands.sdk.agent import ACPAgent
 from openhands.sdk.credential import ResolvedCredential
-from openhands.sdk.security.confirmation_policy import NeverConfirm
+from openhands.sdk.secret import StaticSecret
+from openhands.sdk.security.confirmation_policy import AlwaysConfirm, NeverConfirm
+from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
+from openhands.sdk.security.toolshield_llm_analyzer import (
+    ToolShieldLLMSecurityAnalyzer,
+)
+from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.workspace import LocalWorkspace
 
 
@@ -312,3 +321,207 @@ async def test_eviction_preserves_reassigned_stored_metadata(tmp_path):
         rehydrated = await service.get_event_service(conversation_id)
         assert rehydrated is not None
         assert rehydrated.stored.title == "new-title"
+
+
+async def _evict(service: ConversationService, conversation_id: UUID) -> None:
+    assert service._event_services is not None
+    event_service = service._event_services[conversation_id]
+    event_service._last_active_monotonic = time.monotonic() - 10_000
+    await service._evict_idle_conversations(1800)
+
+
+async def _unload(service: ConversationService, conversation_id: UUID) -> None:
+    assert await service.unload_conversations(5) == (1, 0)
+
+
+async def _archive_then_unarchive(
+    service: ConversationService, conversation_id: UUID
+) -> None:
+    await service.set_conversation_archived(conversation_id, archived=True)
+    await service.set_conversation_archived(conversation_id, archived=False)
+
+
+def _codex_request(workspace_dir, credential: str, conversation_id=None):
+    workspace_dir.mkdir(exist_ok=True)
+    return StartConversationRequest(
+        conversation_id=conversation_id,
+        agent=ACPAgent(acp_command=["codex-acp"], acp_server="codex"),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        secrets={"CODEX_AUTH_JSON": StaticSecret(value=SecretStr(credential))},
+    )
+
+
+async def _secret_value(event_service, name: str) -> str | None:
+    sources = (await event_service.get_state()).secret_registry.secret_sources
+    return sources[name].get_value() if name in sources else None
+
+
+@pytest.mark.asyncio
+async def test_credential_posted_on_a_load_that_cannot_decrypt_is_not_evicted(
+    tmp_path,
+):
+    """A credential a client posts again, to a server whose key cannot read
+    the saved state, is held in memory only: saving it would write what could
+    not be read as missing. Nothing else has it, so the conversation stays
+    loaded until the state is saved."""
+    conversations_dir = tmp_path / "conversations"
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=Cipher("first-key")
+    ) as service:
+        info, _ = await service.start_conversation(
+            _codex_request(tmp_path / "workspace", "first-value")
+        )
+    base_state = conversations_dir / info.id.hex / "base_state.json"
+    saved = base_state.read_bytes()
+
+    async with ConversationService(
+        conversations_dir=conversations_dir,
+        conversation_idle_ttl_seconds=1800,
+        cipher=Cipher("other-key"),
+    ) as service:
+        await service.start_conversation(
+            _codex_request(tmp_path / "workspace", "posted-again", info.id)
+        )
+        assert service._event_services is not None
+        event_service = service._event_services[info.id]
+        await _evict(service, info.id)
+
+        assert info.id in service._event_services
+        assert await _secret_value(event_service, "CODEX_AUTH_JSON") == "posted-again"
+        assert base_state.read_bytes() == saved
+
+        # Any change of the state saves it, and the credential with it.
+        await event_service.set_max_budget_per_run(5.0)
+        await _evict(service, info.id)
+
+        assert info.id not in service._event_services
+        rehydrated = await service.get_event_service(info.id)
+        assert rehydrated is not None
+        assert await _secret_value(rehydrated, "CODEX_AUTH_JSON") == "posted-again"
+
+
+@pytest.mark.asyncio
+async def test_conversation_loaded_under_another_key_without_new_secrets_is_evicted(
+    tmp_path,
+):
+    """A load that cannot decrypt and is given nothing holds nothing a reload
+    would lose, so it is evicted like any other idle conversation."""
+    conversations_dir = tmp_path / "conversations"
+    async with ConversationService(
+        conversations_dir=conversations_dir, cipher=Cipher("first-key")
+    ) as service:
+        info, _ = await service.start_conversation(
+            _make_request(tmp_path / "workspace").model_copy(
+                update={"secrets": {"TOKEN": StaticSecret(value=SecretStr("v"))}}
+            )
+        )
+
+    async with ConversationService(
+        conversations_dir=conversations_dir,
+        conversation_idle_ttl_seconds=1800,
+        cipher=Cipher("other-key"),
+    ) as service:
+        assert await service.get_event_service(info.id) is not None
+        await _evict(service, info.id)
+
+        assert service._event_services is not None
+        assert info.id not in service._event_services
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leave_memory", [_evict, _unload, _archive_then_unarchive])
+async def test_reload_keeps_runtime_policy_analyzer_and_secrets(tmp_path, leave_memory):
+    """What a client set after creation is still in force once the
+    conversation has left memory (idle eviction, an explicit unload, or
+    archive and unarchive) and is loaded again (#4810)."""
+    conversations_dir = tmp_path / "conversations"
+    request = _make_request(tmp_path / "workspace").model_copy(
+        update={"secrets": {"TOKEN": StaticSecret(value=SecretStr("start-value"))}}
+    )
+
+    async with ConversationService(
+        conversations_dir=conversations_dir,
+        conversation_idle_ttl_seconds=1800,
+        cipher=Cipher("eviction-key"),
+    ) as service:
+        info, _ = await service.start_conversation(request)
+        assert service._event_services is not None
+        event_service = service._event_services[info.id]
+        await event_service.set_confirmation_policy(AlwaysConfirm())
+        await event_service.set_security_analyzer(LLMSecurityAnalyzer())
+        await event_service.update_secrets(
+            {"TOKEN": "runtime-value", "ADDED": "added-value"}
+        )
+
+        await leave_memory(service, info.id)
+        assert info.id not in service._event_services
+
+        rehydrated = await service.get_event_service(info.id)
+        assert rehydrated is not None
+        state = await rehydrated.get_state()
+        assert isinstance(state.confirmation_policy, AlwaysConfirm)
+        assert isinstance(state.security_analyzer, LLMSecurityAnalyzer)
+        sources = state.secret_registry.secret_sources
+        assert sources["TOKEN"].get_value() == "runtime-value"
+        assert sources["ADDED"].get_value() == "added-value"
+
+
+@pytest.mark.asyncio
+async def test_conversation_whose_secrets_cannot_be_reloaded_is_not_evicted(tmp_path):
+    """Without a cipher base_state.json has no secret values. The loaded
+    conversation is their only copy, so it stays loaded."""
+    request = _make_request(tmp_path / "workspace").model_copy(
+        update={"secrets": {"TOKEN": StaticSecret(value=SecretStr("start-value"))}}
+    )
+
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations",
+        conversation_idle_ttl_seconds=1800,
+    ) as service:
+        info, _ = await service.start_conversation(request)
+        assert service._event_services is not None
+        event_service = service._event_services[info.id]
+
+        event_service._last_active_monotonic = time.monotonic() - 10_000
+        await service._evict_idle_conversations(1800)
+
+        assert service._event_services[info.id] is event_service
+        token = (await event_service.get_state()).secret_registry.secret_sources
+        assert token["TOKEN"].get_value() == "start-value"
+
+
+@pytest.mark.asyncio
+async def test_conversation_whose_analyzer_key_cannot_be_reloaded_is_not_evicted(
+    tmp_path,
+):
+    """Without a cipher the key inside a security analyzer is not saved
+    either, and an analyzer without its key rates nothing. The conversation
+    stays loaded."""
+    request = _make_request(tmp_path / "workspace").model_copy(
+        update={
+            "security_analyzer": ToolShieldLLMSecurityAnalyzer(
+                llm=LLM(
+                    model="openai/guard",
+                    api_key=SecretStr("guard-key"),
+                    usage_id="guard",
+                )
+            )
+        }
+    )
+
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations",
+        conversation_idle_ttl_seconds=1800,
+    ) as service:
+        info, _ = await service.start_conversation(request)
+        assert service._event_services is not None
+        event_service = service._event_services[info.id]
+
+        event_service._last_active_monotonic = time.monotonic() - 10_000
+        await service._evict_idle_conversations(1800)
+
+        assert service._event_services[info.id] is event_service
+        analyzer = (await event_service.get_state()).security_analyzer
+        assert isinstance(analyzer, ToolShieldLLMSecurityAnalyzer)
+        assert isinstance(analyzer.llm.api_key, SecretStr)
+        assert analyzer.llm.api_key.get_secret_value() == "guard-key"

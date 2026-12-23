@@ -435,7 +435,6 @@ async def test_archive_keeps_metadata_written_by_stopping_runtime(
     stored = StoredConversation(
         id=conversation_id,
         workspace=LocalWorkspace(working_dir="/workspace"),
-        confirmation_policy=NeverConfirm(),
     )
     (directory / "meta.json").write_text(stored.model_dump_json())
     (directory / "base_state.json").write_text(
@@ -443,7 +442,7 @@ async def test_archive_keeps_metadata_written_by_stopping_runtime(
             id=conversation_id,
             agent=Agent(llm=LLM(model="test-model"), tools=[]),
             workspace=stored.workspace,
-            confirmation_policy=stored.confirmation_policy,
+            confirmation_policy=NeverConfirm(),
         ).model_dump_json()
     )
 
@@ -474,6 +473,66 @@ async def test_archive_keeps_metadata_written_by_stopping_runtime(
     persisted = json.loads((directory / "meta.json").read_text())
     assert persisted["title"] == "Title set by runtime"
     assert persisted["archived_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_archive_keeps_what_another_runtime_version_wrote(tmp_path, monkeypatch):
+    """The host archives without loading the conversation, so keys its own
+    record does not have are the runtime's to keep: an older runtime re-reads
+    its policy, analyzer and secrets from meta.json on its next load."""
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistence"))
+    config = Config(
+        conversations_path=tmp_path / "conversations",
+        secret_key=SecretStr("outer-key"),
+    )
+    conversation_id = uuid4()
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
+    registry.provisioning.create(conversation_id)
+    directory = registry.conversation_dir(conversation_id)
+    directory.mkdir(parents=True)
+    stored = StoredConversation(
+        id=conversation_id,
+        workspace=LocalWorkspace(working_dir="/workspace"),
+    )
+    older_runtime_keys = {
+        "confirmation_policy": {"kind": "AlwaysConfirm"},
+        "security_analyzer": {"kind": "LLMSecurityAnalyzer"},
+        "secrets": {"TOKEN": {"kind": "StaticSecret", "value": "gAAAAA-cipher-text"}},
+    }
+    (directory / "meta.json").write_text(
+        json.dumps({**json.loads(stored.model_dump_json()), **older_runtime_keys})
+    )
+    (directory / "base_state.json").write_text(
+        ConversationState(
+            id=conversation_id,
+            agent=Agent(llm=LLM(model="test-model"), tools=[]),
+            workspace=stored.workspace,
+        ).model_dump_json()
+    )
+    registry.stop = AsyncMock()
+
+    app = FastAPI()
+    add_domain_error_handler(app)
+    app.include_router(docker_conversation_router, prefix="/api")
+    async with ConversationService(
+        conversations_dir=config.conversations_path
+    ) as service:
+        install_test_context(
+            app, conversation_registry=registry, conversation_service=service
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            for action, archived in (("archive", True), ("unarchive", False)):
+                response = await client.post(
+                    f"/api/conversations/{conversation_id}/{action}"
+                )
+                assert response.status_code == 200
+                persisted = json.loads((directory / "meta.json").read_text())
+                assert (persisted["archived_at"] is not None) is archived
+                assert {key: persisted[key] for key in older_runtime_keys} == (
+                    older_runtime_keys
+                )
 
 
 def test_archived_conversation_cannot_start_a_runtime(tmp_path, monkeypatch):
@@ -1063,7 +1122,6 @@ async def test_expiration_is_independent_of_archive_and_unarchive(
     stored = StoredConversation(
         id=conversation_id,
         workspace=LocalWorkspace(working_dir=str(workspace)),
-        confirmation_policy=NeverConfirm(),
     )
     (directory / "meta.json").write_text(stored.model_dump_json())
     state = directory / "base_state.json"
@@ -1072,7 +1130,7 @@ async def test_expiration_is_independent_of_archive_and_unarchive(
             id=conversation_id,
             agent=Agent(llm=LLM(model="test-model"), tools=[]),
             workspace=stored.workspace,
-            confirmation_policy=stored.confirmation_policy,
+            confirmation_policy=NeverConfirm(),
         ).model_dump_json()
     )
     old = time.time() - 2 * 86400
