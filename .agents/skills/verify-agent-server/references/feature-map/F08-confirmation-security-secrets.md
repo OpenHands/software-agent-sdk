@@ -62,7 +62,7 @@ Routes: `POST /api/conversations/{conversation_id}/events/respond_to_confirmatio
 - `F08.fork-after-restart`: a fork made after a server restart has the source's current confirmation policy, security analyzer and secrets (runtime changes included) in its own `base_state.json`, and its commands get the current secret value.
 - `F08.child-inherits-current`: a child started with `POST .../children` has the parent's current confirmation policy, security analyzer and secrets (runtime changes included), its commands get the current secret value, and its `meta.json` has none of them.
 - `F08.reload-after-pause`: a policy and an analyzer set at runtime are still in force after `POST /api/conversations/prepare-for-sandbox-pause` unloads the conversation and the next request loads it again.
-- `F08.reload-after-unload`: a policy, an analyzer and a secret set at runtime are still in force after `POST /api/conversations/unload` closes the conversation, and again after it is archived and unarchived.
+- `F08.reload-after-unload`: a policy and an analyzer set at runtime are still in force, and a secret added at runtime is still in the registry, after `POST /api/conversations/unload` closes the conversation, and again after it is archived and unarchived.
 - `F08.upgrade-from-release`: conversations created and never run by the last release that kept start-time secrets in `meta.json` keep their start-time secret, policy and analyzer after the same state is restarted on this checkout.
 
 ## How to get to it (agent POV)
@@ -1345,7 +1345,8 @@ KID=$(control-agent-server api POST /api/conversations \
   `AlwaysConfirm`; with no analyzer every action is rated `UNKNOWN`, so
   `ConfirmRisky` asks for every action unless `confirm_unknown` is false.
 - Secret values come back as `null` in GET (masked) and as cipher text in
-  `base_state.json`. Without `OH_SECRET_KEY` and without a session key there
+  `base_state.json`. Without `OH_SECRET_KEY` and without a session key
+  (a server authenticated only by key hashes or JWT public keys has none) there
   is no cipher: secrets (and the agent's LLM `api_key`) are saved as the
   `**********` placeholder and are gone after a restart, while GET looks the
   same (`F08.secrets-no-cipher`). The loaded conversation is then the only

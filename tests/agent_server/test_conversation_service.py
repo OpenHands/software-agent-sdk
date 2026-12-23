@@ -6113,3 +6113,45 @@ async def test_acp_startup_failure_yields_one_typed_error_event(tmp_path):
         ]
         assert errors == [("ACPSpawnError", "agent")]
         assert state.execution_status == ConversationExecutionStatus.ERROR
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "on_disk", [None, b"{not json", b"[1, 2]"], ids=["missing", "unparsable", "list"]
+)
+async def test_archive_of_an_unloaded_conversation_survives_a_bad_meta_file(
+    tmp_path, on_disk
+):
+    """The archive of an unloaded conversation reads meta.json to keep keys this
+    server does not own. A file it cannot use costs those keys, not the
+    archive."""
+    conversation_id = uuid4()
+    directory = tmp_path / "conversations" / conversation_id.hex
+    directory.mkdir(parents=True)
+    stored = StoredConversation(
+        id=conversation_id, workspace=LocalWorkspace(working_dir=str(tmp_path))
+    )
+    meta_file = directory / "meta.json"
+    meta_file.write_text(stored.model_dump_json())
+    (directory / "base_state.json").write_text(
+        ConversationState(
+            id=conversation_id,
+            agent=Agent(llm=LLM(model="gpt-4o", usage_id="test-llm"), tools=[]),
+            workspace=stored.workspace,
+        ).model_dump_json()
+    )
+
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations"
+    ) as service:
+        if on_disk is None:
+            meta_file.unlink()
+        else:
+            meta_file.write_bytes(on_disk)
+
+        info = await service.set_conversation_archived(conversation_id, archived=True)
+
+    assert info is not None
+    persisted = json.loads(meta_file.read_text())
+    assert persisted["id"] == conversation_id.hex
+    assert persisted["archived_at"] is not None

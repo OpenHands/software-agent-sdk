@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
 import sys
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -196,10 +198,14 @@ async def test_archive_before_the_first_load_keeps_secrets_an_older_server_left(
     ) as service:
         if not archived_by_older_server:
             await service.set_conversation_archived(info.id, archived=True)
-            assert "ONLY_IN_META" in json.loads(meta_file.read_text())["secrets"]
+            on_disk = json.loads(meta_file.read_text())
+            assert on_disk["archived_at"] is not None
+            assert "ONLY_IN_META" in on_disk["secrets"]
         assert await service.get_event_service(info.id) is None
         await service.set_conversation_archived(info.id, archived=False)
-        assert "ONLY_IN_META" in json.loads(meta_file.read_text())["secrets"]
+        on_disk = json.loads(meta_file.read_text())
+        assert on_disk["archived_at"] is None
+        assert "ONLY_IN_META" in on_disk["secrets"]
 
         restored = await service.get_event_service(info.id)
         assert restored is not None
@@ -209,6 +215,91 @@ async def test_archive_before_the_first_load_keeps_secrets_an_older_server_left(
     assert "secrets" not in json.loads(meta_file.read_text())
     base_state = json.loads((meta_file.parent / "base_state.json").read_text())
     assert "ONLY_IN_META" in base_state["secret_registry"]["secret_sources"]
+
+
+_NON_UTF8_LOCALE_SCRIPT = """
+import asyncio, json, sys
+from pathlib import Path
+
+from pydantic import SecretStr
+
+from openhands.agent_server.conversation_service import ConversationService
+from openhands.sdk import LLM, Agent
+from openhands.sdk.conversation.request import StartConversationRequest
+from openhands.sdk.secret import StaticSecret
+from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.workspace import LocalWorkspace
+
+root = Path(sys.argv[1])
+cipher = Cipher("restore-mutations-key")
+
+
+def service():
+    return ConversationService(conversations_dir=root / "conversations", cipher=cipher)
+
+
+async def main():
+    ids = []
+    async with service() as created:
+        for _ in range(2):
+            info, _ = await created.start_conversation(
+                StartConversationRequest(
+                    agent=Agent(llm=LLM(model="gpt-4o", usage_id="test-llm"), tools=[]),
+                    workspace=LocalWorkspace(working_dir=str(root / "workspace")),
+                )
+            )
+            ids.append(info.id)
+    for conversation_id in ids:
+        meta_file = root / "conversations" / conversation_id.hex / "meta.json"
+        meta = json.loads(meta_file.read_bytes())
+        meta["title"] = "\\u3053\\u3093\\u306b\\u3061\\u306f"
+        meta["secrets"] = {
+            "ONLY_IN_META": StaticSecret(value=SecretStr("legacy-value")).model_dump(
+                mode="json", context={"cipher": cipher}
+            )
+        }
+        meta_file.write_bytes(json.dumps(meta, ensure_ascii=False).encode("utf-8"))
+
+    async with service() as restarted:
+        loaded_first, archived_first = ids
+        await restarted.set_conversation_archived(archived_first, archived=True)
+        await restarted.set_conversation_archived(archived_first, archived=False)
+        for name, conversation_id in zip(("LOADED", "ARCHIVED"), ids):
+            restored = await restarted.get_event_service(conversation_id)
+            secrets = (await restored.get_state()).secret_registry.secret_sources
+            print(name, secrets["ONLY_IN_META"].get_value())
+
+
+asyncio.run(main())
+"""
+
+
+def test_meta_json_is_read_as_utf8_whatever_the_locale(tmp_path):
+    """meta.json is UTF-8, and a title can put non-ASCII text in it. The two
+    places that read it for an older server's secrets (the first load, and the
+    archive of an unloaded conversation) must not use the locale's encoding.
+    Only a child interpreter can have another default encoding."""
+    (tmp_path / "workspace").mkdir()
+    env = {
+        **os.environ,
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONIOENCODING": "utf-8",
+        "OPENHANDS_SUPPRESS_BANNER": "1",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", _NON_UTF8_LOCALE_SCRIPT, str(tmp_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "LOADED legacy-value" in result.stdout
+    assert "ARCHIVED legacy-value" in result.stdout
 
 
 @pytest.mark.asyncio

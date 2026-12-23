@@ -500,7 +500,7 @@ If `OH_SECRET_KEY` is not set:
 - Secrets will be redacted (masked) in stored conversations
 - When the server restarts, encrypted secrets cannot be decrypted and will be `None`
 - Conversations will need to be recreated with fresh API keys
-- With no session API key to fall back on either, the server has no encryption key at all. That includes a server authenticated only by `session_api_key_hashes` or `auth_public_keys`. A conversation's secret values then exist only in its loaded state. A conversation that holds secrets, or a security analyzer with a key of its own, is not unloaded when idle, so it stays in memory until the server stops. Closing a loaded conversation loses the values, as a restart does: a sandbox pause, `POST /api/conversations/unload`, and archiving (the conversation comes back without them when it is unarchived). A fork receives its source's secrets and the key inside its security analyzer from memory, but not the agent's own key.
+- With no session API key to fall back on either, the server has no encryption key at all. That includes a server authenticated only by `session_api_key_hashes` or `auth_public_keys`. A conversation's secret values then exist only in its loaded state. A conversation that holds secrets, or a security analyzer with a key of its own, is not unloaded when idle, so it stays in memory until it is closed or deleted, or the server stops. Closing a loaded conversation loses the values, as a restart does: a sandbox pause, `POST /api/conversations/unload`, and archiving (the conversation comes back without them when it is unarchived). A fork receives its source's secrets and the key inside its security analyzer from memory, but not the agent's own key.
 
 ### Webhook Configuration
 

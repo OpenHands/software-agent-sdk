@@ -433,14 +433,14 @@ class EventService:
         """
         try:
             entries = _LegacyMetaSecrets.model_validate_json(
-                (self.conversation_dir / "meta.json").read_text()
+                (self.conversation_dir / "meta.json").read_bytes()
             ).secrets
         except (OSError, ValidationError):
             return {}
         if not entries:
             return {}
         try:
-            base_state = json.loads((self.conversation_dir / BASE_STATE).read_text())
+            base_state = json.loads((self.conversation_dir / BASE_STATE).read_bytes())
         except FileNotFoundError:
             base_state = None
         except (OSError, ValueError):

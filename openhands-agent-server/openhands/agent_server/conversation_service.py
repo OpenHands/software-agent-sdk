@@ -609,18 +609,20 @@ def _stored_metadata_signature(stored: StoredConversation) -> int:
 
 
 def _write_unloaded_meta(meta_file: Path, metadata: dict[str, Any]) -> None:
-    """Write the record of a conversation this server has not loaded.
+    """Write the record of a conversation that is not loaded on this server.
 
     Keys of the file that the record lacks are another server version's, such
     as an older server's start-time secrets. They stay until a load takes them
     over.
     """
     try:
-        on_disk = json.loads(meta_file.read_text())
+        on_disk = json.loads(meta_file.read_bytes())
     except (OSError, ValueError):
         on_disk = None
     if isinstance(on_disk, dict):
         metadata = {**on_disk, **metadata}
+    else:
+        logger.warning("Could not read %s; writing this server's record", meta_file)
     atomic_write_text(meta_file, json.dumps(metadata))
 
 
