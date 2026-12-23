@@ -435,3 +435,36 @@ def test_include_default_tools_serialization_default() -> None:
     # Default should include FinishTool only; ThinkTool is opt-in
     assert "include_default_tools" in agent_dict
     assert set(agent_dict["include_default_tools"]) == {"FinishTool"}
+
+
+def test_agent_router_llm_route_secrets_decrypt_on_rehydrate() -> None:
+    """RouterLLM route api_key values are decrypted when the agent is re-validated.
+
+    Regression test for saved conversations whose agent uses a RouterLLM: the
+    nested ``model_validate_router`` call must receive the cipher context so the
+    routes' encrypted ``api_key`` values are decrypted instead of being used as
+    Fernet tokens.
+    """
+    from openhands.sdk.llm.router import RouterLLM
+    from openhands.sdk.utils.cipher import Cipher
+    from openhands.sdk.utils.pydantic_secrets import cipher_context
+
+    router = RouterLLM(
+        llms_for_routing={
+            "a": LLM(model="test-model-a", api_key="secret-a", usage_id="a"),
+            "b": LLM(model="test-model-b", api_key="secret-b", usage_id="b"),
+        }
+    )
+    agent = Agent(llm=router, tools=[])
+    cipher = Cipher(secret_key="test-router-encryption-key")
+
+    dumped = json.loads(agent.model_dump_json(context=cipher_context(cipher)))
+    stored = dumped["llm"]["llms_for_routing"]["a"]["api_key"]
+    assert stored != "secret-a"
+
+    restored = AgentBase.model_validate(dumped, context=cipher_context(cipher))
+    assert isinstance(restored.llm, RouterLLM)
+    for name, expected in (("a", "secret-a"), ("b", "secret-b")):
+        key = restored.llm.llms_for_routing[name].api_key
+        assert key is not None
+        assert key.get_secret_value() == expected
