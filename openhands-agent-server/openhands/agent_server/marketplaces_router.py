@@ -13,6 +13,7 @@ from typing import Final, Literal
 from fastapi import APIRouter, Depends, Request, Response, status
 from pydantic import BaseModel, Field, ValidationError
 
+from openhands.agent_server.access import reads
 from openhands.agent_server.canvas_extensions.installed import (
     list_installed_canvas_extensions,
 )
@@ -165,6 +166,7 @@ class InstallMarketplaceEntryResponse(BaseModel):
     response_model=list[MarketplaceSource],
     responses=error_responses({Conflict: _UNREADABLE}),
 )
+@reads
 async def list_marketplaces(
     config: Config = Depends(get_config),
     store: FileSettingsStore = Depends(get_settings_store),
@@ -324,6 +326,7 @@ def refresh_marketplace(
     return describe(source)
 
 
+# Not @reads: acts with the stored marketplace token.
 @marketplaces_router.get(
     "/catalog",
     response_model=CombinedMarketplaceCatalog,

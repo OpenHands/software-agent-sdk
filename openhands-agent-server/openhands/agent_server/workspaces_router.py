@@ -11,6 +11,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from openhands.agent_server.access import reads
 from openhands.agent_server.dependencies import get_workspaces_store
 from openhands.agent_server.persistence import (
     FileWorkspacesStore,
@@ -62,6 +63,7 @@ def _to_response(persisted: PersistedWorkspaces) -> WorkspacesListResponse:
     response_model=WorkspacesListResponse,
     response_model_exclude_none=True,
 )
+@reads
 async def list_workspaces(
     store: FileWorkspacesStore = Depends(get_workspaces_store),
 ) -> WorkspacesListResponse:

@@ -19,9 +19,12 @@ from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
 from openhands.agent_server import sockets
+from openhands.agent_server.access import authorize
+from openhands.agent_server.auth import Principal, Role
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_config, get_conversation_service
+from openhands.agent_server.event_service import hide_llm_headers
 from openhands.agent_server.exceptions import CredentialBindingActivationRequired
 from openhands.agent_server.pub_sub import MaxSubscribersError, Subscriber
 from openhands.agent_server.session_protocol import (
@@ -41,6 +44,7 @@ from openhands.agent_server.sockets import (
     _close_subscribed_websocket,
     _is_auth_control_message,
     _is_websocket_connected,
+    _receive_json_until_expiry,
     _safe_close_websocket,
 )
 from openhands.sdk import Event, Message
@@ -51,6 +55,7 @@ from openhands.sdk.agent.stream_context import (
     StreamStarted,
 )
 from openhands.sdk.conversation.event_store import EventLog
+from openhands.sdk.errors import Conflict
 from openhands.sdk.event import StreamingDeltaEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 
@@ -217,6 +222,7 @@ class _SessionSubscriber(Subscriber[Event]):
 
     writer: _ConnectionWriter
     events: EventLog
+    reader: bool = False
 
     _buffer: list[Event] | None = field(default_factory=list, init=False)
     _through_seq: int | None = field(default=None, init=False)
@@ -254,11 +260,14 @@ class _SessionSubscriber(Subscriber[Event]):
         ):
             return
         frame: SessionFrameBase = (
-            TransientFrame(event=event)
+            TransientFrame(event=self._shown(event))
             if seq is None
-            else DurableFrame(seq=seq, event=event)
+            else DurableFrame(seq=seq, event=self._shown(event))
         )
         self.writer.send(frame)
+
+    def _shown(self, event: Event) -> Event:
+        return hide_llm_headers(event) if self.reader else event
 
     def _seq_of(self, event: Event) -> int | None:
         """The event's seq (its on-disk index), or None if it is not persisted.
@@ -380,7 +389,11 @@ def _read_page(events: EventLog, start: int, stop: int) -> list[tuple[int, Event
 
 
 async def _replay(
-    events: EventLog, start: int, stop: int, writer: _ConnectionWriter
+    events: EventLog,
+    start: int,
+    stop: int,
+    writer: _ConnectionWriter,
+    reader: bool = False,
 ) -> bool:
     """Send ``[start, stop)`` from disk, in pages, yielding between them."""
     loop = asyncio.get_running_loop()
@@ -390,6 +403,8 @@ async def _replay(
             None, _read_page, events, page_start, page_stop
         )
         for seq, event in page:
+            if reader:
+                event = hide_llm_headers(event)
             if not writer.send(DurableFrame(seq=seq, event=event)):
                 return False
             # Per frame, not per page: only the writer task drains pending
@@ -419,15 +434,25 @@ async def session_socket(
     conv_service: ConversationService = Depends(get_conversation_service),
 ):
     """Session socket: durable events in an envelope, on one ordered channel."""
-    if not await _accept_authenticated_websocket(websocket, session_api_key, config):
+    principal = await _accept_authenticated_websocket(
+        websocket, session_api_key, config, allow_read=True
+    )
+    if principal is None:
         return
 
     logger.info("session_socket_connected: %s after_seq=%s", conversation_id, after_seq)
     try:
-        event_service = await conv_service.get_event_service(conversation_id)
+        event_service = await conv_service.get_event_service(
+            conversation_id, wake=principal.role is Role.WRITE
+        )
     except CredentialBindingActivationRequired:
         await _safe_close_websocket(
             websocket, code=1013, reason="credential_binding_activation_required"
+        )
+        return
+    except Conflict:  # a reader never wakes an idle conversation
+        await _safe_close_websocket(
+            websocket, code=1013, reason="conversation_not_running"
         )
         return
     if event_service is None:
@@ -449,7 +474,9 @@ async def session_socket(
 
     writer = _ConnectionWriter(websocket)
     writer.start()
-    subscriber = _SessionSubscriber(writer=writer, events=events)
+    subscriber = _SessionSubscriber(
+        writer=writer, events=events, reader=principal.role is Role.READ
+    )
     # Error replies to early frames wait until sync and the replay are sent.
     writer.hold_replies()
 
@@ -458,7 +485,9 @@ async def session_socket(
     # a message sent meanwhile must be taken (and saved once the lock frees)
     # even if the client leaves before the snapshot is ready.
     inbound = asyncio.ensure_future(
-        _inbound_loop(conversation_id, websocket, event_service, writer)
+        _inbound_loop(
+            conversation_id, websocket, event_service, writer, config, principal
+        )
     )
 
     # Subscribe FIRST (buffering), then read the mark: no lock needed, since
@@ -505,7 +534,9 @@ async def session_socket(
         replayed = False
         if after_seq is not None and through_seq is not None:
             start = events.index_after_seq(after_seq)
-            if not await _replay(events, start, length, writer):
+            if not await _replay(
+                events, start, length, writer, principal.role is Role.READ
+            ):
                 return
             replayed = True
 
@@ -568,6 +599,8 @@ async def _inbound_loop(
     websocket: WebSocket,
     event_service,
     writer: _ConnectionWriter,
+    config: Config,
+    principal: Principal,
 ) -> None:
     """Read client messages until the peer or the writer gives up.
 
@@ -577,7 +610,9 @@ async def _inbound_loop(
     closed_waiter = asyncio.ensure_future(writer.closed_event.wait())
     try:
         while True:
-            receiver = asyncio.ensure_future(websocket.receive_json())
+            receiver = asyncio.ensure_future(
+                _receive_json_until_expiry(websocket, principal)
+            )
             done, _ = await asyncio.wait(
                 {receiver, closed_waiter}, return_when=asyncio.FIRST_COMPLETED
             )
@@ -616,6 +651,7 @@ async def _inbound_loop(
                 continue
 
             try:
+                authorize(config, principal, websocket)
                 message = Message.model_validate(data)
                 await _deliver(event_service, message)
             except WebSocketDisconnect:

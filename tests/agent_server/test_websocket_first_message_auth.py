@@ -26,6 +26,9 @@ def _make_mock_websocket(*, headers=None):
     ws.send_json = AsyncMock()
     ws.close = AsyncMock()
     ws.headers = headers or {}
+    # What the write log reads for a frame a token holder sends.
+    ws.scope = {"type": "websocket"}
+    ws.url.path = "/sockets/test"
     return ws
 
 
@@ -42,7 +45,7 @@ async def test_no_auth_configured_accepts_immediately():
         ws, session_api_key=None, config=config
     )
 
-    assert result is True
+    assert result is not None
     ws.accept.assert_called_once()
     ws.receive_text.assert_not_called()
 
@@ -60,7 +63,7 @@ async def test_legacy_query_param_valid_key():
         ws, session_api_key="sk-oh-valid", config=config
     )
 
-    assert result is True
+    assert result is not None
     ws.accept.assert_called_once()
     ws.receive_text.assert_not_called()
 
@@ -75,7 +78,7 @@ async def test_legacy_query_param_invalid_key():
         ws, session_api_key="sk-oh-wrong", config=config
     )
 
-    assert result is False
+    assert result is None
     ws.close.assert_called_once_with(code=4001, reason="Authentication failed")
     ws.accept.assert_not_called()
 
@@ -94,7 +97,7 @@ async def test_legacy_query_param_takes_precedence_over_first_message():
         ws, session_api_key="sk-oh-valid", config=config
     )
 
-    assert result is True
+    assert result is not None
     ws.accept.assert_called_once()
     # Should NOT read first message because query param already authenticated.
     ws.receive_text.assert_not_called()
@@ -113,7 +116,7 @@ async def test_legacy_header_valid_key():
         ws, session_api_key=None, config=config
     )
 
-    assert result is True
+    assert result is not None
     ws.accept.assert_called_once()
 
 
@@ -127,7 +130,7 @@ async def test_legacy_header_invalid_key():
         ws, session_api_key=None, config=config
     )
 
-    assert result is False
+    assert result is None
     ws.close.assert_called_once_with(code=4001, reason="Authentication failed")
 
 
@@ -148,7 +151,7 @@ async def test_first_message_auth_with_hashed_key(key, accepted):
         ws, session_api_key=None, config=config
     )
 
-    assert result is accepted
+    assert (result is not None) is accepted
     assert ws.close.called is not accepted
 
 
@@ -165,7 +168,7 @@ async def test_first_message_auth_valid_key():
         ws, session_api_key=None, config=config
     )
 
-    assert result is True
+    assert result is not None
     ws.accept.assert_called_once()
     ws.receive_text.assert_called_once()
 
@@ -183,7 +186,7 @@ async def test_first_message_auth_invalid_key():
         ws, session_api_key=None, config=config
     )
 
-    assert result is False
+    assert result is None
     ws.accept.assert_called_once()  # accepted before reading first message
     ws.close.assert_called_once_with(code=4001, reason="Authentication failed")
 
@@ -201,7 +204,7 @@ async def test_first_message_auth_wrong_type_field():
         ws, session_api_key=None, config=config
     )
 
-    assert result is False
+    assert result is None
 
 
 @pytest.mark.asyncio
@@ -215,7 +218,7 @@ async def test_first_message_auth_missing_key_field():
         ws, session_api_key=None, config=config
     )
 
-    assert result is False
+    assert result is None
 
 
 @pytest.mark.asyncio
@@ -230,7 +233,7 @@ async def test_legacy_empty_key_rejected_even_if_listed():
         ws, session_api_key="", config=config
     )
 
-    assert result is False
+    assert result is None
     ws.close.assert_called_once_with(code=4001, reason="Authentication failed")
     ws.accept.assert_not_called()
 
@@ -248,7 +251,7 @@ async def test_first_message_auth_empty_key_rejected_even_if_listed():
         ws, session_api_key=None, config=config
     )
 
-    assert result is False
+    assert result is None
     ws.close.assert_called_once_with(code=4001, reason="Authentication failed")
 
 
@@ -263,7 +266,7 @@ async def test_first_message_auth_malformed_json():
         ws, session_api_key=None, config=config
     )
 
-    assert result is False
+    assert result is None
     ws.close.assert_called_once_with(code=4001, reason="Authentication failed")
 
 
@@ -278,7 +281,7 @@ async def test_first_message_auth_client_disconnects():
         ws, session_api_key=None, config=config
     )
 
-    assert result is False
+    assert result is None
 
 
 @pytest.mark.asyncio
@@ -300,7 +303,7 @@ async def test_first_message_auth_timeout():
             ws, session_api_key=None, config=config
         )
 
-    assert result is False
+    assert result is None
     ws.close.assert_called_once_with(code=4001, reason="Authentication failed")
 
 
@@ -614,7 +617,7 @@ async def test_first_message_valid_jwt_is_accepted(jwt_config, es384):
     ws = _make_mock_websocket()
     ws.receive_text.return_value = json.dumps({"type": "auth", "token": es384.token()})
 
-    assert await _accept_authenticated_websocket(ws, None, jwt_config) is True
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is not None
 
 
 @pytest.mark.asyncio
@@ -630,7 +633,7 @@ async def test_first_message_bad_jwt_is_rejected(jwt_config, es384, token):
     token = token or es384.token(scope="init")
     ws.receive_text.return_value = json.dumps({"type": "auth", "token": token})
 
-    assert await _accept_authenticated_websocket(ws, None, jwt_config) is False
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is None
     ws.close.assert_called_once_with(code=4001, reason="Authentication failed")
 
 
@@ -643,7 +646,7 @@ async def test_first_message_session_key_still_accepted_next_to_public_keys(
         {"type": "auth", "session_api_key": "sk-oh-valid"}
     )
 
-    assert await _accept_authenticated_websocket(ws, None, jwt_config) is True
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is not None
 
 
 @pytest.mark.asyncio
@@ -653,14 +656,14 @@ async def test_first_message_jwt_in_session_key_field_is_rejected(jwt_config, es
         {"type": "auth", "session_api_key": es384.token()}
     )
 
-    assert await _accept_authenticated_websocket(ws, None, jwt_config) is False
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is None
 
 
 @pytest.mark.asyncio
 async def test_bearer_header_valid_jwt_is_accepted(jwt_config, es384):
     ws = _make_mock_websocket(headers={"authorization": f"Bearer {es384.token()}"})
 
-    assert await _accept_authenticated_websocket(ws, None, jwt_config) is True
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is not None
     ws.accept.assert_called_once()
     ws.receive_text.assert_not_called()
 
@@ -669,7 +672,7 @@ async def test_bearer_header_valid_jwt_is_accepted(jwt_config, es384):
 async def test_bearer_header_invalid_jwt_is_rejected_before_accept(jwt_config, es384):
     ws = _make_mock_websocket(headers={"authorization": f"Bearer {es384.token(exp=1)}"})
 
-    assert await _accept_authenticated_websocket(ws, None, jwt_config) is False
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is None
     ws.close.assert_called_once_with(code=4001, reason="Authentication failed")
     ws.accept.assert_not_called()
 
@@ -680,14 +683,14 @@ async def test_bearer_header_init_scope_jwt_is_rejected(jwt_config, es384):
         headers={"authorization": f"Bearer {es384.token(scope='init')}"}
     )
 
-    assert await _accept_authenticated_websocket(ws, None, jwt_config) is False
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is None
 
 
 @pytest.mark.asyncio
 async def test_query_param_jwt_is_rejected(jwt_config, es384):
     ws = _make_mock_websocket()
 
-    assert await _accept_authenticated_websocket(ws, es384.token(), jwt_config) is False
+    assert await _accept_authenticated_websocket(ws, es384.token(), jwt_config) is None
 
 
 @pytest.mark.asyncio
@@ -706,7 +709,7 @@ async def test_upgrade_request_credentials_are_deprecated(
     query_key = "sk-oh-valid" if upgrade_credential == "query" else None
     ws = _make_mock_websocket(headers=headers)
 
-    assert await _accept_authenticated_websocket(ws, query_key, jwt_config) is True
+    assert await _accept_authenticated_websocket(ws, query_key, jwt_config) is not None
 
     assert "deprecated" in caplog.text
 
@@ -717,7 +720,7 @@ async def test_first_message_credentials_are_not_deprecated(jwt_config, es384, c
     ws = _make_mock_websocket()
     ws.receive_text.return_value = json.dumps({"type": "auth", "token": es384.token()})
 
-    assert await _accept_authenticated_websocket(ws, None, jwt_config) is True
+    assert await _accept_authenticated_websocket(ws, None, jwt_config) is not None
 
     assert "deprecated" not in caplog.text
 

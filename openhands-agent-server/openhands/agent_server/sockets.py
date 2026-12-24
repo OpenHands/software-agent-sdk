@@ -19,6 +19,7 @@ authentication.  Three auth methods are supported (highest to lowest precedence)
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Literal
@@ -33,7 +34,8 @@ from fastapi import (
 )
 from starlette.websockets import WebSocketState
 
-from openhands.agent_server.auth import authenticate
+from openhands.agent_server.access import authorize
+from openhands.agent_server.auth import Principal, Role, authenticate
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
@@ -43,6 +45,7 @@ from openhands.agent_server.dependencies import (
     get_server_bash_event_service,
 )
 from openhands.agent_server.event_router import normalize_datetime_to_server_timezone
+from openhands.agent_server.event_service import hide_llm_headers
 from openhands.agent_server.exceptions import CredentialBindingActivationRequired
 from openhands.agent_server.models import (
     BashError,
@@ -53,6 +56,7 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.pub_sub import MaxSubscribersError, Subscriber
 from openhands.sdk import Event, Message
+from openhands.sdk.errors import Conflict
 from openhands.sdk.event import StreamingDeltaEvent
 from openhands.sdk.event.conversation_state import (
     FULL_STATE_KEY,
@@ -105,8 +109,13 @@ async def _accept_authenticated_websocket(
     websocket: WebSocket,
     session_api_key: str | None,
     config: Config,
-) -> bool:
+    allow_read: bool = False,
+) -> Principal | None:
     """Authenticate and accept the socket, or close with an auth error.
+
+    Returns who the socket was authenticated as, or ``None`` once closed.
+    With ``allow_read`` an ``api:read`` token is accepted; the caller must then
+    check each inbound frame with :func:`authorize`.
 
     Authentication is attempted in the following order:
 
@@ -119,25 +128,29 @@ async def _accept_authenticated_websocket(
     because raw WebSocket requires ``accept()`` before any frames can be read.
     """
     # Nothing presented: only a server that requires no credential passes.
-    if authenticate(config) is not None:
+    principal = authenticate(config)
+    if principal is not None:
         await websocket.accept()
-        return True
+        return principal
 
     resolved_key = _resolve_websocket_session_api_key(websocket, session_api_key)
     bearer_token = _websocket_bearer_token(websocket)
 
     # Credential supplied on the upgrade request (query param or headers).
     if resolved_key is not None or bearer_token is not None:
-        if authenticate(config, resolved_key, bearer_token=bearer_token) is not None:
+        principal = authenticate(
+            config, resolved_key, bearer_token=bearer_token, allow_read=allow_read
+        )
+        if principal is not None:
             logger.warning(
                 "Credentials passed on the WebSocket upgrade request (query "
                 "param or headers) are deprecated. Use first-message auth instead."
             )
             await websocket.accept()
-            return True
+            return principal
         logger.warning("WebSocket authentication failed: invalid credential")
         await websocket.close(code=4001, reason="Authentication failed")
-        return False
+        return None
 
     # First-message auth: we must accept() before reading frames because the
     # WebSocket protocol requires the handshake to complete first.  The legacy
@@ -157,19 +170,19 @@ async def _accept_authenticated_websocket(
         await _safe_close_websocket(
             websocket, code=4001, reason="Authentication failed"
         )
-        return False
+        return None
     except json.JSONDecodeError:
         logger.warning("WebSocket first-message auth failed: malformed JSON")
         await _safe_close_websocket(
             websocket, code=4001, reason="Authentication failed"
         )
-        return False
+        return None
     except WebSocketDisconnect:
         logger.warning("WebSocket first-message auth failed: client disconnected")
         await _safe_close_websocket(
             websocket, code=4001, reason="Authentication failed"
         )
-        return False
+        return None
 
     if not isinstance(data, dict):
         logger.warning(
@@ -178,31 +191,30 @@ async def _accept_authenticated_websocket(
         await _safe_close_websocket(
             websocket, code=4001, reason="Authentication failed"
         )
-        return False
+        return None
     if data.get("type") != "auth":
         logger.warning("WebSocket first-message auth failed: wrong message type")
         await _safe_close_websocket(
             websocket, code=4001, reason="Authentication failed"
         )
-        return False
+        return None
     presented_key = data.get("session_api_key")
     presented_token = data.get("token")
-    if (
-        authenticate(
-            config,
-            presented_key if isinstance(presented_key, str) else None,
-            bearer_token=presented_token if isinstance(presented_token, str) else None,
-        )
-        is None
-    ):
+    principal = authenticate(
+        config,
+        presented_key if isinstance(presented_key, str) else None,
+        bearer_token=presented_token if isinstance(presented_token, str) else None,
+        allow_read=allow_read,
+    )
+    if principal is None:
         logger.warning("WebSocket first-message auth failed: invalid credential")
         await _safe_close_websocket(
             websocket, code=4001, reason="Authentication failed"
         )
-        return False
+        return None
 
     logger.info("WebSocket authenticated via first-message auth")
-    return True
+    return principal
 
 
 @conversation_sockets_router.websocket("/events/{conversation_id}")
@@ -260,17 +272,25 @@ async def events_socket(
             backward compatibility - if True and resend_mode is None, behaves
             as resend_mode='all'.
     """
-    if not await _accept_authenticated_websocket(websocket, session_api_key, config):
+    principal = await _accept_authenticated_websocket(
+        websocket, session_api_key, config, allow_read=True
+    )
+    if principal is None:
         return
 
     logger.info(f"Event Websocket Connected: {conversation_id}")
     try:
-        event_service = await conv_service.get_event_service(conversation_id)
+        event_service = await conv_service.get_event_service(
+            conversation_id, wake=principal.role is Role.WRITE
+        )
     except CredentialBindingActivationRequired:
         await websocket.close(
             code=1013,
             reason="credential_binding_activation_required",
         )
+        return
+    except Conflict:  # a reader never wakes an idle conversation
+        await websocket.close(code=1013, reason="conversation_not_running")
         return
     if event_service is None:
         logger.warning(f"Converation not found: {conversation_id}")
@@ -278,7 +298,9 @@ async def events_socket(
         return
 
     subscriber = _WebSocketSubscriber(
-        websocket, buffering=resend_mode is not None or resend_all
+        websocket,
+        buffering=resend_mode is not None or resend_all,
+        reader=principal.role is Role.READ,
     )
     try:
         subscriber_id = await event_service.subscribe_to_events(subscriber)
@@ -332,7 +354,7 @@ async def events_socket(
         # Listen for messages over the socket
         while True:
             try:
-                data = await websocket.receive_json()
+                data = await _receive_json_until_expiry(websocket, principal)
                 if _is_auth_control_message(data):
                     logger.debug(
                         "ignoring redundant auth control frame: %s",
@@ -340,6 +362,7 @@ async def events_socket(
                     )
                     continue
                 logger.info(f"Received message: {conversation_id}")
+                authorize(config, principal, websocket)
                 message = Message.model_validate(data)
                 await event_service.send_message(message, True)
             except WebSocketDisconnect:
@@ -402,7 +425,10 @@ async def bash_events_socket(
             - None: Don't resend, just subscribe to new events
         resend_all: DEPRECATED. Use resend_mode='all' instead.
     """
-    if not await _accept_authenticated_websocket(websocket, session_api_key, config):
+    principal = await _accept_authenticated_websocket(
+        websocket, session_api_key, config, allow_read=True
+    )
+    if principal is None:
         return
 
     logger.info("Bash Websocket Connected")
@@ -431,9 +457,10 @@ async def bash_events_socket(
         while True:
             try:
                 # Keep the connection alive and handle any incoming messages
-                data = await websocket.receive_json()
+                data = await _receive_json_until_expiry(websocket, principal)
                 if _is_auth_control_message(data):
                     continue
+                authorize(config, principal, websocket)
                 logger.info("Received bash request")
                 request = ExecuteBashRequest.model_validate(data)
                 await bash_service.start_bash_command(request)
@@ -537,6 +564,20 @@ def _is_websocket_connected(websocket: WebSocket) -> bool:
     return True
 
 
+async def _receive_json_until_expiry(websocket: WebSocket, principal: Principal):
+    """The client's next frame. A token's socket is closed (4001) when the
+    token lapses, idle or not, so a removed or demoted member reconnects with
+    a fresh token instead of keeping an old role."""
+    if principal.expires_at is None:
+        return await websocket.receive_json()
+    remaining = max(principal.expires_at - time.time(), 0)
+    try:
+        return await asyncio.wait_for(websocket.receive_json(), timeout=remaining)
+    except TimeoutError:
+        await _safe_close_websocket(websocket, code=4001, reason="Token expired")
+        raise WebSocketDisconnect(code=4001, reason="Token expired")
+
+
 @dataclass
 class _WebSocketSubscriber(Subscriber):
     """WebSocket subscriber for conversation events."""
@@ -546,6 +587,7 @@ class _WebSocketSubscriber(Subscriber):
 
     websocket: WebSocket
     buffering: bool = False
+    reader: bool = False
     _buffer: list[Event] = field(default_factory=list)
     _replayed_ids: set[str] = field(default_factory=set)
 
@@ -561,24 +603,29 @@ class _WebSocketSubscriber(Subscriber):
             return
         if event.id in self._replayed_ids:
             return
-        await _send_event(event, self.websocket)
+        await self._send(event)
+
+    async def _send(self, event: Event) -> None:
+        await _send_event(
+            hide_llm_headers(event) if self.reader else event, self.websocket
+        )
 
     async def close_connection(self, code: int, reason: str) -> None:
         # The handler is parked in receive_json(); closing ends it too.
         await _close_subscribed_websocket(self.websocket, code, reason)
 
     async def on_initial_state(self, event: Event, log_length: int | None) -> None:  # noqa: ARG002
-        await _send_event(event, self.websocket)
+        await self._send(event)
 
     async def send_replayed(self, event: Event) -> None:
         self._replayed_ids.add(event.id)
-        await _send_event(event, self.websocket)
+        await self._send(event)
 
     async def go_live(self) -> None:
         while self._buffer:
             event = self._buffer.pop(0)
             if event.id not in self._replayed_ids:
-                await _send_event(event, self.websocket)
+                await self._send(event)
         self.buffering = False
 
 

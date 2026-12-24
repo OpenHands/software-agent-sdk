@@ -780,6 +780,7 @@ async def upload_file_query(
     return await _upload_file(path, file)
 
 
+# Not @reads: returns any file on the host, so it needs write access.
 @file_router.get(
     "/download", responses=_FILE_DOWNLOAD_RESPONSES, response_class=FileResponse
 )
@@ -872,6 +873,8 @@ def _list_root_locations() -> list[FileBrowserEntry]:
     return [FileBrowserEntry(label="/", path="/")]
 
 
+# Not @reads: names host folders; only the new conversation and upload
+# flows use it.
 @file_discovery_router.get("/home")
 async def get_home_directory(
     include_hidden: Annotated[
@@ -895,6 +898,7 @@ async def get_home_directory(
     )
 
 
+# Not @reads: lists folders anywhere on the host.
 @file_discovery_router.get("/search_subdirs")
 def search_subdirs(
     path: Annotated[
@@ -975,6 +979,7 @@ def search_subdirs(
     return SubdirectoryPage(items=page_items, next_page_id=next_page_id)
 
 
+# Not @reads: the zip is the raw saved state, LLM extra_headers included.
 @file_router.get(
     "/download-trajectory/{conversation_id}",
     responses=_FILE_DOWNLOAD_RESPONSES,
@@ -1023,6 +1028,7 @@ async def download_trajectory(
     )
 
 
+# Not @reads: archives any folder on the host, so it needs write access.
 @file_router.get(
     "/archive", responses=_FILE_DOWNLOAD_RESPONSES, response_class=FileResponse
 )

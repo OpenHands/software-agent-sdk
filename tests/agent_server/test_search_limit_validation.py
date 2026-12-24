@@ -15,9 +15,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from openhands.agent_server.api import add_domain_error_handler
+from openhands.agent_server.auth import CredentialKind, Principal
 from openhands.agent_server.bash_router import bash_router
 from openhands.agent_server.conversation_router import conversation_router
-from openhands.agent_server.dependencies import get_read_event_service
+from openhands.agent_server.dependencies import (
+    check_api_credential,
+    get_read_event_service,
+)
 from openhands.agent_server.event_router import event_router
 from openhands.agent_server.event_service import EventService
 from openhands.agent_server.file_router import file_discovery_router
@@ -62,6 +66,9 @@ def test_search_events_rejects_out_of_range_limit(limit):
     service = AsyncMock(spec=EventService)
     service.search_events = AsyncMock(return_value={"items": [], "next_page_id": None})
     app.dependency_overrides[get_read_event_service] = lambda: service
+    app.dependency_overrides[check_api_credential] = lambda: Principal(
+        kind=CredentialKind.SESSION_API_KEY
+    )
 
     with TestClient(app) as client:
         response = client.get(
@@ -79,6 +86,9 @@ def test_search_events_accepts_the_maximum_limit():
     service = AsyncMock(spec=EventService)
     service.search_events = AsyncMock(return_value={"items": [], "next_page_id": None})
     app.dependency_overrides[get_read_event_service] = lambda: service
+    app.dependency_overrides[check_api_credential] = lambda: Principal(
+        kind=CredentialKind.SESSION_API_KEY
+    )
 
     with TestClient(app) as client:
         response = client.get(
