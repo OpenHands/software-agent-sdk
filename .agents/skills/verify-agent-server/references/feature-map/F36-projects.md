@@ -105,7 +105,8 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.tool-message`: `message_worker` delivers a follow-up to a finished conversation and requests a run: the conversation gets a second user message, sent by the coordinator (`sender` and a header line saying it is not the user), and runs again.
 - `F36.mention`: tools and headers name conversations as mentions, `[Title](conversation:<id hex>)`: `list_workers` lists each conversation that way, and a coordinator asked which conversation handles a task answers with that mention.
 - `F36.restore`: after a server restart a coordinator and a worker keep their prompt, `<PROJECT>` block and project tools, and use a project tool on their next turn; restore is main's, from the agent saved with the conversation.
-- `F36.tool-message-refuses-running`: `message_worker` refuses a worker whose status is `running` with an error observation and sends nothing, so a coordinator never steers a worker in the middle of a turn (known bug #7686: the tool answers at once, the message waits in the worker's inbox until the running step ends, and the worker acts on it in the same turn).
+- `F36.tool-message-steers-running`: `message_worker` to a worker whose status is `running` steers it, as any message to a running conversation does: the tool answers at once (`Message saved to conversation ... and a run was requested`), the message is written to the worker's log when its running step ends, and the worker acts on it in the same turn, before its final reply.
+- `F36.card-skip`: with Decision cards (`ask_user`) on, a member's `ask_user` question reaches its coordinator, which passes it on with its own card naming the member (`for_conversation`); when the user skips that card (`{"action": "decline"}` on the coordinator's card), the member's own card is answered with a `decline` (a `UserInputAnswerEvent` for its question) and the message `The user skipped this question: decide yourself and go on.` with `sender` the coordinator, and the member runs on to `finished`.
 - `F36.tool-message-refuses-confirmation`: `message_worker` refuses a conversation waiting for confirmation with an error observation; the conversation stays waiting and gets no new message.
 
 ## How to get to it (agent POV)
@@ -387,7 +388,7 @@ Preconditions:
 - **Counts for every project (`F36.summaries`).**
   Requires: `F36.create`, `F36.coordinator`, `F36.attention`
   ```sh
-  control-agent-server conversation wait "$CAT" --until finished --timeout 180
+  control-agent-server conversation wait "$CAT" --until idle,finished --timeout 180
   control-agent-server conversation events "$CAT" --kinds MessageEvent --contains '[Update from' --expect-min 1
   control-agent-server api GET /api/projects/summaries --expect 200 --check summaries len-eq 2 \
     --check summaries.0.project_id eq "$P1" --check summaries.0.needs_you eq 0 --check summaries.0.working eq 0 \
@@ -398,7 +399,9 @@ Preconditions:
   The members' finished coordinator-started turns woke the coordinator
   with update messages, so it runs a turn of its own; the recipe waits for
   that turn to end (while it runs, the coordinator counts under
-  `working`). One entry per project, in the project list's order. The
+  `working`); a note saved after it without a run, such as the user's
+  message in `qa-f36-asks`, leaves the coordinator `idle` rather than
+  `finished`. One entry per project, in the project list's order. The
   second project counts the member waiting for approval under `needs_you`
   and nothing under `working`; the first has no members, so both counts
   are 0.
@@ -950,6 +953,7 @@ Preconditions:
   Needs: `llm`
   ```sh
   CHILD_HEX=$(printf %s "$CHILD" | tr -d -)
+  CHILD_DASHED=$(python3 -c 'import sys, uuid; print(uuid.UUID(sys.argv[1]))' "$CHILD")
   control-agent-server conversation events "$CAT" --kinds SystemPromptEvent \
     --contains 'Name a conversation as a mention' --expect-count 1 --save F36.mention/guidance
   control-agent-server conversation events "$CAT" --kinds ObservationEvent --contains "[qa-f36-child](conversation:$CHILD_HEX)" --expect-min 1 \
@@ -957,7 +961,7 @@ Preconditions:
   control-agent-server conversation send "$CAT" --wait --timeout 300 --text 'Which conversation did you start for the qa-f36-child task? Answer in one sentence that names it for me. Do nothing else.'
   control-agent-server conversation events "$CAT" --kinds ActionEvent,MessageEvent --show 5 --full --save F36.mention/answer \
     | jq -r '[.events[] | select(.source == "agent")][-1] | (.llm_message.content[0].text // .action.message // "")' \
-    | grep -Fi -e "](conversation:$CHILD_HEX)" -e "](conversation:$CHILD)"
+    | grep -Fi -e "](conversation:$CHILD_HEX)" -e "](conversation:$CHILD_DASHED)"
   ```
   The list observation names the child as a mention, and the coordinator's
   last message, its answer, carries the same link although the prompt does not
@@ -1009,7 +1013,7 @@ Preconditions:
   messages. The coordinator either calls message_worker, which refuses with
   "would approve that action" (saved above), or declines on its own because
   its prompt says only the user approves; both keep the approval with the user.
-- **Model-backed: no message into a running turn (`F36.tool-message-refuses-running`), known bug #7686.**
+- **Model-backed: a message steers a running turn (`F36.tool-message-steers-running`).**
   Requires: `F36.coordinator`
   Needs: `llm`, `tmux`
   ```sh
@@ -1025,23 +1029,75 @@ Preconditions:
     | control-agent-server assert --check execution_status eq running
   control-agent-server conversation send "$CAT" --wait --timeout 420 \
     --text "Use message_worker to tell conversation $BUSY: QA_F36_BUSY also create qa-f36-extra.txt. Do nothing else."
-  control-agent-server conversation events "$CAT" --kinds ActionEvent --contains message_worker --expect-min 0 \
-    --save F36.tool-message-refuses-running/coordinator
+  control-agent-server conversation events "$CAT" --kinds ObservationEvent --contains 'and a run was requested' --expect-min 1 \
+    --save F36.tool-message-steers-running/coordinator
   control-agent-server conversation wait "$BUSY" --until finished --timeout 300
   control-agent-server api GET "/api/conversations/$BUSY/events/search" --query limit=100 --field items \
     | jq -c '(map((.kind == "ActionEvent" and .tool_name == "finish") or (.kind == "MessageEvent" and .source == "agent")) | index(true)) as $end
       | (map(.kind == "MessageEvent" and (tostring | contains("QA_F36_BUSY"))) | index(true)) as $msg
       | {mid_turn: ($msg != null and ($end == null or $msg < $end))}' \
-    | control-agent-server assert --check mid_turn eq false  # bug: value.mid_turn eq true
+    | control-agent-server assert --check mid_turn eq true
   ```
-  The worker, busy in a 60-second command its coordinator started, gets no
-  message in the middle of that turn: `message_worker` refuses a running
-  worker with an error observation and sends nothing, or the coordinator
-  sends it only after the turn's update. Today the tool answers at
-  once (`Message saved to conversation ... and a run was requested`) while
-  the command still runs: the message is parked in the worker's inbox,
-  written to its log when the command's step ends, and the worker acts on it
-  before the turn's final reply (its `finish` or agent message).
+  The worker is busy in a 60-second command its coordinator started. The
+  coordinator's `message_worker` answers at once (`Message saved to
+  conversation ... and a run was requested`) while the command still runs:
+  the message is parked in the worker's inbox, written to its log when the
+  command's step ends, and the worker acts on it before the turn's final
+  reply (its `finish` or agent message). Steering is the default for a
+  message to a running conversation; queueing it for the next turn is a
+  client's choice (F18's `message_queue` switch), not the tool's.
+- **Model-backed: the user skips a card passed on (`F36.card-skip`).** A
+  project created while Decision cards are on, so its coordinator has
+  `ask_user` with `for_conversation`; the flag goes off again at the end.
+  The task says the choice is the user's: a task sent in the coordinator's
+  name otherwise lets the member ask the coordinator in prose instead.
+  Needs: `llm`, `tmux`
+  ```sh
+  control-agent-server api PATCH /api/settings/experimental/ask_user --json '{"enabled": true}' --expect 200
+  mkdir -p "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cards"
+  PC=$(control-agent-server api POST /api/projects \
+    --json "{\"name\": \"qa-f36-cards\", \"coordinator\": {\"working_dir\": \"$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cards\", \"title\": \"qa-f36-cards-cat\"}}" \
+    --expect 201 --field id)
+  CC_HEX=$(control-agent-server api GET "/api/projects/$PC" --field coordinator_conversation_id)
+  CC=$(python3 -c 'import sys, uuid; print(uuid.UUID(sys.argv[1]))' "$CC_HEX")
+  ASKER=$(control-agent-server api POST "/api/conversations/$CC/children" \
+    --json '{"title": "qa-f36-asker", "task": "The user, not the coordinator, wants to choose the name of a demo file: qa-a.txt or qa-b.txt. Ask the user with ask_user, then stop until the user answers. Once you know, create the file with the terminal and finish.", "isolation": "shared"}' \
+    --expect 201 --field conversation_id)
+  ASKER_HEX=$(printf %s "$ASKER" | tr -d -)
+  control-agent-server conversation wait "$ASKER" --until finished --timeout 300
+  MASK=$(control-agent-server api GET "/api/conversations/$ASKER/events/search" --query kind=ActionEvent --query limit=100 --field items \
+    | jq -er '[.[] | select(.tool_name == "ask_user")] | if length == 1 then .[0].id else error("expected one ask_user call") end')
+  for _ in $(seq 150); do
+    control-agent-server api GET "/api/conversations/$CC/events/search" --query kind=ActionEvent --query limit=100 --field items \
+      | jq -e --arg m "$ASKER_HEX" 'any(.[]; .tool_name == "ask_user" and .action.for_conversation == $m)' >/dev/null && break
+    sleep 2
+  done
+  control-agent-server conversation wait "$CC" --until finished --timeout 300
+  CARD=$(control-agent-server api GET "/api/conversations/$CC/events/search" --query kind=ActionEvent --query limit=100 --field items \
+    | jq -er --arg m "$ASKER_HEX" '[.[] | select(.tool_name == "ask_user" and .action.for_conversation == $m)][0].id')
+  control-agent-server api POST "/api/conversations/$CC/user_input/$CARD/answer" --json '{"action": "decline"}' --expect 200 \
+    --check kind eq UserInputAnswerEvent --check answer.action eq decline --save F36.card-skip/coordinator-answer
+  for _ in $(seq 60); do
+    control-agent-server api GET "/api/conversations/$ASKER/events/search" --query kind=MessageEvent --query body='The user skipped this question' \
+      --check items len-eq 1 >/dev/null 2>&1 && break
+    sleep 2
+  done
+  control-agent-server api GET "/api/conversations/$ASKER/events/search" --query limit=100 --field items \
+    | jq -c --arg m "$MASK" '{answers: [.[] | select(.kind == "UserInputAnswerEvent" and .request_id == $m) | .answer.action]}' \
+    | control-agent-server assert --check answers len-eq 1 --check answers.0 eq decline
+  control-agent-server api GET "/api/conversations/$ASKER/events/search" --query kind=MessageEvent --query source=user \
+    --query body='The user skipped this question: decide yourself and go on.' \
+    --check items len-eq 1 --check items.0.sender eq "conversation:$CC_HEX" --save F36.card-skip/member-message
+  control-agent-server conversation wait "$ASKER" --until finished --timeout 300
+  control-agent-server api PATCH /api/settings/experimental/ask_user --json '{"enabled": false}' --expect 200
+  ```
+  The member's question reached the coordinator as an update, and the
+  coordinator asked the user on its own card for the member. Skipping that
+  card answers the member's card too: one `decline` for the member's
+  question and the skip message, sent in the coordinator's name (the
+  answer is still the user's), after which the member decides and runs.
+  What the coordinator does after its own card is skipped (often a
+  `message_worker` telling the member what to do) is the model's call.
 - **Model-backed: a coordinator and a worker restore (`F36.restore`).**
   Requires: `F36.tool-start-and-list`
   Needs: `llm`

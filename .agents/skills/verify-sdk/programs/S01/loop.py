@@ -399,6 +399,12 @@ elif mode == "parallel":
             e.tool_name for e in truncated.state.events if isinstance(e, ActionEvent)
         ],
         "ran": [t["label"] for t in TIMELINE],
+        "dropped_errors": [
+            e.error for e in truncated.state.events if isinstance(e, AgentErrorEvent)
+        ],
+        "unmatched_actions": len(
+            truncated.state.get_unmatched_actions(list(truncated.state.events))
+        ),
     }
     try:
         Agent(llm=make_llm([]), tools=[], tool_concurrency_limit=0)

@@ -31,6 +31,10 @@ Environment (inherited from the program through the SDK):
                           codex-* always offers `reasoning_effort` this way.
   FAKE_ACP_CURRENCY       ISO currency code of the reported cost (default USD)
   FAKE_ACP_EXTRA_MODELS   comma-separated model ids to offer besides m1, m2
+  FAKE_ACP_INTERNAL_ERROR_MODELS  comma-separated model ids (offered or not)
+                          that set_config_option(model) refuses with -32603
+                          (internal error), as claude-agent-acp answers when
+                          Claude Code refuses a model id
 
 What a prompt does depends on a tag in its first text block:
   (none)     thought, two tool calls (the first asks permission and streams
@@ -68,6 +72,9 @@ NAME = os.environ.get("FAKE_ACP_NAME", "fake-acp")
 MODELS = ["m1", "m2"] + (["premium"] if os.environ.get("FAKE_ACP_KEY") else [])
 MODELS += [m for m in (os.environ.get("FAKE_ACP_EXTRA_MODELS") or "").split(",") if m]
 CURRENCY = os.environ.get("FAKE_ACP_CURRENCY") or "USD"
+INTERNAL_ERROR_MODELS = [
+    m for m in (os.environ.get("FAKE_ACP_INTERNAL_ERROR_MODELS") or "").split(",") if m
+]
 if NAME.startswith("codex"):
     MODELS += ["gpt-5.5"]
 
@@ -495,6 +502,9 @@ def handle(message: dict) -> None:
         journal(
             "set_config_option", session=session_id, config_id=config_id, value=value
         )
+        if config_id == "model" and value in INTERNAL_ERROR_MODELS:
+            respond(request_id, error={"code": -32603, "message": "Internal error"})
+            return
         if config_id == "model" and value not in MODELS:
             respond(
                 request_id, error={"code": -32602, "message": f"Unknown model {value}"}

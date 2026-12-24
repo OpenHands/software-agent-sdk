@@ -17,7 +17,7 @@ recipe runs a real program on the built package (`clients/typescript/dist`)
 through `control-agent-server exec` and checks the server's own view through
 the REST API, the WebSocket or the disk afterwards.
 
-Source: `clients/typescript/src/`, `clients/typescript/README.md`, `clients/typescript/scripts/endpoint-audit.mjs`, `clients/typescript/scripts/generate-agent-server-api.mjs`, `clients/typescript/endpoint-audit.config.json`, `clients/typescript/package.json`, `clients/typescript/package-lock.json`
+Source: `clients/typescript/src/`, `clients/typescript/README.md`, `clients/typescript/scripts/endpoint-audit.mjs`, `clients/typescript/scripts/generate-agent-server-api.mjs`, `clients/typescript/endpoint-audit.config.json`, `clients/typescript/config/public-type-budget.json`, `clients/typescript/package.json`, `clients/typescript/package-lock.json`
 
 Needs: `llm`, `node`, `uvx`, `git`, `tmux`, `network`
 
@@ -66,7 +66,12 @@ Routes: none
 - `F34.event-stream-reconnect-native`: the same stream on Node's global `WebSocket` also reconnects after a server restart.
 - `F34.credential-provider`: `apiKeyProvider` (sync or async) on `ConversationManager`, `RemoteWorkspace`, `HttpClient`, `ConversationEventStream` and `BashWebSocketClient` is asked for the credential on every request and every socket (re)connect, ahead of a static `apiKey`: after `restart --rotate-key` the same clients keep working and the event stream reconnects once the provider returns the new key, while a static old key is refused with 401; a provider that throws or returns an empty value rejects with `CredentialRefreshError`, not an `HttpError`, and the next call recovers.
 - `F34.credential-provider-bearer`: with `authScheme: 'bearer'`, a provider minting short-lived JWTs keeps `ConversationManager`, `RemoteWorkspace`, `RemoteConversation`'s callback socket, `ConversationEventStream` and `BashWebSocketClient` working on a server that accepts only JWTs, past the first token's expiry (`Authorization: Bearer`, first-frame `token` on the sockets), while the expired token alone gets 401.
-- `F34.endpoint-audit`: the client's endpoint audit against this checkout's public OpenAPI contract finds no client call the server lacks, and regenerating the client's types from that contract removes no exported type.
+- `F34.custom-fetch`: a `fetch` given to `ConversationManager`, `RemoteWorkspace` (and its `RemoteConversation`), `AgentServerClient` or a per-endpoint client carries every HTTP request of that client (a refusal is still an `HttpError`); a `fetch` that rejects surfaces as a plain error with the host's error as `cause`, and `BashClient.batchGetEvents` (a GET with a body) is refused before any request while a custom `fetch` is set.
+- `F34.call-cancel`: the last `CallOptions` argument cancels one call: a `signal` aborted while the request runs, or already aborted, rejects with the caller's own reason (not a timeout error) on the `fetch` path and on Node's GET-with-body path (`BashClient.batchGetEvents`), and a per-call `timeout` overrides the client's and the method's own.
+- `F34.call-cancel-get-body-setup`: a signal aborted right after `BashClient.batchGetEvents` is called, while the client still prepares Node's `http` request, rejects the call with the caller's reason, as it does on the `fetch` path (known bug #7761: the GET-with-body call adds its abort listener only after awaiting the `node:http` import, so an abort during that await is never seen and the request completes).
+- `F34.event-tail`: `ConversationEventTail` starts after the newest event, returns each event added since the last poll once and in order (across pages, at most `maxEventsPerPoll` per poll), and resumes from a saved `lastEvent`; `isTerminalStatus` is true for `finished`, `error` and `stuck` only, so polling until it holds ends a run whose `getAgentFinalResponse` is the agent's answer.
+- `F34.run-not-started`: with the run capacity full, `ConversationClient.sendEvent(..., {run: true})` rejects with `RunNotStartedError` (an `HttpError`, status 429, `retryAfterMs` from `Retry-After` or `undefined`, recognized by `isRunNotStartedError`) and the message is saved once; a refused `runConversation` stays a plain 429 `HttpError`, and `runConversation` later runs the saved message without a resend.
+- `F34.endpoint-audit`: the client's endpoint audit against this checkout's public OpenAPI contract finds no client call the server lacks, and regenerating the client's types from that contract removes no exported type, and the built package's public `any`/`unknown` sites match `config/public-type-budget.json`.
 - `F34.version-gate-old`: against a real 1.22.0 agent-server release, the gated methods reject with `AgentServerVersionError` (required and actual versions) and never call the gated route.
 
 ## How to get to it (agent POV)
@@ -166,6 +171,20 @@ Routes: none
   bearer is set) and `ConversationEventStream`; a failing provider rejects
   with the exported `CredentialRefreshError` (`F34.credential-provider`,
   `F34.credential-provider-bearer`). `CloudClient` keeps a static key.
+- Embedding hosts: `fetch` (a `FetchLike`, `(url: string, init) =>
+  Promise<Response>`) on `HttpClient`, `AgentServerClient`,
+  `ConversationManager`, `RemoteWorkspace` (its `RemoteConversation`
+  inherits it) and every per-endpoint client carries every HTTP request,
+  never a WebSocket (`F34.custom-fetch`); every public method that calls the
+  server takes a last `CallOptions` argument `{signal, timeout}`
+  (`F34.call-cancel`); `RunNotStartedError` and `isRunNotStartedError`
+  (main entry) mark the 429 of `ConversationClient.sendEvent` with
+  `run: true` and of `answerUserInput` when the input was saved but the run
+  could not start, and every `HttpError` has `headers` and `retryAfterMs`
+  (`F34.run-not-started`); `isTerminalStatus` and `ConversationEventTail`
+  (`poll(callOptions)`, `lastEvent`, options `after`, `pageSize`,
+  `maxEventsPerPoll`; it pages `GET .../events/search` from the last event's
+  id) are on the main entry (`F34.event-tail`).
 - Version gate: `HooksClient`, `WorkspacesClient` and `MCPClient` call
   `assertAgentServerSupports` (hooks, workspaces and MCP test need 1.23.0, MCP
   OAuth 1.31.0), which caches one `/server_info` per `HttpClient`.
@@ -1990,6 +2009,268 @@ Preconditions:
   with the delivered session key reads `ready` through `init` and counts
   zero conversations, and a second `initialize` is a 400 `already in state:
   ready`. REST agrees, and the delivered key opens `/api/settings`.
+- **Custom fetch (`F34.custom-fetch`).** A recording `fetch` passed to
+  `ConversationManager`, `RemoteWorkspace` (and the `RemoteConversation`
+  built on it), `AgentServerClient` and a standalone `ConversationClient`,
+  then a `fetch` that refuses every request.
+  ```sh
+  cat > "$F34/fetch.mjs" <<'JS'
+  import { m, c, host, apiKey, F34, NOPE, assert } from './lib.mjs';
+  const seen = [];
+  const recording = (url, init) => {
+    assert.equal(typeof url, 'string');
+    seen.push(`${init.method ?? 'GET'} ${new URL(url).pathname}`);
+    return fetch(url, init);
+  };
+  const manager = new m.ConversationManager({ host, apiKey, fetch: recording });
+  const total = await manager.countConversations();
+  assert.ok(seen.includes('GET /api/conversations/count'));
+  const workspace = new m.RemoteWorkspace({ host, apiKey, workingDir: `${F34}/work`, fetch: recording });
+  assert.equal((await workspace.executeCommand('echo qa-f34-fetch')).stdout.trim(), 'qa-f34-fetch');
+  assert.ok(seen.includes('POST /api/bash/execute_bash_command'));
+  const conversation = await manager.loadConversation(process.argv[2]);
+  await conversation.state.refresh();
+  assert.ok(seen.includes(`GET /api/conversations/${process.argv[2]}`));
+  const aggregate = new c.AgentServerClient({ host, apiKey, fetch: recording });
+  assert.ok((await aggregate.server.getServerInfo()).version);
+  assert.equal(await aggregate.conversations.countConversations(), total);
+  const standalone = new c.ConversationClient({ host, apiKey, fetch: recording });
+  await assert.rejects(standalone.getConversation(NOPE), (e) => m.isHttpError(e) && e.status === 404);
+  assert.ok(seen.includes('GET /server_info') && seen.includes(`GET /api/conversations/${NOPE}`));
+  const sent = seen.length;
+  await assert.rejects(workspace.bash.batchGetEvents([NOPE.replaceAll('-', '')]),
+    (e) => !m.isHttpError(e) && /needs a GET request with a body, which a custom fetch cannot send/.test(e.message));
+  assert.equal(seen.length, sent);
+  const refusing = () => Promise.reject(new Error('qa-f34-egress-denied'));
+  await assert.rejects(new m.ConversationManager({ host, apiKey, fetch: refusing }).countConversations(),
+    (e) => !m.isHttpError(e) && e.cause?.message === 'qa-f34-egress-denied');
+  await assert.rejects(new m.RemoteWorkspace({ host, apiKey, workingDir: `${F34}/work`, fetch: refusing }).executeCommand('echo qa-f34-never'),
+    (e) => !m.isHttpError(e) && e.cause?.message === 'qa-f34-egress-denied');
+  console.log(JSON.stringify(seen));
+  console.log('QA_F34_FETCH_OK');
+  JS
+  control-agent-server exec --timeout 60 --expect-output QA_F34_FETCH_OK --save F34.custom-fetch/program -- node "$F34/fetch.mjs" "$SCID"
+  control-agent-server api GET /api/bash/bash_events/search --query kind__eq=BashCommand --query limit=100 --save F34.custom-fetch/server \
+    --field items | jq -e '[.[].command] | index("echo qa-f34-fetch") != null and index("echo qa-f34-never") == null'
+  ```
+  Every HTTP request of every client (count, command, conversation and
+  state reads, server info, a 404) goes through the given `fetch`, with the
+  URL as a string, and a refusal still arrives as an `HttpError`. The one
+  GET with a body (`BashClient.batchGetEvents`) is refused before any
+  request with a plain error, so it never leaves outside the host's
+  transport; a `fetch` that rejects surfaces as a plain error whose `cause`
+  is the host's error, and the refused command never reached the server.
+- **Per-call cancel and timeout (`F34.call-cancel`).** A `CallOptions`
+  `signal` aborted while a 8 s command runs, an already-aborted signal on a
+  fetch call and on the Node GET-with-body path (`BashClient.batchGetEvents`),
+  and a per-call `timeout` shorter than the method's own.
+  ```sh
+  cat > "$F34/cancel.mjs" <<'JS'
+  import { m, host, apiKey, F34, NOPE, assert } from './lib.mjs';
+  const reason = new Error('qa-f34-cancelled');
+  const workspace = new m.RemoteWorkspace({ host, apiKey, workingDir: `${F34}/work` });
+  const manager = new m.ConversationManager({ host, apiKey });
+  const running = new AbortController();
+  const started = Date.now();
+  const pending = workspace.executeCommand('sleep 8; echo qa-f34-late', undefined, 30, { signal: running.signal });
+  setTimeout(() => running.abort(reason), 500);
+  await assert.rejects(pending, (e) => e === reason);
+  assert.ok(Date.now() - started < 4000, `cancel took ${Date.now() - started} ms`);
+  await assert.rejects(manager.countConversations({}, { signal: AbortSignal.abort(reason) }), (e) => e === reason);
+  const unknown = NOPE.replaceAll('-', '');
+  await assert.rejects(workspace.bash.batchGetEvents([unknown], { signal: AbortSignal.abort(reason) }), (e) => e === reason);
+  assert.deepEqual(await workspace.bash.batchGetEvents([unknown], { signal: new AbortController().signal }), [null]);
+  const timed = Date.now();
+  await assert.rejects(workspace.executeCommand('sleep 5', undefined, 30, { timeout: 700 }),
+    (e) => e.message === 'Request timeout after 700ms' && !m.isHttpError(e));
+  assert.ok(Date.now() - timed < 4000);
+  assert.equal(await manager.countConversations({}, { timeout: 10000 }), await manager.countConversations());
+  console.log('QA_F34_CANCEL_OK');
+  JS
+  control-agent-server exec --timeout 60 --expect-output QA_F34_CANCEL_OK --save F34.call-cancel/program -- node "$F34/cancel.mjs"
+  ```
+  The in-flight command rejects with the caller's own reason within
+  seconds, not with a timeout error, and so does an already-aborted signal on
+  a `fetch` request and on the GET-with-body batch (Node's `http` path);
+  the same batch with a live signal answers `[null]`. A
+  per-call `timeout` of 700 ms overrides `executeCommand`'s 40 s and rejects
+  with `Request timeout after 700ms`.
+- **Cancel during request setup on the GET-with-body path (`F34.call-cancel-get-body-setup`), known bug #7761.**
+  `BashClient.batchGetEvents` with a signal aborted synchronously right
+  after the call, while the client is still preparing Node's `http`
+  request (the `fetch` path rejects the same abort).
+  ```sh
+  cat > "$F34/cancel-setup.mjs" <<'JS'
+  import { writeFileSync } from 'node:fs';
+  import { m, host, apiKey, F34, NOPE, assert } from './lib.mjs';
+  const reason = new Error('qa-f34-cancelled');
+  const outcome = (p) => p.then((v) => ({ resolved: v }), (e) => ({ rejected: e === reason ? 'reason' : String(e) }));
+  const manager = new m.ConversationManager({ host, apiKey });
+  const viaFetch = new AbortController();
+  const count = outcome(manager.countConversations({}, { signal: viaFetch.signal }));
+  viaFetch.abort(reason);
+  assert.deepEqual(await count, { rejected: 'reason' });
+  const bash = new m.RemoteWorkspace({ host, apiKey, workingDir: `${F34}/work` }).bash;
+  const viaHttp = new AbortController();
+  const batch = outcome(bash.batchGetEvents([NOPE.replaceAll('-', '')], { signal: viaHttp.signal }));
+  viaHttp.abort(reason);
+  const result = { fetch: await count, get_with_body: await batch };
+  writeFileSync(`${F34}/cancel-setup.json`, JSON.stringify(result));
+  console.log(JSON.stringify(result));
+  console.log('QA_F34_CANCEL_SETUP_OBSERVED');
+  JS
+  control-agent-server exec --timeout 60 --expect-output QA_F34_CANCEL_SETUP_OBSERVED --save F34.call-cancel-get-body-setup/program -- node "$F34/cancel-setup.mjs"
+  control-agent-server assert --json "$F34/cancel-setup.json" --check get_with_body.rejected eq reason  # bug: value.get_with_body.resolved.0 eq null
+  ```
+  Both calls reject with the caller's reason. Known bug
+  ([#7761](https://github.com/OpenHands/software-agent-sdk/issues/7761),
+  fix in [#7762](https://github.com/OpenHands/software-agent-sdk/pull/7762)):
+  the `fetch` call does, but the GET-with-body call checks the signal only
+  on entry and adds its abort listener after awaiting the `node:http`
+  import, so an abort in between is never seen and the request completes
+  (`{"resolved": [null]}`).
+- **Event tail and terminal status (`F34.event-tail`).** A conversation on
+  an `llm-stub` that answers `qa-f34-tail-done`: a `ConversationEventTail`
+  started on its queued message, a second tail with small pages and a
+  per-poll cap, one run polled until `isTerminalStatus`, and a third tail
+  resumed from the first one's saved position.
+  ```sh
+  TAILSTUB=$(control-agent-server fixture llm-stub --name qa-f34-tail --step 'reply:qa-f34-tail-done' --print-path)
+  TAIL_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$TAILSTUB/v1\", \"num_retries\": 0}, \"tools\": []}"
+  TCID=$(control-agent-server conversation start --body-json "{\"agent\": $TAIL_AGENT}" --no-autotitle --print-id)
+  cat > "$F34/tail.mjs" <<'JS'
+  import { writeFileSync } from 'node:fs';
+  import { m, c, host, apiKey, F34, assert, waitFor } from './lib.mjs';
+  const cid = process.argv[2];
+  const client = new c.ConversationClient({ host, apiKey });
+  const msg = (text) => ({ role: 'user', content: [{ type: 'text', text }] });
+  const texts = (events) => events.filter((e) => e.kind === 'MessageEvent').map((e) => JSON.stringify(e).match(/qa-f34-tail-[a-z0-9]+/)?.[0]);
+  await client.sendEvent(cid, msg('qa-f34-tail-before'), { run: false });
+  const tail = new m.ConversationEventTail(client, cid);
+  assert.equal(tail.lastEvent, undefined);
+  assert.deepEqual(await tail.poll(), []);
+  const start = tail.lastEvent;
+  assert.ok(start.id && start.timestamp);
+  assert.deepEqual(await tail.poll(), []);
+  const paged = new m.ConversationEventTail(client, cid, { after: start, pageSize: 2, maxEventsPerPoll: 3 });
+  for (const i of [1, 2, 3, 4, 5]) await client.sendEvent(cid, msg(`qa-f34-tail-${i}`), { run: false });
+  const pages = [];
+  for (let page; (page = await paged.poll()).length > 0;) pages.push(page);
+  assert.ok(pages.length >= 2 && pages[0].length === 3 && pages.every((page) => page.length <= 3), JSON.stringify(pages.map((p) => p.length)));
+  const queued = await tail.poll();
+  assert.deepEqual(pages.flat().map((e) => e.id), queued.map((e) => e.id));
+  assert.deepEqual(texts(queued), ['qa-f34-tail-1', 'qa-f34-tail-2', 'qa-f34-tail-3', 'qa-f34-tail-4', 'qa-f34-tail-5']);
+  const before = (await client.getConversation(cid)).execution_status;
+  assert.equal(before, 'idle');
+  assert.equal(m.isTerminalStatus(before), false);
+  await client.sendEvent(cid, msg('qa-f34-tail-run'), { run: true });
+  const ran = [];
+  let status;
+  await waitFor(async () => {
+    ran.push(...(await tail.poll()));
+    status = (await client.getConversation(cid)).execution_status;
+    return m.isTerminalStatus(status);
+  }, 90000, 300);
+  ran.push(...(await tail.poll()));
+  assert.equal(status, 'finished');
+  assert.equal(texts(ran)[0], 'qa-f34-tail-run');
+  assert.ok(ran.some((e) => e.kind === 'MessageEvent' && e.source === 'agent' && JSON.stringify(e).includes('qa-f34-tail-done')));
+  assert.equal((await client.getAgentFinalResponse(cid)).response, 'qa-f34-tail-done');
+  const ids = [...queued, ...ran].map((e) => e.id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.deepEqual(await tail.poll(), []);
+  const resumed = new m.ConversationEventTail(client, cid, { after: start });
+  assert.deepEqual((await resumed.poll()).map((e) => e.id), ids);
+  for (const s of ['finished', 'error', 'stuck']) assert.equal(m.isTerminalStatus(s), true, s);
+  for (const s of ['idle', 'running', 'paused', 'waiting_for_confirmation', 'deleting', '', null, undefined]) assert.equal(m.isTerminalStatus(s), false, String(s));
+  assert.throws(() => new m.ConversationEventTail(client, cid, { pageSize: 0 }), /pageSize must be a positive integer/);
+  writeFileSync(`${F34}/tail.json`, JSON.stringify({ start: start.id, ids }));
+  console.log('QA_F34_TAIL_OK');
+  JS
+  control-agent-server exec --timeout 150 --expect-output QA_F34_TAIL_OK --save F34.event-tail/program -- node "$F34/tail.mjs" "$TCID"
+  control-agent-server api GET "/api/conversations/$TCID/events/search" --query limit=100 --save F34.event-tail/server --field items \
+    | jq -e --slurpfile t "$F34/tail.json" '[.[].id] as $all | ($all | index($t[0].start)) as $i | $all[$i + 1:] == $t[0].ids'
+  control-agent-server api GET "/api/conversations/$TCID" --check execution_status eq finished
+  ```
+  The first poll returns nothing and starts after the newest event (the
+  message queued before the tail); a tail with 2-event pages and a cap of 3
+  returns the events of the next five messages 3 at a time (3 in the first
+  poll), then nothing; the first tail returns the same events once, the
+  five messages in order. Before the run `idle` is not terminal; the
+  run's events arrive in order, each once, starting with the message that
+  started it, until `finished` is terminal, and `getAgentFinalResponse`
+  returns the stub's reply. A new tail with the saved `lastEvent` as `after`
+  returns every event since, in the order the server stores them.
+  `isTerminalStatus` is true only for `finished`, `error` and `stuck`.
+- **A saved message whose run did not start (`F34.run-not-started`).** One
+  run slot (`max_concurrent_runs: 1`), held by a conversation on a hanging
+  `llm-stub`; a second conversation on a stub that answers
+  `qa-f34-capacity-done`. The bullet restores the default configuration.
+  ```sh
+  HOLDSTUB=$(control-agent-server fixture llm-stub --name qa-f34-hold --step hang:300 --print-path)
+  CAPSTUB=$(control-agent-server fixture llm-stub --name qa-f34-capacity --step 'reply:qa-f34-capacity-done' --print-path)
+  stub_agent() { echo "{\"agent\": {\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$1/v1\", \"num_retries\": 0}, \"tools\": []}}"; }
+  control-agent-server restart --reset-config --config-json '{"max_concurrent_runs": 1}'
+  trap 'control-agent-server restart --reset-config > /dev/null 2>&1' EXIT
+  HOLD=$(control-agent-server conversation start --body-json "$(stub_agent "$HOLDSTUB")" --no-autotitle --print-id)
+  QCID=$(control-agent-server conversation start --body-json "$(stub_agent "$CAPSTUB")" --no-autotitle --print-id)
+  control-agent-server conversation send "$HOLD" --text 'hold the slot' --no-run
+  control-agent-server api POST "/api/conversations/$HOLD/run" --expect 200 --check success eq true
+  control-agent-server conversation wait "$HOLD" --until running --timeout 60
+  cat > "$F34/capacity.mjs" <<'JS'
+  import { m, c, host, apiKey, assert } from './lib.mjs';
+  const cid = process.argv[2];
+  const client = new c.ConversationClient({ host, apiKey });
+  const msg = (text) => ({ role: 'user', content: [{ type: 'text', text }] });
+  const error = await client.sendEvent(cid, msg('qa-f34-capacity-saved'), { run: true }).then(() => null, (e) => e);
+  assert.ok(error instanceof m.RunNotStartedError, String(error));
+  assert.ok(m.isRunNotStartedError(error) && m.isHttpError(error));
+  assert.equal(error.name, 'RunNotStartedError');
+  assert.equal(error.status, 429);
+  assert.equal(error.detail, `Message saved, but the conversation run limit was reached. Retry POST /api/conversations/${cid}/run without resending the message.`);
+  assert.equal(error.retryAfterMs, undefined);
+  assert.ok(m.isHttpError(error.cause) && !m.isRunNotStartedError(error.cause) && error.cause.status === 429);
+  await client.sendEvent(cid, msg('qa-f34-capacity-queued'), { run: false });
+  const plain = await client.runConversation(cid).then(() => null, (e) => e);
+  assert.ok(m.isHttpError(plain) && plain.status === 429 && !m.isRunNotStartedError(plain), String(plain));
+  assert.equal(plain.detail, 'Conversation run limit reached. Retry the request later.');
+  assert.equal(m.isRunNotStartedError(new Error('x')), false);
+  console.log('QA_F34_CAPACITY_REFUSED_OK');
+  JS
+  control-agent-server exec --timeout 60 --expect-output QA_F34_CAPACITY_REFUSED_OK --save F34.run-not-started/refused -- node "$F34/capacity.mjs" "$QCID"
+  control-agent-server api GET "/api/conversations/$QCID" --check execution_status eq idle
+  control-agent-server api GET "/api/conversations/$QCID/events/search" --query limit=100 --save F34.run-not-started/saved --field items \
+    | jq -e '[.[] | select(.kind == "MessageEvent") | .llm_message.content[0].text] == ["qa-f34-capacity-saved", "qa-f34-capacity-queued"]'
+  control-agent-server api POST "/api/conversations/$HOLD/interrupt" --expect 200 --check success eq true
+  cat > "$F34/capacity-run.mjs" <<'JS'
+  import { m, c, host, apiKey, assert, waitFor } from './lib.mjs';
+  const cid = process.argv[2];
+  const client = new c.ConversationClient({ host, apiKey });
+  await waitFor(() => client.runConversation(cid).then(() => true, (e) => {
+    if (m.isHttpError(e) && e.status === 429) return false;
+    throw e;
+  }), 30000, 500);
+  await waitFor(async () => m.isTerminalStatus((await client.getConversation(cid)).execution_status), 90000, 500);
+  assert.equal((await client.getConversation(cid)).execution_status, 'finished');
+  assert.equal((await client.getAgentFinalResponse(cid)).response, 'qa-f34-capacity-done');
+  console.log('QA_F34_CAPACITY_RUN_OK');
+  JS
+  control-agent-server exec --timeout 150 --expect-output QA_F34_CAPACITY_RUN_OK --save F34.run-not-started/run -- node "$F34/capacity-run.mjs" "$QCID"
+  control-agent-server api GET "/api/conversations/$QCID/events/search" --query limit=100 --field items \
+    | jq -e '[.[] | select(.kind == "MessageEvent" and .source == "user")] | length == 2'
+  trap - EXIT
+  control-agent-server restart --reset-config
+  ```
+  With the slot taken, `sendEvent(..., {run: true})` rejects with a
+  `RunNotStartedError` (also an `HttpError`, status 429, `detail` `Message
+  saved, but the conversation run limit was reached. Retry POST
+  /api/conversations/{id}/run without resending the message.`, no `Retry-After` so `retryAfterMs` is `undefined`, `cause` the
+  plain `HttpError`), and the message is saved once while the conversation
+  stays `idle`. A refused `runConversation` stays a plain 429 `HttpError`
+  (`Conversation run limit reached. Retry the request later.`):
+  only a request that saved input becomes `RunNotStartedError`. Once the
+  slot is free, `runConversation` (not a resend) runs both saved messages to
+  `finished`, and the history still has exactly two user messages.
 - **Endpoint audit against this checkout (`F34.endpoint-audit`).** The
   client's own drift tooling, offline, in a fixture directory (nothing is
   written into `clients/typescript`).
@@ -2015,6 +2296,8 @@ Preconditions:
   node clients/typescript/scripts/summarize-agent-server-api.mjs --before clients/typescript/src/generated/agent-server-schema.ts \
     --after "$A/agent-server-schema.ts" --output "$A/summary.md"
   grep -Eqx 'No generated TypeScript contract changes\.|- Removed exported types: none|- Removed exported types: `McpTypesTool`, `McpTypesToolAnnotations`' "$A/summary.md"
+  control-agent-server exec --timeout 120 --expect-output 'Public weak-type budget unchanged' --save F34.endpoint-audit/type-budget \
+    -- node clients/typescript/scripts/check-public-type-budget.mjs
   ```
   `.github/scripts/export_agent_server_openapi.py` writes the same public
   contract CI uses for unreleased versions. The audit runs with a copy of
@@ -2042,7 +2325,9 @@ Preconditions:
   `POST .../events/batch`. Regenerating the client's types from this
   checkout removes no exported type (the diff is large, `+1488 / -36` lines
   on this checkout, because `src/generated/` follows the pinned release,
-  not this checkout).
+  not this checkout). The built declarations' public `any`/`unknown` sites
+  match `config/public-type-budget.json` (a read-only check: 105 `unknown`
+  sites, no `any`, on this checkout).
 - **Old server version (`F34.version-gate-old`).** A real 1.22.0 release of
   the agent server, installed with `uvx`, attached and stopped inside the
   bullet. FastAPI is pinned to the version in the

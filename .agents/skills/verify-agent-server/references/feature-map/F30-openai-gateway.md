@@ -56,6 +56,7 @@ Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`, `PO
 - `F30.chat-timeout-no-retry`: the official OpenAI Python client with its default retries sends a run that outlives the gateway's 120 s exactly once: the post-send 504 carries `X-Should-Retry: false` and the conversation id, the client raises `InternalServerError` (504) after one HTTP request, and the conversation holds one user message and one model call.
 - `F30.inner-gateway-presend-504`: an inner gateway turn that cannot start before its 120 s deadline (the conversation's direct run is still going) answers 504 `Agent run timed out` with `X-Should-Retry: true` and no conversation header, and saves no message.
 - `F30.inner-gateway-no-sender`: the inner gateway route refuses a body with `sender_conversation_id` with 422 `A gateway turn is not sent by another conversation` before running anything.
+- `F30.inner-gateway-no-message-id`: the inner gateway route refuses a body with a sender-chosen `message_id` with 422 `A gateway turn does not take a message_id` before saving or running anything.
 - `F30.responses-basic`: `POST /v1/responses` on a real model returns a completed `response` with one `output_text` message equal to the agent's final answer, echoes `instructions` and `metadata`, and puts the instructions in the system suffix.
 - `F30.responses-stateless-replay`: every responses call is a new conversation (the conversation header is ignored); replayed items become one user message wrapped in `<message role="...">` markers, and developer items go to the system suffix.
 - `F30.responses-errors`: `stream`, `store: true` and `previous_response_id` are 400 before anything else is checked, bad input is 400 or 422, an unknown model 404, and nothing is created.
@@ -1123,6 +1124,22 @@ control-agent-server api GET /api/settings --check conversation_settings.confirm
   control-agent-server api DELETE "/api/conversations/$NS_FROM" --expect 200
   ```
   422 at once; the target's log is still empty and it never ran.
+- **No message id on a gateway turn (`F30.inner-gateway-no-message-id`).**
+  The sender-chosen id that `POST .../events` takes (`F06`), on the inner
+  route.
+  ```sh
+  MI_TO=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  MI_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  control-agent-server api POST "/api/conversations/$MI_TO/events/_gateway/run" \
+    --json "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"QA_F30_MI\"}],\"run\":true,\"message_id\":\"$MI_ID\"}" \
+    --expect 422 --check detail eq 'A gateway turn does not take a message_id' --save F30.inner-gateway-no-message-id/refused
+  control-agent-server api GET "/api/conversations/$MI_TO/events/count" --check . eq 0
+  control-agent-server api GET "/api/conversations/$MI_TO/events/$MI_ID" --expect 404
+  control-agent-server api GET "/api/conversations/$MI_TO" --check execution_status eq idle --quiet
+  control-agent-server api DELETE "/api/conversations/$MI_TO" --expect 200
+  ```
+  422 at once; the target's log is still empty (no event with that id) and
+  it never ran.
 - **Responses (`F30.responses-basic`).** One real-model call with
   instructions, metadata and an ignored client tool. `RID` names its
   conversation.
