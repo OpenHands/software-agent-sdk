@@ -138,7 +138,8 @@ def test_gateway_deadline_includes_cold_conversation_load(client, monkeypatch):
     event_service.send_message.assert_not_awaited()
 
 
-def test_gateway_turn_refuses_a_sender_conversation(client):
+@pytest.mark.parametrize("field", ["sender_conversation_id", "message_id"])
+def test_gateway_turn_refuses_fields_it_does_not_honor(client, field):
     event_service = AsyncMock(spec=EventService)
     event_service._gateway_run_lock = asyncio.Lock()
 
@@ -154,7 +155,7 @@ def test_gateway_turn_refuses_a_sender_conversation(client):
         f"/api/conversations/{uuid4()}/events/_gateway/run",
         json={
             "content": [{"type": "text", "text": "Do not save"}],
-            "sender_conversation_id": str(uuid4()),
+            field: str(uuid4()),
         },
     )
 
@@ -211,7 +212,10 @@ class TestSendMessageFromAnotherConversation:
         assert response.json() == {"success": True}
         (message, run_flag), kwargs = mock_event_service.send_message.call_args
         assert run_flag is True
-        assert kwargs == {"sender": f"{CONVERSATION_SENDER_PREFIX}{sender_id.hex}"}
+        assert kwargs == {
+            "sender": f"{CONVERSATION_SENDER_PREFIX}{sender_id.hex}",
+            "message_id": None,
+        }
         header, text = message.content
         assert header.text == (
             f"[Sent by [Release notes](conversation:{sender_id.hex}), another "
@@ -258,7 +262,7 @@ class TestSendMessageFromAnotherConversation:
 
         assert response.status_code == 200
         (message, _), kwargs = mock_event_service.send_message.call_args
-        assert kwargs == {"sender": None}
+        assert kwargs == {"sender": None, "message_id": None}
         assert [c.text for c in message.content] == ["Hi"]
 
 

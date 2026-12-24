@@ -302,7 +302,8 @@ class HookEventProcessor:
             new_extended_content = list(event.extended_content) + [
                 TextContent(text=additional_context)
             ]
-            # The block decision and the hook receipts are keyed by this message ID.
+            # The block decision, the hook receipts and a sender-chosen message_id
+            # are all keyed by this message ID, so the copy keeps it.
             event = event.model_copy(update={"extended_content": new_extended_content})
 
         return event

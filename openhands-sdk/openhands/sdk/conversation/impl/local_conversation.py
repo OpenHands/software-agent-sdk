@@ -11,6 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, Literal, TypeGuard, cast
+from uuid import UUID
 
 from openhands.sdk.agent.acp_agent import ACP_LAST_PROMPT_USER_MESSAGE_ID, ACPAgent
 from openhands.sdk.agent.base import AgentBase
@@ -445,7 +446,7 @@ class LocalConversation(BaseConversation):
         self._submitted_messages = 0
         self._step_holds_state_lock = False
         # Messages sent while a step holds the state lock, saved when it ends.
-        self._inbox: list[tuple[Message, str | None]] = []
+        self._inbox: list[tuple[Message, str | None, UUID | None]] = []
         self._inbox_lock = threading.Lock()
         self._pending_pause_source = None
 
@@ -2655,7 +2656,12 @@ class LocalConversation(BaseConversation):
 
     @observe(name="conversation.send_message")
     @captured
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        message_id: UUID | None = None,
+    ) -> None:
         """Send a message to the agent.
 
         Returns without waiting for a running step. A message sent while a
@@ -2668,6 +2674,8 @@ class LocalConversation(BaseConversation):
                    message origin in multi-agent scenarios. For example, when
                    one agent delegates to another, the sender can be set to
                    identify which agent is sending the message.
+            message_id: Optional id for the saved message event. A message
+                   whose id is already in the conversation is not saved again.
         """
         # ACPAgent startup can take much longer than a normal send_message()
         # round-trip because it launches and initializes a subprocess-backed
@@ -2683,13 +2691,13 @@ class LocalConversation(BaseConversation):
             "Only user messages are allowed to be sent to the agent."
         )
         if self._park_or_lock_state(
-            lambda: self._inbox.append((message, sender)),
+            lambda: self._inbox.append((message, sender, message_id)),
         ):
             return
         try:
             if not self._step_holds_state_lock:
                 self._drain_inbox()
-            self._append_user_message(message, sender)
+            self._append_user_message(message, sender, message_id)
         finally:
             self._state.release()
 
@@ -2715,8 +2723,8 @@ class LocalConversation(BaseConversation):
             with self._inbox_lock:
                 if not self._inbox:
                     return
-                message, sender = self._inbox.pop(0)
-            self._append_user_message(message, sender)
+                message, sender, message_id = self._inbox.pop(0)
+            self._append_user_message(message, sender, message_id)
 
     def _apply_pending_pause(self) -> None:
         """Pause now if a pause was requested while the step held the lock."""
@@ -2743,8 +2751,13 @@ class LocalConversation(BaseConversation):
         """Whether a pause is waiting for the running step to end."""
         return self._pending_pause_source is not None
 
-    def _append_user_message(self, message: Message, sender: str | None) -> None:
+    def _append_user_message(
+        self, message: Message, sender: str | None, message_id: UUID | None
+    ) -> None:
+        event_id = str(message_id or uuid.uuid4())
         with self._state:
+            if event_id in self._state.events:
+                return  # sent again under the same id
             if self._state.execution_status in (
                 ConversationExecutionStatus.FINISHED,
                 ConversationExecutionStatus.STUCK,
@@ -2777,6 +2790,7 @@ class LocalConversation(BaseConversation):
                     self._state.activated_knowledge_skills.extend(activated_skill_names)
 
             user_msg_event = MessageEvent(
+                id=event_id,
                 source="user",
                 llm_message=message,
                 activated_skills=activated_skill_names,
