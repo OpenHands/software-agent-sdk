@@ -46,6 +46,7 @@ from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.exceptions import WebSocketConnectionError
 from openhands.sdk.conversation.goal import run_goal
 from openhands.sdk.conversation.goal.prompts import JUDGE_SYSTEM_PROMPT
+from openhands.sdk.conversation.request import StartConversationRequest
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -83,7 +84,7 @@ from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Tool
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
-from openhands.sdk.workspace import RemoteWorkspace
+from openhands.sdk.workspace import LocalWorkspace, RemoteWorkspace
 from openhands.tools.ask_user import AskUserTool
 from openhands.tools.file_editor import FileEditorTool
 from tests.command_utils import python_command
@@ -1596,9 +1597,6 @@ def test_remote_fork_title_stays_out_of_tags(server_env, tags: dict[str, str] | 
 
 
 def test_remote_conversation_created_from_agent_settings(server_env):
-    from openhands.sdk.conversation.request import StartConversationRequest
-    from openhands.sdk.workspace import LocalWorkspace
-
     working_dir = str(server_env["workspace_path"])
     conversation = RemoteConversation.create(
         RemoteWorkspace(host=server_env["host"], working_dir=working_dir),
@@ -1615,6 +1613,55 @@ def test_remote_conversation_created_from_agent_settings(server_env):
 
     assert conversation.agent.llm.model == "settings-model"
     conversation.close()
+
+
+@pytest.mark.parametrize("event_trigger", ["cron", None], ids=["payload", "fallback"])
+def test_remote_create_persists_automation_tags(server_env, monkeypatch, event_trigger):
+    event_name = "é🐙" * 250
+    fallback_name = "🥕à" * 250
+    monkeypatch.setenv("AUTOMATION_RUN_ID", "run-xyz")
+    monkeypatch.setenv("AUTOMATION_ID", "auto-fallback")
+    monkeypatch.setenv("AUTOMATION_NAME", fallback_name)
+    monkeypatch.setenv(
+        "AUTOMATION_EVENT_PAYLOAD",
+        json.dumps(
+            {
+                "trigger": event_trigger,
+                "automation_id": "auto-abc",
+                "automation_name": event_name,
+            }
+        )
+        if event_trigger
+        else "invalid json",
+    )
+    monkeypatch.setenv(
+        "OPENHANDS_OBSERVABILITY_METADATA",
+        '{"automation.name":"trace name","automation.run_id":"run-xyz"}'
+        if event_trigger
+        else "invalid json",
+    )
+    caller_tags = {"automationid": "caller-id", "experiment": "candidate"}
+    working_dir = str(server_env["workspace_path"])
+    workspace = RemoteWorkspace(host=server_env["host"], working_dir=working_dir)
+    request = StartConversationRequest(
+        workspace=LocalWorkspace(working_dir=working_dir),
+        agent=Agent(llm=LLM(model="test-model", api_key=SecretStr("test")), tools=[]),
+        tags=caller_tags,
+    )
+
+    with (
+        closing(workspace.client),
+        closing(RemoteConversation.create(workspace, request, visualizer=None)) as conv,
+    ):
+        response = workspace.client.get(f"/api/conversations/{conv.id}")
+        assert response.raise_for_status().json()["tags"] == {
+            **caller_tags,
+            "automationtrigger": event_trigger or "automation",
+            "automationname": (event_name if event_trigger else fallback_name)[:256],
+            "automationrunid": "run-xyz",
+        }
+    assert request.tags == caller_tags
+    assert request.observability_metadata == {}
 
 
 def test_unified_reasoning_effort_switch_on_acp_over_http(server_env, monkeypatch):

@@ -10,6 +10,8 @@ import httpx
 import tenacity
 from pydantic import PrivateAttr, ValidationError
 
+from openhands.sdk.automation import automation_conversation_tags
+from openhands.sdk.conversation.types import TAG_VALUE_MAX_LENGTH
 from openhands.sdk.git.models import GitChange, GitDiff
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import MCPServer
@@ -291,7 +293,8 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
             vars are present). Subclasses (e.g., OpenHandsCloudWorkspace) can
             extend this with additional context.
         """
-        tags: dict[str, str] = {}
+        run_tags = automation_conversation_tags()
+        tags = run_tags if "automationrunid" in run_tags else {}
 
         # Parse AUTOMATION_EVENT_PAYLOAD (injected by dispatcher)
         payload_str = os.environ.get("AUTOMATION_EVENT_PAYLOAD")
@@ -304,7 +307,9 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
                     if payload.get("automation_id"):
                         tags["automationid"] = str(payload["automation_id"])
                     if payload.get("automation_name"):
-                        tags["automationname"] = str(payload["automation_name"])
+                        tags["automationname"] = str(payload["automation_name"])[
+                            :TAG_VALUE_MAX_LENGTH
+                        ]
             except (json.JSONDecodeError, TypeError):
                 logger.error("Failed to parse AUTOMATION_EVENT_PAYLOAD")
 
