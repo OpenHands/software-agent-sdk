@@ -1,4 +1,5 @@
 import json
+from contextvars import copy_context
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -1029,6 +1030,8 @@ def test_file_agent_applies_condenser_tuning_at_spawn(tmp_path: Path) -> None:
 
     assert "tuned" in register_file_agents(tmp_path)
     factory = get_agent_factory("tuned")
+    stored = factory.definition.model_dump_json()
+    assert AgentDefinition.model_validate_json(stored) == factory.definition
     agent = factory.factory_func(_make_test_llm())
     condenser = agent.condenser
     assert isinstance(condenser, LLMSummarizingCondenser)
@@ -1060,11 +1063,40 @@ def test_file_agent_can_disable_condenser_in_tuning(tmp_path: Path) -> None:
 def test_invalid_file_agent_condenser_names_file(tmp_path: Path) -> None:
     agents = tmp_path / ".agents" / "agents"
     agents.mkdir(parents=True)
-    (agents / "invalid.md").write_text(
-        "---\nname: invalid\ncondenser: {max_tokens: -1}\n---\n\nFocus.\n"
+    invalid = agents / "invalid.md"
+    invalid.write_text("---\nname: tuned\ncondenser: {max_tokens: -1}\n---\n\nFocus.\n")
+    (agents / "valid.md").write_text("---\nname: valid\n---\n\nFocus.")
+    lower = tmp_path / ".openhands" / "agents"
+    lower.mkdir(parents=True)
+    (lower / "tuned.md").write_text("---\nname: tuned\n---\n\nFallback.")
+
+    message = r"(?s)invalid\.md.*condenser.*max_tokens"
+    with pytest.raises(ValueError, match=message):
+        AgentDefinition.load(invalid)
+    registered = register_file_agents(tmp_path)
+    assert "valid" in registered
+    assert "tuned" not in registered
+    # A scan in another conversation must not erase this lookup's diagnostic.
+    copy_context().run(register_file_agents, tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match=message):
+        get_agent_factory("tuned")
+
+    invalid.write_text("---\nname: tuned\n---\n\nFixed.")
+    assert "tuned" in register_file_agents(tmp_path)
+    assert get_agent_factory("tuned").definition.system_prompt == "Fixed."
+
+
+def test_invalid_inline_condenser_does_not_echo_settings(tmp_path: Path) -> None:
+    directory = tmp_path / ".agents" / "agents"
+    directory.mkdir(parents=True)
+    (directory / "broken.md").write_text(
+        "---\nname: broken\n"
+        "condenser: {llm: {model: test, api_key: private-placeholder}}\n---\n"
     )
-    with pytest.raises(ValueError, match=r"invalid\.md.*condenser"):
-        register_file_agents(tmp_path)
+    register_file_agents(tmp_path)
+    with pytest.raises(ValueError, match=r"broken\.md.*llm") as error:
+        get_agent_factory("broken")
+    assert "private-placeholder" not in str(error.value)
 
 
 def test_unbuildable_file_agent_condenser_names_file(tmp_path: Path) -> None:

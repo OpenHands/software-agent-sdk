@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 import frontmatter
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from openhands.sdk.context.condenser import CondenserBase, NoOpCondenser
 from openhands.sdk.hooks.config import HookConfig
@@ -175,6 +175,17 @@ def _extract_hooks(fm: dict[str, object]) -> HookConfig | None:
 class InvalidCondenserConfigError(ValueError):
     """An agent file contains an invalid condenser configuration."""
 
+    def __init__(self, name: str, path: Path, error: ValueError) -> None:
+        self.name = name
+        # A full spec may contain LLM credentials. Report fields, not their values.
+        detail = "Invalid condenser value"
+        if isinstance(error, ValidationError):
+            first = error.errors(include_input=False)[0]
+            if first["loc"]:
+                detail += " for " + ".".join(map(str, first["loc"]))
+            detail += f" ({first['type']})"
+        super().__init__(f"{path.name}: {detail}")
+
 
 class SubagentCondenserTuning(BaseModel):
     """Overrides for the default condenser, whose LLM is chosen at spawn."""
@@ -187,9 +198,10 @@ class SubagentCondenserTuning(BaseModel):
     max_tokens: int | None = Field(default=None, gt=0)
 
 
-def _extract_condenser(
-    fm: dict[str, Any],
-) -> CondenserBase | SubagentCondenserTuning | None:
+SubagentCondenser = CondenserBase | SubagentCondenserTuning
+
+
+def _extract_condenser(fm: dict[str, Any]) -> SubagentCondenser | None:
     """Extract the condenser config from frontmatter.
 
     Absent / 'default' / None -> None (a default summarizing condenser is applied
@@ -298,7 +310,7 @@ class AgentDefinition(BaseModel):
         description="Path to the directory where LLM profiles are stored. "
         "If None, the default profile store directory is used.",
     )
-    condenser: CondenserBase | SubagentCondenserTuning | None = Field(
+    condenser: SubagentCondenser | None = Field(
         default=None,
         description="Context condenser for the sub-agent. None applies a default "
         "summarizing condenser; set a NoOpCondenser to disable condensation.",
@@ -382,9 +394,7 @@ class AgentDefinition(BaseModel):
         try:
             condenser = _extract_condenser(fm)
         except ValueError as exc:
-            raise InvalidCondenserConfigError(
-                f"{agent_path}: invalid condenser configuration: {exc}"
-            ) from exc
+            raise InvalidCondenserConfigError(name, agent_path, exc) from None
 
         # Extract whenToUse examples from description
         when_to_use_examples = _extract_examples(description)

@@ -57,6 +57,11 @@ loading must:
 
 (See `load_agents_from_dir` in `load.py`.)
 
+A bad condenser skips just that definition. Its name still wins over lower-priority
+files in the same scan. If no factory is registered, looking it up in the scanning
+context reports the file and field. Listing the catalog does not register agents
+or change these diagnostics.
+
 ### Registration failures must be non-fatal
 
 If a parsed file-based or plugin definition cannot be registered (for example, its
