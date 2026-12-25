@@ -402,9 +402,10 @@ Preconditions:
 - The goal loop's own messages carry `sender: goal` and never answer a
   question; after a goal stops on a question, the user answers and then calls
   `/goal/resume` (the server does not resume by itself).
-- `/goal` and `/goal/resume` check only the active branch before starting,
-  and so does the loop's check after each round, so a question left on an
-  abandoned branch never stops a goal (`F40.goal-abandoned-branch`).
+- `/goal`, `/goal/resume` and the loop's check after each round read only
+  the active branch: a question left on an abandoned branch neither blocks a
+  goal nor stops it after a round, and the judge never sees it
+  (`F40.goal-abandoned-branch`).
 - The answer route needs the feature on even for a conversation started under
   it; a conversation started before the flag was on has no `ask_user` and so
   never asks.

@@ -68,7 +68,7 @@ Routes: none
 - `F34.credential-provider-bearer`: with `authScheme: 'bearer'`, a provider minting short-lived JWTs keeps `ConversationManager`, `RemoteWorkspace`, `RemoteConversation`'s callback socket, `ConversationEventStream` and `BashWebSocketClient` working on a server that accepts only JWTs, past the first token's expiry (`Authorization: Bearer`, first-frame `token` on the sockets), while the expired token alone gets 401.
 - `F34.custom-fetch`: a `fetch` given to `ConversationManager`, `RemoteWorkspace` (and its `RemoteConversation`), `AgentServerClient` or a per-endpoint client carries every HTTP request of that client (a refusal is still an `HttpError`); a `fetch` that rejects surfaces as a plain error with the host's error as `cause`, and `BashClient.batchGetEvents` (a GET with a body) is refused before any request while a custom `fetch` is set.
 - `F34.call-cancel`: the last `CallOptions` argument cancels one call: a `signal` aborted while the request runs, or already aborted, rejects with the caller's own reason (not a timeout error) on the `fetch` path and on Node's GET-with-body path (`BashClient.batchGetEvents`), and a per-call `timeout` overrides the client's and the method's own.
-- `F34.call-cancel-get-body-setup`: a signal aborted right after `BashClient.batchGetEvents` is called, while the client still prepares Node's `http` request, rejects the call with the caller's reason, as it does on the `fetch` path (known bug #7761: the GET-with-body call adds its abort listener only after awaiting the `node:http` import, so an abort during that await is never seen and the request completes).
+- `F34.call-cancel-get-body-setup`: a signal aborted right after `BashClient.batchGetEvents` is called, while the client still prepares Node's `http` request, rejects the call with the caller's reason, as it does on the `fetch` path.
 - `F34.event-tail`: `ConversationEventTail` starts after the newest event, returns each event added since the last poll once and in order (across pages, at most `maxEventsPerPoll` per poll), and resumes from a saved `lastEvent`; `isTerminalStatus` is true for `finished`, `error` and `stuck` only, so polling until it holds ends a run whose `getAgentFinalResponse` is the agent's answer.
 - `F34.run-not-started`: with the run capacity full, `ConversationClient.sendEvent(..., {run: true})` rejects with `RunNotStartedError` (an `HttpError`, status 429, `retryAfterMs` from `Retry-After` or `undefined`, recognized by `isRunNotStartedError`) and the message is saved once; a refused `runConversation` stays a plain 429 `HttpError`, and `runConversation` later runs the saved message without a resend.
 - `F34.endpoint-audit`: the client's endpoint audit against this checkout's public OpenAPI contract finds no client call the server lacks, and regenerating the client's types from that contract removes no exported type, and the built package's public `any`/`unknown` sites match `config/public-type-budget.json`.
@@ -2095,7 +2095,7 @@ Preconditions:
   the same batch with a live signal answers `[null]`. A
   per-call `timeout` of 700 ms overrides `executeCommand`'s 40 s and rejects
   with `Request timeout after 700ms`.
-- **Cancel during request setup on the GET-with-body path (`F34.call-cancel-get-body-setup`), known bug #7761.**
+- **Cancel during request setup on the GET-with-body path (`F34.call-cancel-get-body-setup`).**
   `BashClient.batchGetEvents` with a signal aborted synchronously right
   after the call, while the client is still preparing Node's `http`
   request (the `fetch` path rejects the same abort).
@@ -2120,15 +2120,11 @@ Preconditions:
   console.log('QA_F34_CANCEL_SETUP_OBSERVED');
   JS
   control-agent-server exec --timeout 60 --expect-output QA_F34_CANCEL_SETUP_OBSERVED --save F34.call-cancel-get-body-setup/program -- node "$F34/cancel-setup.mjs"
-  control-agent-server assert --json "$F34/cancel-setup.json" --check get_with_body.rejected eq reason  # bug: value.get_with_body.resolved.0 eq null
+  control-agent-server assert --json "$F34/cancel-setup.json" --check get_with_body.rejected eq reason
   ```
-  Both calls reject with the caller's reason. Known bug
-  ([#7761](https://github.com/OpenHands/software-agent-sdk/issues/7761),
-  fix in [#7762](https://github.com/OpenHands/software-agent-sdk/pull/7762)):
-  the `fetch` call does, but the GET-with-body call checks the signal only
-  on entry and adds its abort listener after awaiting the `node:http`
-  import, so an abort in between is never seen and the request completes
-  (`{"resolved": [null]}`).
+  Both calls reject with the caller's reason: the GET-with-body call checks
+  the signal again after awaiting the credentials and the `node:http`
+  import, so an abort during request setup is seen and no request is sent.
 - **Event tail and terminal status (`F34.event-tail`).** A conversation on
   an `llm-stub` that answers `qa-f34-tail-done`: a `ConversationEventTail`
   started on its queued message, a second tail with small pages and a
