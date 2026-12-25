@@ -1234,3 +1234,89 @@ def test_llm_summarizing_condenser_requires_llm() -> None:
     """LLMSummarizingCondenser raises ValidationError when llm is missing."""
     with pytest.raises(ValidationError):
         LLMSummarizingCondenser()  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("with_summary", [False, True], ids=["empty", "summary-only"])
+async def test_hard_reset_without_new_context_is_a_noop(
+    mock_llm: LLM,
+    caplog: pytest.LogCaptureFixture,
+    asynchronous: bool,
+    with_summary: bool,
+) -> None:
+    condenser = LLMSummarizingCondenser(llm=mock_llm, keep_first=1)
+    history: list[Event] = [_system_prompt_event()]
+    if with_summary:
+        history.append(message_event("Initial task"))
+        original = View.from_events(history)
+        first = (
+            await condenser.ahard_context_reset(original)
+            if asynchronous
+            else condenser.hard_context_reset(original)
+        )
+        assert isinstance(first, Condensation)
+        history.append(first)
+    view = View.from_events(history)
+    assert len(view) == 1 + int(with_summary)
+    cast(MagicMock, mock_llm).generate.reset_mock()
+    cast(AsyncMock, mock_llm.agenerate).reset_mock()
+    caplog.clear()
+
+    result = (
+        await condenser.ahard_context_reset(view)
+        if asynchronous
+        else condenser.hard_context_reset(view)
+    )
+
+    assert result is None
+    cast(MagicMock, mock_llm).generate.assert_not_called()
+    cast(AsyncMock, mock_llm.agenerate).assert_not_called()
+    assert "Hard context reset summarization failed" not in caplog.text
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_token_pressure_does_not_repeat_summary_only_hard_reset(
+    mock_llm: LLM, asynchronous: bool
+) -> None:
+    condenser = LLMSummarizingCondenser(llm=mock_llm, max_tokens=100, keep_first=1)
+    agent_llm = MagicMock(spec=LLM)
+    agent_llm.effective_max_input_tokens = None
+
+    def count_tokens(messages, **_kwargs):
+        return (
+            sum(
+                len(content.text)
+                for message in messages
+                for content in message.content
+                if isinstance(content, TextContent)
+            )
+            // 4
+        )
+
+    agent_llm.get_token_count.side_effect = count_tokens
+    cast(Any, mock_llm).set_mock_response_content("S" * 600)
+    history: list[Event] = [_system_prompt_event("sys"), message_event("Initial task")]
+    initial = View.from_events(history)
+    first = (
+        await condenser.ahard_context_reset(initial)
+        if asynchronous
+        else condenser.hard_context_reset(initial)
+    )
+    assert isinstance(first, Condensation)
+    history.append(first)
+    cast(MagicMock, mock_llm).generate.reset_mock()
+    cast(AsyncMock, mock_llm.agenerate).reset_mock()
+
+    for _ in range(5):
+        view = View.from_events(history)
+        assert len(view) == 2
+        with pytest.raises(
+            NoCondensationAvailableException, match="only previous summaries"
+        ):
+            if asynchronous:
+                await condenser.acondense(view, agent_llm=agent_llm)
+            else:
+                condenser.condense(view, agent_llm=agent_llm)
+
+    cast(MagicMock, mock_llm).generate.assert_not_called()
+    cast(AsyncMock, mock_llm.agenerate).assert_not_called()
