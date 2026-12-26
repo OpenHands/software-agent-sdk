@@ -1,0 +1,12 @@
+## before: released openhands-agent-server 1.71.1
+trials=800 bug_hits=31
+   756  delete=200 rename=404 y_alive_with_x_id=False pointer_moved=True
+    31  delete=200 rename=200 y_alive_with_x_id=True pointer_moved=True
+    13  delete=200 rename=200 y_alive_with_x_id=True pointer_moved=False
+exit=1
+
+## after: this branch
+trials=800 bug_hits=0
+   752  delete=200 rename=404 y_alive_with_x_id=False pointer_moved=True
+    48  delete=200 rename=200 y_alive_with_x_id=True pointer_moved=False
+exit=0

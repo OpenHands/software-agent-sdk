@@ -471,6 +471,9 @@ def delete_agent_profile(
         settings_store.load_existing()
 
     store.delete(name)
+    if deleted_id is not None and store.name_for_id(deleted_id) is not None:
+        # A concurrent rename moved the profile before the delete ran.
+        deleted_id = None
 
     settings = settings_store.load_existing() if deleted_id is not None else None
     if settings is not None and settings.active_agent_profile_id == deleted_id:
