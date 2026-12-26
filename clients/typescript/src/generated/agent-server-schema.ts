@@ -2011,9 +2011,11 @@ export type AgentDefinition = {
    */
   color?: string | null;
   /**
+   * Condenser
+   *
    * Context condenser for the sub-agent. None applies a default summarizing condenser; set a NoOpCondenser to disable condensation.
    */
-  condenser?: CondenserBaseInput | null;
+  condenser?: CondenserBaseInput | SubagentCondenserTuning | null;
   /**
    * Description
    *
@@ -15593,7 +15595,10 @@ export type SubAgentInfo = {
    * Color
    */
   color?: string | null;
-  condenser?: CondenserBaseOutput | null;
+  /**
+   * Condenser
+   */
+  condenser?: CondenserBaseOutput | SubagentCondenserTuning | null;
   /**
    * Description
    */
@@ -15719,6 +15724,30 @@ export type SubAgentsResponse = {
    * Agents
    */
   agents: Array<SubAgentInfo>;
+};
+
+/**
+ * SubagentCondenserTuning
+ *
+ * Overrides for the default condenser, whose LLM is chosen at spawn.
+ */
+export type SubagentCondenserTuning = {
+  /**
+   * Enabled
+   */
+  enabled?: boolean;
+  /**
+   * Keep First
+   */
+  keep_first?: number | null;
+  /**
+   * Max Size
+   */
+  max_size?: number | null;
+  /**
+   * Max Tokens
+   */
+  max_tokens?: number | null;
 };
 
 /**
@@ -19789,9 +19818,11 @@ export type AgentDefinitionWritable = {
    */
   color?: string | null;
   /**
+   * Condenser
+   *
    * Context condenser for the sub-agent. None applies a default summarizing condenser; set a NoOpCondenser to disable condensation.
    */
-  condenser?: CondenserBaseInputWritable | null;
+  condenser?: CondenserBaseInputWritable | SubagentCondenserTuning | null;
   /**
    * Description
    *
@@ -24145,7 +24176,10 @@ export type SubAgentInfoWritable = {
    * Color
    */
   color?: string | null;
-  condenser?: CondenserBaseOutputWritable | null;
+  /**
+   * Condenser
+   */
+  condenser?: CondenserBaseOutputWritable | SubagentCondenserTuning | null;
   /**
    * Description
    */

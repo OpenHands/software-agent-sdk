@@ -24,6 +24,7 @@ Example usage:
 """
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from threading import RLock
@@ -31,11 +32,12 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.logger import get_logger
-from openhands.sdk.subagent.load import (
-    load_project_agents,
-    load_user_agents,
+from openhands.sdk.subagent.load import _file_agents
+from openhands.sdk.subagent.schema import (
+    AgentDefinition,
+    InvalidCondenserConfigError,
+    SubagentCondenserTuning,
 )
-from openhands.sdk.subagent.schema import AgentDefinition
 from openhands.sdk.utils.deprecation import warn_deprecated
 
 
@@ -57,6 +59,8 @@ class AgentFactory(NamedTuple):
 # Global registry for user-registered agent factories
 _agent_factories: dict[str, AgentFactory] = {}
 _registry_lock = RLock()
+# Keep diagnostics local to the caller's scan, without retaining tracebacks.
+_file_errors: ContextVar[dict[str, str]] = ContextVar("subagent_file_errors")
 
 
 def _resolve_agent_definition(
@@ -213,7 +217,9 @@ def agent_definition_to_factory(
         from openhands.sdk.agent.agent import Agent
         from openhands.sdk.context.agent_context import AgentContext
         from openhands.sdk.context.condenser import (
+            CondenserBase,
             LLMSummarizingCondenser,
+            NoOpCondenser,
             default_condenser,
         )
         from openhands.sdk.tool.registry import list_registered_tools
@@ -260,7 +266,27 @@ def agent_definition_to_factory(
         # top-level agent) so deep runs auto-compact instead of erroring on context
         # overflow. The condenser LLM needs a distinct usage_id or its tokens are
         # reported together with the agent's. A NoOpCondenser disables condensation.
-        if agent_def.condenser is not None:
+        condenser: CondenserBase
+        if isinstance(agent_def.condenser, SubagentCondenserTuning):
+            tuning = agent_def.condenser
+            if not tuning.enabled:
+                condenser = NoOpCondenser()
+            else:
+                fresh_llm = llm.model_copy(update={"usage_id": "condenser"})
+                fresh_llm.reset_metrics()
+                try:
+                    condenser = default_condenser(
+                        fresh_llm,
+                        max_size=tuning.max_size,
+                        keep_first=tuning.keep_first,
+                        max_tokens=tuning.max_tokens,
+                    )
+                except ValueError as exc:
+                    source = agent_def.source or agent_def.name
+                    raise ValueError(
+                        f"{source}: invalid condenser configuration: {exc}"
+                    ) from exc
+        elif agent_def.condenser is not None:
             condenser = agent_def.condenser
             if isinstance(condenser, LLMSummarizingCondenser):
                 # Freshen per spawn: a distinct LLM with its own metrics (so
@@ -312,28 +338,15 @@ def register_file_agents(
     Returns:
         List of agent names that were actually registered.
     """
-    project_agents = load_project_agents(work_dir)
-    user_agents = load_user_agents()
-
-    # Deduplicate: project wins over user
-    seen_names: set[str] = set()
-    deduplicated: list[AgentDefinition] = []
-
-    for agent_def in project_agents:
-        if agent_def.name not in seen_names:
-            seen_names.add(agent_def.name)
-            deduplicated.append(agent_def)
-
-    for agent_def in user_agents:
-        if agent_def.name not in seen_names:
-            seen_names.add(agent_def.name)
-            deduplicated.append(agent_def)
-
     registered: list[str] = []
-    for agent_def in deduplicated:
-        if _register_definition(agent_def, work_dir, kind="file-based", cipher=cipher):
-            registered.append(agent_def.name)
+    errors: dict[str, str] = {}
+    for _, entry in _file_agents(work_dir):
+        if isinstance(entry, InvalidCondenserConfigError):
+            errors[entry.name] = str(entry)
+        elif _register_definition(entry, work_dir, kind="file-based", cipher=cipher):
+            registered.append(entry.name)
 
+    _file_errors.set(errors)
     return registered
 
 
@@ -437,6 +450,8 @@ def get_agent_factory(name: str | None) -> AgentFactory:
         available = sorted(_agent_factories.keys())
 
     if factory is None:
+        if error := _file_errors.get({}).get(factory_name):
+            raise ValueError(error)
         available_list = ", ".join(available) if available else "none registered"
         raise ValueError(
             f"Unknown agent '{name}'. Available types: {available_list}. "
@@ -483,3 +498,4 @@ def _reset_registry_for_tests() -> None:
     """Clear the registry for tests to avoid cross-test contamination."""
     with _registry_lock:
         _agent_factories.clear()
+    _file_errors.set({})
