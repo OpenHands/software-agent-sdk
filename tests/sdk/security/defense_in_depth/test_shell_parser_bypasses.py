@@ -439,6 +439,52 @@ class TestQuotedOptionWords:
     @pytest.mark.parametrize(
         "command",
         [
+            _RM + " --recur --force /",
+            _RM + " --rec -f /etc",
+            _RM + " -r --forc /",
+            _RM + " --r --f /",
+        ],
+        ids=[
+            "abbreviated_recursive",
+            "abbreviated_recursive_with_short_force",
+            "short_recursive_with_abbreviated_force",
+            "shortest_long_prefixes",
+        ],
+    )
+    def test_abbreviated_long_option_words_are_high(self, command: str):
+        analyzer = PatternSecurityAnalyzer()
+        risk = analyzer.security_risk(make_action(command))
+        assert risk == SecurityRisk.HIGH
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            _RM + " --recur file",
+            _RM + " --verbose --force file",
+            _RM + " --preserve-root -f /tmp/x",
+            _RM + " -f -- --recur /tmp/x",
+            _RM + " --recursive=yes -f /",
+            _RM + " -f -- /",
+            _RM + ' -f "" /',
+        ],
+        ids=[
+            "abbreviated_recursive_without_force",
+            "verbose_with_force",
+            "preserve_root_with_force",
+            "abbreviation_after_end_of_options",
+            "unexpected_long_option_value",
+            "bare_end_marker_with_force",
+            "empty_operand_with_force",
+        ],
+    )
+    def test_other_long_option_shapes_stay_low(self, command: str):
+        analyzer = PatternSecurityAnalyzer()
+        risk = analyzer.security_risk(make_action(command))
+        assert risk == SecurityRisk.LOW
+
+    @pytest.mark.parametrize(
+        "command",
+        [
             _RM + ' "--" ' + _RF + " /",
             _RM + " -- " + _RF + " /",
         ],
