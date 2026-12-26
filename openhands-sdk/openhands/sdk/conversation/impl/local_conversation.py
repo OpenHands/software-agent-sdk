@@ -313,6 +313,10 @@ class LocalConversation(BaseConversation):
     _pending_hook_config: HookConfig | None  # Hook config to combine with plugin hooks
     _mcp_tool_provider: MCPToolProvider
     _mcp_startup_budget: float | None
+    # Sub-agent conversations running right now, by their usage id in our stats,
+    # and the conversation that delegated to us (None at the top).
+    _running_delegates: "dict[str, LocalConversation]"
+    _delegating_parent: "LocalConversation | None"
     _late_mcp_lock: threading.Lock
     _late_mcp_ready: list[threading.Event]
     _failed_mcp_servers: set[str]
@@ -465,6 +469,8 @@ class LocalConversation(BaseConversation):
         self._agent_ready = False  # Agent initialized lazily after plugins loaded
         self._mcp_tool_provider = mcp_tool_provider or DefaultMCPToolProvider()
         self._mcp_startup_budget = mcp_startup_budget
+        self._running_delegates = {}
+        self._delegating_parent = None
         self._mcp_config_from_parent = _mcp_config_from_parent
 
         # Create-or-resume: factory inspects BASE_STATE to decide
@@ -956,19 +962,50 @@ class LocalConversation(BaseConversation):
     def _budget_exceeded_detail(self) -> str | None:
         """Error detail if the run has hit its cost budget, else None.
 
-        Bounds total spend across all of the run's LLMs (agent, condenser, ...),
-        complementing the iteration cap which only bounds step count.
+        Bounds total spend across all of the run's LLMs (agent, condenser, ...)
+        and its sub-agents, complementing the iteration cap which only bounds
+        step count. A sub-agent also stops once a conversation above it is out
+        of budget, so sub-agents running in parallel share that budget.
         """
-        max_budget = self.max_budget_per_run
-        if max_budget is None:
-            return None
-        spent = self.conversation_stats.get_combined_metrics().accumulated_cost
-        if spent < max_budget:
-            return None
-        return (
-            f"Agent reached maximum budget limit "
-            f"(${max_budget:.4f}); accumulated cost ${spent:.4f}."
+        conversation: LocalConversation | None = self
+        while conversation is not None:
+            max_budget = conversation.max_budget_per_run
+            if max_budget is not None:
+                spent = conversation._total_cost()
+                if spent >= max_budget:
+                    who = "Agent" if conversation is self else "Parent agent"
+                    return (
+                        f"{who} reached maximum budget limit "
+                        f"(${max_budget:.4f}); accumulated cost ${spent:.4f}."
+                    )
+            conversation = conversation._delegating_parent
+        return None
+
+    def _total_cost(self) -> float:
+        """Accumulated cost, counting sub-agents that are still running.
+
+        Our stats only get a sub-agent's cost when it stops, so a running one is
+        read live, in place of any entry left by an earlier run it resumes.
+        Copies are taken because sub-agents run in other threads.
+        """
+        running = dict(self._running_delegates)
+        finished = sum(
+            metrics.accumulated_cost
+            for usage_id, metrics in list(
+                self.conversation_stats.usage_to_metrics.items()
+            )
+            if usage_id not in running
         )
+        return finished + sum(child._total_cost() for child in running.values())
+
+    def _attach_delegate(self, usage_id: str, child: "LocalConversation") -> None:
+        """Count a sub-agent against our budget while it runs."""
+        child._delegating_parent = self
+        self._running_delegates[usage_id] = child
+
+    def _detach_delegate(self, usage_id: str) -> None:
+        """Stop reading a sub-agent live, once its cost is in our stats."""
+        self._running_delegates.pop(usage_id, None)
 
     def _emit_run_limit_error(self, code: str, detail: str) -> None:
         """Mark the run failed with a run-limit ConversationErrorEvent."""
