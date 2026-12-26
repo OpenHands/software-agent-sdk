@@ -574,7 +574,14 @@ def test_conversation_state_flags_persistence():
         # Set various flags
         state.execution_status = ConversationExecutionStatus.FINISHED
         state.confirmation_policy = AlwaysConfirm()
-        state.activated_knowledge_skills = ["agent1", "agent2"]
+        state.append_event(
+            MessageEvent(
+                source="user",
+                llm_message=Message(role="user", content=[TextContent(text="Hello")]),
+                activated_skills=["agent1", "agent2"],
+                extended_content=[TextContent(text="Knowledge skill instructions")],
+            )
+        )
 
         # Create a new ConversationState that loads from the same persistence directory
         loaded_state = ConversationState.create(
