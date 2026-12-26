@@ -17,16 +17,13 @@ from typing import (
     Union,
     get_args,
     get_origin,
-    overload,
 )
 
 from pydantic import BaseModel
 
-from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
-from openhands.sdk.event.condenser import Condensation
-from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.llm.mixins.fn_call_converter import (
     TERMINAL_COMMAND_PREFIX_ALIASES,
     TOOL_NAME_ALIASES,
@@ -579,109 +576,33 @@ def _ensure_trailing_user_message(messages: list[Message]) -> None:
     )
 
 
-@overload
 def prepare_llm_messages(
     view: View,
-    condenser: None = None,
     additional_messages: list[Message] | None = None,
-    llm: LLM | None = None,
-) -> list[Message]: ...
+) -> list[Message]:
+    """Build the LLM messages for a conversation view.
 
+    Shared by ``Agent.step()`` and ``LocalConversation.ask_agent()``. It does
+    not condense: the conversation run loop condenses before the agent step
+    (see ``openhands.sdk.conversation.condensation``), and the view passed in
+    already reflects that.
 
-@overload
-def prepare_llm_messages(
-    view: View,
-    condenser: CondenserBase,
-    additional_messages: list[Message] | None = None,
-    llm: LLM | None = None,
-) -> list[Message] | Condensation: ...
-
-
-def prepare_llm_messages(
-    view: View,
-    condenser: CondenserBase | None = None,
-    additional_messages: list[Message] | None = None,
-    llm: LLM | None = None,
-) -> list[Message] | Condensation:
-    """Prepare LLM messages from a conversation view.
-
-    This utility function extracts the common logic for preparing conversation
-    context that is shared between agent.step() and ask_agent() methods.
-    It handles condensation internally and calls the callback when needed.
-
-    Callers should pass the cached `ConversationState.view`, which is
-    maintained incrementally as events are appended. This avoids paying the
-    O(n) `View.from_events` (with `enforce_properties`) cost on every step.
+    Callers should pass the cached `ConversationState.view` (or the step's
+    ``LocalConversation.agent_view``), which is maintained incrementally as
+    events are appended. This avoids paying the O(n) `View.from_events` (with
+    `enforce_properties`) cost on every step.
     See https://github.com/OpenHands/software-agent-sdk/issues/3053.
 
     Args:
-        view: A `View` of the conversation history. The view is treated as
-            read-only — see `CondenserBase.condense` for the same contract.
-        condenser: Optional condenser for handling context window limits
+        view: A `View` of the conversation history, treated as read-only.
         additional_messages: Optional additional messages to append
-        llm: Optional LLM instance from the agent, passed to condenser for
-            token counting or other LLM features
 
     Returns:
-        List of messages ready for LLM completion, or a Condensation event
-        if condensation is needed
+        List of messages ready for LLM completion.
     """
-    llm_convertible_events: list[LLMConvertibleEvent] = view.events
-
-    # If a condenser is registered, we need to give it an
-    # opportunity to transform the events. This will either
-    # produce a list of events, exactly as expected, or a
-    # new condensation that needs to be processed
-    if condenser is not None:
-        condensation_result = condenser.condense(view, agent_llm=llm)
-
-        match condensation_result:
-            case View():
-                llm_convertible_events = condensation_result.events
-
-            case Condensation():
-                return condensation_result
-
-    # Convert events to messages
-    messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
+    messages = LLMConvertibleEvent.events_to_messages(view.events)
 
     # Add any additional messages (e.g., user question for ask_agent)
-    if additional_messages:
-        messages.extend(additional_messages)
-
-    _ensure_trailing_user_message(messages)
-    return messages
-
-
-# ---------------------------------------------------------------------------
-# Async variants
-# ---------------------------------------------------------------------------
-
-
-async def aprepare_llm_messages(
-    view: View,
-    condenser: CondenserBase | None = None,
-    additional_messages: list[Message] | None = None,
-    llm: LLM | None = None,
-) -> list[Message] | Condensation:
-    """Async variant of :func:`prepare_llm_messages`.
-
-    Calls ``condenser.acondense()`` so that condensers backed by an LLM can
-    use async completions without blocking the event loop.
-    """
-    llm_convertible_events: list[LLMConvertibleEvent] = view.events
-
-    if condenser is not None:
-        condensation_result = await condenser.acondense(view, agent_llm=llm)
-
-        match condensation_result:
-            case View():
-                llm_convertible_events = condensation_result.events
-            case Condensation():
-                return condensation_result
-
-    messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
-
     if additional_messages:
         messages.extend(additional_messages)
 
