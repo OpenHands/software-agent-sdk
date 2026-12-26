@@ -5,9 +5,7 @@ claude-style file_editor tool.
 """
 
 from openhands.sdk import Agent
-from openhands.sdk.context.condenser import (
-    LLMSummarizingCondenser,
-)
+from openhands.sdk.context.condenser import default_condenser
 from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.llm.llm import LLM
 from openhands.sdk.logger import get_logger
@@ -80,8 +78,7 @@ def get_gemini_tools(
 
 def get_gemini_condenser(llm: LLM) -> CondenserBase:
     """Get the default condenser for gemini preset."""
-    condenser = LLMSummarizingCondenser(llm=llm, max_size=80, keep_first=4)
-    return condenser
+    return default_condenser(llm)
 
 
 def get_gemini_agent(
