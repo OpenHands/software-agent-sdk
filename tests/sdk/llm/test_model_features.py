@@ -940,9 +940,7 @@ def test_unrecognized_deployment_names_do_not_acquire_owned_capabilities(model):
 
 
 def test_reasoning_is_not_the_reasoning_effort_parameter():
-    features = get_features(
-        "minimax/MiniMax-M3", model_info={"supports_reasoning": True}
-    )
+    features = get_features("moonshot/kimi-k2", model_info={"supports_reasoning": True})
     assert not features.supports_reasoning_effort
 
 
