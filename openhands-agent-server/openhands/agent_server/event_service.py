@@ -97,6 +97,7 @@ from openhands.sdk.credential import (
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    LLMConvertibleEvent,
     ObservationEvent,
     ReactionEvent,
     StreamingDeltaEvent,
@@ -1031,8 +1032,13 @@ class EventService:
         run_slot: RunSlot | None = None,
         sender: str | None = None,
         keep_goal_loop: bool = False,
+        message_id: UUID | None = None,
     ):
         """Append a message and, with ``run``, start a run to handle it.
+
+        A message whose ``message_id`` is already saved is not appended again.
+        With ``run``, a resend starts a run only if none has read the message: the
+        conversation is idle and the message is the latest event the agent reads.
 
         ``sender`` is recorded on the saved event; see
         :data:`openhands.sdk.conversation.types.CONVERSATION_SENDER_PREFIX`.
@@ -1042,6 +1048,16 @@ class EventService:
         """
         if not self._conversation:
             raise ServiceInactive()
+        if message_id and await self.get_event(str(message_id)) is not None:
+            # _run_task first: a running step holds the state lock, and the read
+            # below would wait for it.
+            running = self._run_task is not None and not self._run_task.done()
+            if (
+                not run
+                or running
+                or not await self.run_state_op(self._is_unread_sync, str(message_id))
+            ):
+                return
         # A normal user message supersedes any active /goal loop in this
         # conversation. The goal loop's own messages pass _from_goal_loop=True.
         if not (_from_goal_loop or keep_goal_loop):
@@ -1049,11 +1065,11 @@ class EventService:
         explicit_interrupt_generation = self._explicit_interrupt_generation
         if _from_goal_loop and sender is None:
             sender = GOAL_LOOP_SENDER
-        send_message = (
-            partial(self._conversation.send_message, sender=sender)
-            if sender is not None
-            else self._conversation.send_message
-        )
+        send_message = self._conversation.send_message
+        if sender is not None:
+            send_message = partial(send_message, sender=sender)
+        if message_id is not None:
+            send_message = partial(send_message, message_id=message_id)
         if _from_goal_loop:
             state = self._conversation._state
 
@@ -1136,6 +1152,18 @@ class EventService:
                         self._rerun_requested = True
                 except ValueError:
                     pass
+
+    def _is_unread_sync(self, message_id: str) -> bool:
+        with self.get_conversation()._state as state:
+            latest = next(
+                (e for e in state.walk_back() if isinstance(e, LLMConvertibleEvent)),
+                None,
+            )
+            return (
+                state.execution_status == ConversationExecutionStatus.IDLE
+                and latest is not None
+                and latest.id == message_id
+            )
 
     async def run_saved_message_when_free(self) -> None:
         """Run for a message already saved, waiting for a free run slot.

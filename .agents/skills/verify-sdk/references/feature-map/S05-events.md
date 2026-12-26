@@ -15,6 +15,7 @@ Examples: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`
 - `S05.json-roundtrip`: each event type dumps to JSON with its `kind` and `Event.model_validate_json` restores the same subclass and fields (system prompt, action, observation, message, agent error, condensation in both the current and the legacy list format, condensation request). Unit: `tests/sdk/event/test_event_serialization.py`, `tests/sdk/utils/test_discriminated_union.py`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`. Real-LLM: none.
 - `S05.to-llm-message`: each `LLMConvertibleEvent` turns into one `Message` with the right role; an `ActionEvent` whose `action` is `None` (non-executable) still round-trips and matches its observation. Unit: `tests/sdk/event/test_events_to_messages.py`, `tests/sdk/event/test_non_executable_action_event.py`. Example: `examples/01_standalone_sdk/06_interactive_terminal_w_reasoning.py`. Real-LLM: none.
 - `S05.events-to-messages`: `events_to_messages` merges `ActionEvent`s sharing an `llm_response_id` into one assistant message (keeping the first event's reasoning and Responses reasoning item), merges consecutive plain user messages (not ones with tool calls, a tool call id or a name), and merges a condensation summary into the adjacent user message. A call of the batch that failed argument validation (an `ActionEvent` with no action, followed by its `AgentErrorEvent`, between sibling actions) does not split it: the batch stays one assistant message carrying every call, and the error becomes that call's tool result next to its siblings' results, so a saved history with such a batch reopens into a request providers accept. Unit: `tests/sdk/event/test_events_to_messages.py`, `tests/cross/test_validation_error_batch_resume.py`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`. Real-LLM: `tests/integration/tests/a01_unmatched_tool_use.py` through `a08_parallel_wrong_order.py` (API compliance of the produced history).
+- `S05.batch-user-input`: a user message logged inside a parallel tool batch (sent from a callback between the batch's actions or between its results) is moved, in the messages `events_to_messages` builds, to after the batch's last tool result, so the next request carries the assistant turn, every tool result, then the user's words (merged into one user message); the event log keeps its order, and a batch whose results are not all in leaves the message where it was logged. Unit: `tests/sdk/event/test_events_to_messages.py::test_user_input_during_tool_batch_follows_all_results`, `::test_user_input_inside_an_unfinished_batch_keeps_its_place`. Example: none. Real-LLM: none.
 - `S05.system-prompt-blocks`: a `SystemPromptEvent` with static and dynamic context becomes system content blocks in a fixed order, so the static block stays cacheable. Unit: `tests/sdk/event/test_dynamic_context_message_sequence.py`. Example: none. Real-LLM: none.
 - `S05.openai-format`: the `Message` list from saved events formats into Chat Completions messages (`llm.format_messages_for_llm`) or Responses `instructions` plus input items (`llm.format_messages_for_responses`). Unit: `tests/sdk/llm/test_responses_serialization.py`. Example: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`. Real-LLM: none.
 - `S05.unmatched-actions`: `ConversationState.get_unmatched_actions(events)` lists actions with no observation, rejection or matching `AgentErrorEvent`, ignores non-executable actions, and so prevents re-running a finished action after a crash. Unit: `tests/sdk/conversation/test_get_unmatched_actions.py`. Example: none. Real-LLM: none.
@@ -34,7 +35,7 @@ Examples: `examples/01_standalone_sdk/36_event_json_to_openai_messages.py`
 ## How to get to it (agent POV)
 
 - `from openhands.sdk.event import Event, LLMConvertibleEvent, MessageEvent, ActionEvent, ObservationEvent, SystemPromptEvent, ...`; `Event.model_validate_json(path.read_text())`: `S05.event-base`, `S05.json-roundtrip`.
-- `event.to_llm_message()` and `LLMConvertibleEvent.events_to_messages([...])`: `S05.to-llm-message`, `S05.events-to-messages`, `S05.system-prompt-blocks`.
+- `event.to_llm_message()` and `LLMConvertibleEvent.events_to_messages([...])`: `S05.to-llm-message`, `S05.events-to-messages`, `S05.batch-user-input`, `S05.system-prompt-blocks`.
 - `llm.format_messages_for_llm(messages)`, `llm.format_messages_for_responses(messages)`, `llm.uses_responses_api()`: `S05.openai-format`.
 - `conversation.state.events` (an `EventLog`, a `Sequence[Event]`), `Conversation(callbacks=[fn])` receiving each event, and the files `<persistence_dir>/<id.hex>/events/event-NNNNN-<event_id>.json`: `S05.event-log-*`, `S05.event-cache`, `S05.event-tree`, `S05.naive-stored-timestamp`.
 - `ConversationState.get_unmatched_actions(events)`: `S05.unmatched-actions`.
@@ -79,6 +80,18 @@ Preconditions:
     --check view_cuts_inside_batch eq 0
   ```
   One assistant message carries all three calls and is followed by their three tool messages (the validation error is one of them), and every call is answered before the next assistant turn. The view offers no condensation cut inside the batch (`S06.view-atomicity`).
+- **A user message sent inside a tool batch (`S05.batch-user-input`).** A scripted agent asks for two `think` calls in one response; a conversation callback sends a user message when it sees the first `ActionEvent` (between the calls) and another at the first `ObservationEvent` (between the results). The program records the second LLM request.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S05/batch_interjection \
+    --check status eq finished --check requests eq 2 \
+    --check log.1 eq action:call_0_0 --check log.2 eq "user:between calls" --check log.4 eq result:call_0_0 \
+    --check log.5 eq "user:between results" --check log.6 eq result:call_0_1 \
+    --check after_batch_roles eq '["assistant", "tool", "tool", "user"]' \
+    --check batch_calls eq '["call_0_0", "call_0_1"]' --check tool_results eq '["call_0_0", "call_0_1"]' \
+    --check last_user_texts eq '["between calls", "between results"]'
+  ```
+  Expected: the log keeps both messages where they landed, while the request sends one assistant message with both calls, both tool results right after it, then one user message with both texts.
 - **Timestamps in a non-UTC time zone (`S05.event-base`, `S05.naive-stored-timestamp`).** A program running with `TZ=Asia/Kolkata` (UTC+05:30, so local time and UTC differ) builds a fresh event and reads a finished conversation's saved events; it then rewrites one saved message event with the same instant as naive local wall-clock time and reopens the conversation.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)

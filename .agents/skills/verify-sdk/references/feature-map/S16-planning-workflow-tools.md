@@ -40,6 +40,7 @@ Examples: `examples/01_standalone_sdk/24_planning_agent_workflow.py`, `examples/
 - `S16.ask-user-answer`: `conversation.answer_user_input(request_id, answer)` raises `ValueError` for an id that is not the pending request (`That request is not waiting for an answer.`), a choice that is not one of the labels (`'choice' is not one of the options`) and an accept that fills no field (`An accept on a form fills at least one field`), recording nothing; otherwise it records a user `UserInputAnswerEvent(request_id, answer)` (parent the call's observation) and returns the message `[Answer to your question: "<question>"]`, `Option <n>: <label>`, then the words trimmed. A decline (no content allowed) returns `The user skipped this question: decide yourself and go on.` The question stays pending until the program sends that message; the next `run()` answers, and a second tap is refused. Unit: `tests/tools/ask_user/test_ask_user.py` (`test_a_tap_records_the_answer_and_the_message_the_agent_reads`, `test_skipping_tells_the_agent_to_decide`, `test_an_answer_is_refused_for_another_question_or_option`, `test_a_second_tap_is_refused`, `test_a_tap_whose_message_was_lost_can_be_sent_again`, `test_the_answer_event_round_trips`). Example: none. Real-LLM: none.
 - `S16.ask-user-chat-reply`: an ordinary user message answers the question in words and closes it; a message relayed with a `sender` (from another conversation) does not. Unit: `tests/tools/ask_user/test_ask_user.py` (`test_a_chat_reply_answers_the_question`, `test_a_chat_reply_then_runs_cleanly`, `test_a_message_from_another_conversation_does_not_answer`, `test_the_user_s_own_message_is_what_closes_it`). Example: none. Real-LLM: none.
 - `S16.ask-user-holds-completion`: a pending question is not consumed by completion logic: a Stop hook that denies completion does not run, and the agent gets no extra turn, after the agent asks (with `run()` and `arun()`), while after the user's answer the same hook runs on the next completion; `ask_user` and `finish` in one response with iterative refinement on end the turn on the question without a refinement message. Unit: `tests/tools/ask_user/test_ask_user.py` (`test_stop_hooks_wait_for_an_answer_but_still_check_completion`, `test_a_question_takes_precedence_over_finish_refinement`). Example: none. Real-LLM: none.
+- `S16.user-input-schema`: `openhands.sdk.user_input.UserInputRequest` parses an MCP elicitation as sent: a request with no `mode` is a form, its `requestedSchema` fields become typed inputs (an untitled `enum` or a titled `oneOf` a choice, `integer` a number, `boolean`, an `array` of options a multi-choice, plain `string` text, `format: secret` a secret), it dumps back with the MCP keys (`requestedSchema`, `oneOf`) and re-parses equal; a `mode: url` request needs an `http(s)` URL. `UserInputAnswer.check(request.request)` accepts a fitting answer and otherwise raises one `ValueError` naming every problem (unknown field, option not offered, a whole number expected, too many picked, too long, a required field missing), refuses an accept that fills only blank fields and any content on a URL request; content on a decline, a `recommended` or `default` that is not an option, duplicate option values, `required` naming an unknown field, `for_request` without `for_conversation` and unknown keys are validation errors. Server: `F40.answer-errors`. Unit: `tests/sdk/user_input/test_schema.py`. Example: none. Real-LLM: none.
 
 ## How to get to it (agent POV)
 
@@ -51,7 +52,7 @@ Examples: `examples/01_standalone_sdk/24_planning_agent_workflow.py`, `examples/
 - Reactions: `from openhands.tools.reaction import ReactTool, UnreactTool`; `Agent(tools=[Tool(name=ReactTool.name), Tool(name=UnreactTool.name)])` (not in any preset); `conversation.react("heart")`, `ReactionEvent` from `openhands.sdk.event`. `S16.reactions`.
 - Message edits: `from openhands.tools.message_edit import EditMessageTool`; `Agent(tools=[Tool(name=EditMessageTool.name)])` (not in any preset); `MessageEditEvent` from `openhands.sdk.event`, `message_text` from `openhands.sdk.event.message_edit`. `S16.message-edit-*`.
 - Conversation mentions: `from openhands.sdk.conversation.types import conversation_mention`; `from openhands.tools.conversation_mentions import FindConversationsTool, ReadConversationTool` (not in any preset; users pick them for an agent profile from the agent server's tool catalog, F38). `OH_INTERNAL_SERVER_URL` and `OH_SESSION_API_KEYS_0`/`SESSION_API_KEY` pick the server and its key. `S16.conversation-mention-*`.
-- Ask user: `from openhands.tools.ask_user import AskUserTool`; `Agent(tools=[Tool(name=AskUserTool.name)])` (not in any preset, and not user-selectable in agent settings; the agent server adds it for its `ask_user` experimental feature, F40); `conversation.answer_user_input(request_id, UserInputAnswer(...))`; `UserInputAnswerEvent`, `find_pending_user_input`, `answer_message_text` and `ANSWER_HEADER_PREFIX` from `openhands.sdk.event.user_input`; the request and answer models from `openhands.sdk.user_input`. `AskUserAnswerEvent` (v1.64.0 to v1.71) still loads from `openhands.sdk.event.ask_user`; nothing writes it. `S16.ask-user-*`; `run_goal` and questions: S04 `S04.goal-asked`.
+- Ask user: `from openhands.tools.ask_user import AskUserTool`; `Agent(tools=[Tool(name=AskUserTool.name)])` (not in any preset, and not user-selectable in agent settings; the agent server adds it for its `ask_user` experimental feature, F40); `conversation.answer_user_input(request_id, UserInputAnswer(...))`; `UserInputAnswerEvent`, `find_pending_user_input`, `answer_message_text` and `ANSWER_HEADER_PREFIX` from `openhands.sdk.event.user_input`; the request and answer models from `openhands.sdk.user_input` (`S16.user-input-schema`). `AskUserAnswerEvent` (v1.64.0 to v1.71) still loads from `openhands.sdk.event.ask_user`; nothing writes it. `S16.ask-user-*`; `run_goal` and questions: S04 `S04.goal-asked`.
 - Integration runner: `tests/integration/run_infer.py --tool-preset planning` swaps in `get_planning_tools()`.
 
 ## Driving it
@@ -313,6 +314,30 @@ Preconditions:
     --check refine.status eq finished --check refine.pending eq true --check refine.llm_calls eq 1 --check refine.user_messages eq 1
   ```
   Asking takes one model call and ends the run; nothing is recorded for a refused answer; after the tap the question stays pending until the returned message is sent. The Stop hook leaves no marker and the agent gets no second call while the question waits; after the answer the hook denies the first completion once (one feedback message, a third call). With refinement on, the question wins and no refinement message is sent.
+- **The request schema on its own (`S16.user-input-schema`).** No conversation: an MCP `requestedSchema` with seven field kinds and no `mode`, a URL request from an ACP agent, eight answers checked against them and six requests that must be refused.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S16/user_input_schema \
+    --check mode eq form --check asked_by eq AskedByMcpServer \
+    --check kinds eq '{"env": "choice", "region": "choice", "replicas": "number", "notify": "boolean", "tags": "multi", "note": "text", "token": "secret"}' \
+    --check env_options eq '["staging", "prod"]' --check dumped_schema_key eq true --check dumped_region_key eq true \
+    --check round_trip_equal eq true --check url_mode eq url \
+    --check answers.good eq null --check answers.decline eq null --check answers.url_accept eq null \
+    --check answers.bad contains "unknown field 'extra'" --check answers.bad contains "'env' is not one of the options" \
+    --check answers.bad contains "'replicas' expects a whole number" --check answers.bad contains "'tags' takes at most 2 picked" \
+    --check answers.bad contains "'note' takes at most 5 characters" \
+    --check answers.missing_required contains "'replicas' is required" \
+    --check answers.blank_accept contains "An accept on a form fills at least one field" \
+    --check answers.decline_with_content contains "Only an accept carries content" \
+    --check answers.url_with_content contains "A URL request's answer carries no content" \
+    --check refusals.recommended_not_option contains "recommended 'y' is not one of the options" \
+    --check refusals.duplicate_options contains "Option values must be unique" \
+    --check refusals.required_unknown contains "required names unknown fields" \
+    --check refusals.url_not_http contains "String should match pattern" \
+    --check refusals.for_request_alone contains "for_request needs for_conversation" \
+    --check refusals.extra_field contains "Extra inputs are not permitted"
+  ```
+  Expected: the MCP schema parses and round-trips unchanged; the bad answer lists all five problems in one error; each malformed request is refused.
 - **Ask the user with a real model (`S16.ask-user-tool`).** Live; the model gets only `ask_user` and a request to ask which of two file names to use.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --llm deepseek-flash --field run)
@@ -337,5 +362,5 @@ Preconditions:
 - `find_conversations` and `read_conversation` take no `server_url` through `Tool(...)`: a program can only steer them with `OH_INTERNAL_SERVER_URL`, and the default `http://127.0.0.1:8000` reaches whatever agent server happens to listen there, sending `OH_SESSION_API_KEYS_0`/`SESSION_API_KEY` from the program's environment.
 - A `MessageEditEvent` never changes the message event it targets: `MessageEvent.llm_message` and `FinishAction.message` keep the original text. Read the current text with `message_text(...)`; a client that shows `event.llm_message` shows the unedited message.
 - `ask_user` has no executor work: its observation only says the question was shown. The question a client shows is the `UserInputRequest` read from the `ActionEvent`'s `AskUserAction` (no separate request event), and the answer is the user message after it; a `UserInputAnswerEvent` alone (a process that died before the message was saved) leaves the question pending, so the same tap can be sent again.
-- `find_pending_user_input(events)` expects the active branch (`conversation.state.active_branch()`, under the state lock); given the whole `conversation.state.events` it also sees questions on abandoned branches (#6907 in `run_goal`, S04).
+- `find_pending_user_input(events)` expects the active branch (`conversation.state.active_branch()`, under the state lock); given the whole `conversation.state.events` it also sees questions on abandoned branches (that was #6907 in `run_goal` and the `/goal` loop, fixed in #7703; S04).
 - `AskUserTool.user_selectable` is false: settings UIs that list selectable tools do not offer it; a program adds it by name.

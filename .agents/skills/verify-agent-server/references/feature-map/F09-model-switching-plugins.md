@@ -54,7 +54,7 @@ Routes: `POST /api/conversations/{conversation_id}/switch_profile`,
 - `F09.acp-model-blank`: a blank or whitespace-only ACP model is refused before the first run, as it is on a live session, and the stored model is kept.
 - `F09.switch-llm-acp-refused`: `switch_llm` and `switch_profile` on an ACP conversation are refused, as `switch_acp_model` is on a regular one, and leave the ACP agent's placeholder LLM (`usage_id` `acp-managed`) alone.
 - `F09.acp-model-live`: on an ACP conversation with a live session, `switch_acp_model` switches the subprocess's model in place (same ACP session) and `current_model_id`, `acp_model` and `base_state.json` follow; a blank model is 400, a model the provider does not offer is refused and changes nothing, and the next turn runs on the switched model in the same session.
-- `F09.acp-model-live-unknown`: a live switch to a model id the provider does not offer (not in `available_models`) is a client error: 400 naming the model, the session's models and the adapter's reason, also when the adapter answers JSON-RPC -32603 `Internal error`; the model is kept.
+- `F09.acp-model-live-unknown`: a live switch to a model id the provider does not offer (not in `available_models`) is a client error: 400 naming the model, the session's models and the adapter's reason, also when the adapter answers JSON-RPC -32603 `Internal error`; the model is kept. Same promise: `S21.model-switch-refusal`.
 - `F09.acp-model-live-timeout`: a live switch whose `session/set_model` round-trip outlasts `acp_prompt_timeout` is 504 with `detail` `Internal Server Error` and leaves the model unchanged.
 - `F09.reasoning-effort-native`: on a regular conversation whose model has configurable effort (DeepSeek), `GET` reports `current_effort` (the LLM's `reasoning_effort`, `high` by default) and `available_efforts` `none`, `low`, `medium`, `high`, `xhigh`; `switch_reasoning_effort` to one of them answers 200 and changes only the effort of the installed LLM (same model and `usage_id`; `GET`, `agent.llm.reasoning_effort` and `base_state.json` follow), never the saved profile it came from, also after a `switch_profile`, and the next turn runs and finishes. Same promise: `S03.switch-reasoning-effort`.
 - `F09.reasoning-effort-request`: the next model request carries the switched level (`reasoning_effort` on an `openai/o4-mini` request), and after `{"effort": null}` it carries no effort at all.
@@ -423,10 +423,14 @@ Preconditions:
   same switch after one message (`F09.switch-llm-encrypted-key`) is counted.
 - **Switch during a running turn (`F09.switch-llm-mid-run`).** Start a run
   whose first action is a 20 s command, switch once that action exists,
-  and let the run finish.
+  and let the run finish. The socket is attached (its `full_state` read)
+  before `/run`: a socket that connects while the tool runs gets its
+  `full_state` only when the step ends and never sees the `ActionEvent`.
   ```sh
-  MID=$(control-agent-server conversation start --tools terminal --no-autotitle --prompt 'Run this exact shell command and nothing else: sleep 20' --print-id)
+  MID=$(control-agent-server conversation start --no-run --tools terminal --no-autotitle --prompt 'Run this exact shell command and nothing else: sleep 20' --print-id)
   control-agent-server ws start "/sockets/events/$MID" --name qa-f09-midrun --duration 300
+  control-agent-server ws read qa-f09-midrun --kinds ConversationStateUpdateEvent --contains full_state --expect-min 1 --wait 20
+  control-agent-server api POST "/api/conversations/$MID/run" --expect 200 --check success eq true
   control-agent-server ws read qa-f09-midrun --kinds ActionEvent --contains 'sleep 20' --expect-min 1 --wait 120
   control-agent-server api POST "/api/conversations/$MID/switch_llm" \
     --json "{\"llm\": {\"model\": \"deepseek/deepseek-flash\", \"api_key\": \"$ENC\", \"usage_id\": \"qa-f09-midrun\", \"num_retries\": 0}}" \
@@ -446,9 +450,11 @@ Preconditions:
 - **GET right after a mid-run switch (`F09.switch-llm-mid-run-get`), known bug.**
   The same situation, read back at once.
   ```sh
-  GID=$(control-agent-server conversation start --tools terminal --no-autotitle --prompt 'Run this exact shell command and nothing else: sleep 20' --print-id)
+  GID=$(control-agent-server conversation start --no-run --tools terminal --no-autotitle --prompt 'Run this exact shell command and nothing else: sleep 20' --print-id)
   trap 'control-agent-server conversation wait "$GID" --until finished,error --timeout 240 >/dev/null 2>&1 || true; control-agent-server ws stop qa-f09-midget >/dev/null 2>&1 || true' EXIT
   control-agent-server ws start "/sockets/events/$GID" --name qa-f09-midget --duration 150
+  control-agent-server ws read qa-f09-midget --kinds ConversationStateUpdateEvent --contains full_state --expect-min 1 --wait 20
+  control-agent-server api POST "/api/conversations/$GID/run" --expect 200 --check success eq true
   control-agent-server ws read qa-f09-midget --kinds ActionEvent --contains 'sleep 20' --expect-min 1 --wait 120
   control-agent-server api POST "/api/conversations/$GID/switch_llm" \
     --json "{\"llm\": {\"model\": \"deepseek/deepseek-flash\", \"api_key\": \"$ENC\", \"usage_id\": \"qa-f09-midget\", \"num_retries\": 0}}" \

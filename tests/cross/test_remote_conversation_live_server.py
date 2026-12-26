@@ -2766,6 +2766,30 @@ def test_long_conversation_full_state_fits_session_frame(server_env):
         )
 
 
+def test_message_sent_twice_under_one_id_is_saved_once(server_env, patched_llm):
+    agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
+    workspace = RemoteWorkspace(
+        host=server_env["host"], working_dir="/tmp/workspace/project"
+    )
+    conv: RemoteConversation = Conversation(agent=agent, workspace=workspace)
+    message_id = uuid4()
+    try:
+        conv.send_message("Say hello", message_id=message_id)
+        conv.run()
+        conv.send_message("Say hello", message_id=message_id)
+
+        with httpx.Client(base_url=server_env["host"]) as client:
+            found = client.get(
+                f"/api/conversations/{conv.id}/events/search",
+                params={"source": "user", "kind": "MessageEvent"},
+            )
+            info = client.get(f"/api/conversations/{conv.id}")
+        assert [e["id"] for e in found.json()["items"]] == [str(message_id)]
+        assert info.json()["execution_status"] == "finished"
+    finally:
+        conv.close()
+
+
 def test_ask_agent_usage_is_in_conversation_info_at_once(server_env, patched_llm):
     """GET /api/conversations/{id} counts a side question's usage as soon as
     ask_agent returns, with no run or other state change after it.
