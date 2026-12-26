@@ -509,8 +509,14 @@ class RemoteEventsList(EventsListBase):
             if existing_id is not None:
                 for i, e in enumerate(self._cached_events):
                     if e.id == existing_id:
+                        if e.status in ("completed", "failed") and event.status not in (
+                            "completed",
+                            "failed",
+                        ):
+                            self._cached_event_ids.add(event.id)
+                            return
                         self._cached_events[i] = event
-                        self._cached_event_ids.discard(existing_id)
+                        # Keep replaced event id in _cached_event_ids for dedup.
                         self._cached_event_ids.add(event.id)
                         self._acp_tool_call_id_to_event_id[event.tool_call_id] = (
                             event.id
