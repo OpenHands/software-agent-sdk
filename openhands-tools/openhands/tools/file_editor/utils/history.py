@@ -36,10 +36,10 @@ class FileHistoryManager:
         self.logger = logging.getLogger(__name__)
 
     def _get_metadata_key(self, file_path: Path) -> str:
-        return f"{file_path}.metadata"
+        return f"{file_path.resolve()}.metadata"
 
     def _get_history_key(self, file_path: Path, counter: int) -> str:
-        return f"{file_path}.{counter}"
+        return f"{file_path.resolve()}.{counter}"
 
     def add_history(self, file_path: Path, content: str):
         """Add a new history entry for a file."""
