@@ -1,6 +1,7 @@
 """Tests for MCP utils functionality - integration tests with real MCP servers."""
 
 import asyncio
+import json
 import logging
 import socket
 import sys
@@ -12,10 +13,12 @@ from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import httpx
+import httpx2
 import pytest
 import uvicorn
 from fastmcp import FastMCP
 from fastmcp.client.auth import OAuth
+from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.mcp_config import MCPConfig as FastMCPConfig, RemoteMCPServer
 from key_value.aio.stores.memory import MemoryStore
 from mcp.shared.exceptions import MCPError as MCPProtocolError
@@ -24,6 +27,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import PlainTextResponse
 
 from openhands.sdk.mcp import create_mcp_tools
+from openhands.sdk.mcp.client import MCPClient
 from openhands.sdk.mcp.config import (
     MCPApiKeyAuthCredential,
     MCPBasicAuthCredential,
@@ -35,8 +39,10 @@ from openhands.sdk.mcp.config import (
     coerce_mcp_config,
     to_fastmcp_mcp_config,
 )
+from openhands.sdk.mcp.definition import MCPToolAction
 from openhands.sdk.mcp.exceptions import MCPError, MCPTimeoutError
 from openhands.sdk.mcp.oauth import MCPOAuth
+from openhands.sdk.mcp.tool import MCPToolExecutor
 from openhands.sdk.mcp.utils import _prepare_mcp_config
 
 
@@ -873,3 +879,202 @@ def test_mcp_tool_reconnects_after_http_error():
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+def _start_counter_http_server(
+    port: int, extra_tool: str | None = None
+) -> tuple[uvicorn.Server, threading.Thread]:
+    """A fresh FastMCP HTTP server whose `counter` tool counts per process."""
+    mcp = FastMCP("restart-test-server")
+    calls = {"n": 0}
+
+    @mcp.tool()
+    def counter() -> str:
+        calls["n"] += 1
+        return f"count={calls['n']}"
+
+    if extra_tool is not None:
+        mcp.tool(name=extra_tool)(lambda: "extra")
+
+    server = uvicorn.Server(
+        uvicorn.Config(
+            mcp.http_app(path="/mcp"), host="127.0.0.1", port=port, log_level="error"
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    _wait_for_port(port)
+    return server, thread
+
+
+@pytest.mark.asyncio
+async def test_only_the_clone_receiving_a_session_404_reconnects():
+    port = _find_free_port()
+    server, thread = _start_counter_http_server(port)
+    endpoint = f"http://127.0.0.1:{port}/mcp"
+    replies = [(404, "Session inconnue"), (200, "Invalid session id: abc")]
+    call_sessions: list[str] = []
+
+    class ToolErrors(httpx2.AsyncHTTPTransport):
+        async def handle_async_request(self, request: httpx2.Request):
+            if request.method == "POST":
+                body = json.loads(request.content)
+                if body["method"] == "tools/call":
+                    call_sessions.append(request.headers["mcp-session-id"])
+                    if replies:
+                        status, message = replies.pop(0)
+                        return httpx2.Response(
+                            status,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": body["id"],
+                                "error": {"code": -32602, "message": message},
+                            },
+                        )
+            return await super().handle_async_request(request)
+
+    def factory(headers=None, timeout=None, auth=None, **options):
+        return httpx2.AsyncClient(
+            headers=headers,
+            timeout=timeout,
+            auth=auth,
+            transport=ToolErrors(),
+            **options,
+        )
+
+    transport = StreamableHttpTransport(endpoint, httpx_client_factory=factory)
+    original = MCPClient(transport, mode="legacy")
+    clone = original.new()
+    assert isinstance(clone, MCPClient)
+    action = MCPToolAction()
+    try:
+        async with original, clone:
+            clone_counter = MCPToolExecutor("counter", clone)
+            original_counter = MCPToolExecutor("counter", original)
+            expired = await clone_counter.call_tool(action)
+            ordinary = await original_counter.call_tool(action)
+            assert expired.is_error and "Session inconnue" in expired.text
+            assert ordinary.is_error and "Invalid session id: abc" in ordinary.text
+            assert not (await clone_counter.call_tool(action)).is_error
+            assert not (await original_counter.call_tool(action)).is_error
+            clone_before, original_before, clone_after, original_after = call_sessions
+            assert clone_before != clone_after
+            assert original_before == original_after
+    finally:
+        await clone.close()
+        server.should_exit = True
+        thread.join(timeout=5)
+
+
+def test_mcp_tool_reconnects_after_http_server_restart():
+    """A restarted HTTP server has forgotten the session; the client starts a
+    new one instead of failing every later call with "Session not found"."""
+    port = _find_free_port()
+    server, thread = _start_counter_http_server(port)
+    try:
+        config = {"web": {"transport": "http", "url": f"http://127.0.0.1:{port}/mcp"}}
+        with create_mcp_tools(coerce_mcp_config(config), timeout=10) as client:
+            tool = next(tool for tool in client if tool.name == "counter")
+            assert tool.executor is not None
+            action = tool.action_from_arguments({})
+            assert "count=1" in tool.executor(action).text
+
+            server.should_exit = True
+            thread.join(timeout=5)
+            server, thread = _start_counter_http_server(port)
+
+            tool.executor(action)  # may fail: the old session is gone
+            again = tool.executor(action)
+
+            assert not again.is_error, again.text
+            assert "count=" in again.text
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+
+def test_reconnect_relists_the_restarted_servers_tools(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A restarted server may offer other tools; after reconnecting, the client
+    re-lists them and tells the agent, as for tools/list_changed.
+
+    Auto negotiation picks a sessionless ``server/discover`` connection, which
+    has no session to lose, so this uses a legacy (handshake) session.
+    """
+    init = MCPClient.__init__
+
+    def legacy_init(self, *args, **kwargs):
+        kwargs.setdefault("mode", "legacy")
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(MCPClient, "__init__", legacy_init)
+    port = _find_free_port()
+    server, thread = _start_counter_http_server(port)
+    additions: list[list[str]] = []
+    snapshots: list[list[str]] = []
+    try:
+        config = {"web": {"transport": "http", "url": f"http://127.0.0.1:{port}/mcp"}}
+        with create_mcp_tools(
+            coerce_mcp_config(config),
+            timeout=10,
+            on_tools_changed=lambda tools: additions.append(
+                [tool.name for tool in tools]
+            ),
+            on_tools_reconciled=lambda _client, tools: snapshots.append(
+                sorted(tool.name for tool in tools)
+            ),
+        ) as client:
+            tool = next(tool for tool in client if tool.name == "counter")
+            assert tool.executor is not None
+            action = tool.action_from_arguments({})
+            tool.executor(action)
+
+            server.should_exit = True
+            thread.join(timeout=5)
+            server, thread = _start_counter_http_server(port, extra_tool="added")
+
+            tool.executor(action)  # may fail: the old session is gone
+            tool.executor(action)
+
+            assert sorted(t.name for t in client.tools) == ["added", "counter"]
+            assert additions == [["added"]]
+            assert snapshots == [["added", "counter"]]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+
+def test_mcp_tool_reconnects_after_stdio_server_exits(tmp_path: Path):
+    """A stdio server that exits is started again on the next call instead of
+    every later call failing with "Connection closed"."""
+    script = tmp_path / "server.py"
+    script.write_text(
+        "import os, threading\n"
+        "from fastmcp import FastMCP\n"
+        "mcp = FastMCP('exit-test-server')\n"
+        "@mcp.tool()\n"
+        "def pid() -> str:\n"
+        "    return str(os.getpid())\n"
+        "@mcp.tool()\n"
+        "def die() -> str:\n"
+        "    threading.Timer(0.3, lambda: os._exit(0)).start()\n"
+        "    return 'dying'\n"
+        "mcp.run(transport='stdio', show_banner=False)\n"
+    )
+    config = {"local": {"command": sys.executable, "args": [str(script)]}}
+    with create_mcp_tools(coerce_mcp_config(config), timeout=20) as client:
+        tools = {tool.name: tool for tool in client}
+        pid_tool, die_tool = tools["pid"], tools["die"]
+        assert pid_tool.executor is not None and die_tool.executor is not None
+        pid_action = pid_tool.action_from_arguments({})
+        first_pid = pid_tool.executor(pid_action).text
+
+        die_tool.executor(die_tool.action_from_arguments({}))
+        time.sleep(1.0)
+
+        pid_tool.executor(pid_action)  # may fail: the process is gone
+        again = pid_tool.executor(pid_action)
+
+        assert not again.is_error, again.text
+        assert again.text != first_pid
