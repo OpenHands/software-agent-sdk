@@ -105,6 +105,14 @@ def _errors(catalog: MarketplaceCatalog) -> set[tuple[str | None, str | None]]:
         ("plugins", "./tools/p", ["hooks/hooks.json"], "plugin", True),
         ("plugins", "./tools/p", ["hooks.json"], "plugin", True),
         ("plugins", "./tools/p", [".mcp.json"], "plugin", True),
+        ("plugins", "./tools/p", ["mcp.json"], "plugin", True),
+        (
+            "plugins",
+            "./tools/p",
+            ["dev.openhands/hooks/hooks.json"],
+            "plugin",
+            True,
+        ),
         # OpenHands/extensions skills carry a plugin manifest; it runs nothing.
         ("plugins", "./skills/p", ["SKILL.md", ".plugin/plugin.json"], "skill", False),
         # The skills list only ever loads skills, so hooks there never run.
