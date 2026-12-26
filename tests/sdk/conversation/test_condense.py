@@ -2,10 +2,12 @@
 
 import json
 from collections.abc import Sequence
+from contextlib import closing
 from typing import ClassVar
 from unittest.mock import Mock, patch
 
 import pytest
+from litellm import get_llm_provider
 from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelResponse, Usage
 from pydantic import SecretStr
 
@@ -857,3 +859,104 @@ def test_local_conversation_condense_llm_registry_isolation(tmp_path, agent):
     # LLM registry should remain unchanged
     final_llms = conv.llm_registry.list_usage_ids()
     assert "condense-llm" not in final_llms
+
+
+@pytest.mark.parametrize(
+    "mode", ["live", "resumed", "legacy", "automatic", "encrypted"]
+)
+async def test_profile_router_condensation_uses_selected_model(
+    tmp_path, monkeypatch, mode
+):
+    from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+    from openhands.sdk.event.condenser import Condensation
+    from openhands.sdk.launch import LaunchRuntime, finalize, resolve
+    from openhands.sdk.profiles.agent_profile import OpenHandsAgentProfile
+    from openhands.sdk.settings.model import LLMSummarizingCondenserSettings
+    from openhands.sdk.utils.cipher import Cipher
+    from tests.sdk.launch.fakes import stores
+
+    cipher = Cipher("test-conversation-key") if mode == "encrypted" else None
+    api_key = SecretStr("test-provider-key") if cipher else None
+    llms = {
+        "first": LLM(model="openai/gpt-4o-mini", usage_id="first"),
+        "second": LLM(model="openai/gpt-4o", usage_id="second", api_key=api_key),
+    }
+    profile = OpenHandsAgentProfile(
+        name="two-models",
+        llm_profile_ref="first",
+        available_llm_profile_refs=["second"] if mode == "live" else "all",
+        condenser=LLMSummarizingCondenserSettings(
+            enabled=True, max_size=20, keep_first=1
+        ),
+        tools=[],
+    )
+    launch = resolve(profile, stores(llms=llms))
+    agent = finalize(launch, LaunchRuntime(browser_available=False)).agent
+    calls = []
+
+    def fake_generate(self, **kwargs):
+        # Exercise real provider resolution before returning an offline response.
+        get_llm_provider(model=self.model)
+        if mode == "encrypted" and self.usage_id == "condenser":
+            assert self.api_key == api_key
+        calls.append((self.model, self.usage_id))
+        return create_mock_llm_response("Summary from the selected provider")
+
+    async def fake_agenerate(self, **kwargs):
+        return fake_generate(self, **kwargs)
+
+    monkeypatch.setattr(LLM, "generate", fake_generate)
+    monkeypatch.setattr(LLM, "agenerate", fake_agenerate)
+    persistence = tmp_path / "history"
+    with closing(
+        LocalConversation(
+            agent=agent,
+            workspace=tmp_path,
+            persistence_dir=str(persistence),
+            visualizer=None,
+            delete_on_close=False,
+            cipher=cipher,
+        )
+    ) as conv:
+        conv.switch_routed_llm("second")
+        conv_id = conv.id
+        for i in range(12):
+            conv.send_message(f"History message {i}")
+        if mode == "live":
+            conv.condense()
+            assert any(isinstance(event, Condensation) for event in conv.state.events)
+    if mode == "legacy":
+        state_path = persistence / conv_id.hex / "base_state.json"
+        state = json.loads(state_path.read_text())
+        state["agent"]["condenser"]["llm"] = {
+            "model": "router",
+            "usage_id": "condenser",
+        }
+        state_path.write_text(json.dumps(state))
+    if mode != "live":
+        with closing(
+            LocalConversation(
+                agent=None,
+                conversation_id=conv_id,
+                workspace=tmp_path,
+                persistence_dir=str(persistence),
+                visualizer=None,
+                delete_on_close=False,
+                cipher=cipher,
+            )
+        ) as conv:
+            if mode == "automatic":
+                for i in range(12, 28):
+                    conv.send_message(f"More history {i}")
+                await conv.arun()
+                assert (
+                    conv.state.execution_status == ConversationExecutionStatus.FINISHED
+                )
+                assert ("openai/gpt-4o", "second") in calls
+                assert calls[0] == ("openai/gpt-4o", "condenser")
+            else:
+                conv.condense()
+            assert any(isinstance(event, Condensation) for event in conv.state.events)
+    assert [call for call in calls if call[1] == "condenser"] == [
+        ("openai/gpt-4o", "condenser")
+    ]
