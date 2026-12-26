@@ -754,8 +754,9 @@ def _collect_literal_flags(arguments: tuple[str | None, ...]) -> set[str]:
     ``rm``. Resolving the verb but not its options is the asymmetry that made
     that bypass possible.
 
-    Unresolved words do not add literal flags. A separate check marks them
-    uncertain when they can expand to recursive and force flags.
+    Unresolved words do not add literal flags. For ``rm``, the uncertainty
+    check marks every unresolved argument before ``--`` because it can expand
+    into one or more option words. Arguments after ``--`` are operands.
 
     The end-of-options marker terminates flag parsing, and it is compared
     against the de-quoted literal too -- after ``rm "--"`` the shell really
@@ -785,7 +786,9 @@ def _has_uncertain_recursive_force_flags(command: CommandSemantics) -> bool:
     ):
         if literal == _END_OF_OPTIONS:
             break
-        if literal is None or not argument_arity_is_uncertain(literal, word):
+        if literal is None:
+            return True
+        if not argument_arity_is_uncertain(literal, word):
             continue
         pathname_expands, brace_expands = _unquoted_expansion_syntax(word.text)
         brace_can_start_option, brace_flags = _leading_brace_option_flags(literal)
