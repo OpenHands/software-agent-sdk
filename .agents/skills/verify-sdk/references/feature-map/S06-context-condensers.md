@@ -237,6 +237,18 @@ The programs under `programs/S06/` record every scripted LLM call (`recorder.py`
     --check none_error contains "No condenser configured" --check none_error contains LLMSummarizingCondenser \
     --check noop_error contains "does not handle condensation requests"
   ```
+- **Manual condense on a short view (`S06.manual-condense`, `S06.soft-vs-hard`).** `programs/S06/short_request.py`: a conversation with `LLMSummarizingCondenser(max_size=240, keep_first=4)` (the default condenser's sizes) and no tools is driven with scripted turns to an 8-event view (system prompt, four user and three agent messages), then `conversation.condense()`; the same is repeated for views of 6 to 10 events.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S06/short_request \
+    --check view_before eq 8 --check condense_error eq null --check condensations eq 1 \
+    --check agent_calls_during_condense eq 0 --check summary_offset eq 4 \
+    --check prefix_forgotten eq 0 --check forgets_first_user_message eq false \
+    --check prefix_kept eq true --check first_user_in_view eq true \
+    --check view_kinds_after.4 eq CondensationSummaryEvent \
+    --check prefix_kept_by_size eq '{"6": true, "7": true, "8": true, "9": true, "10": true}'
+  ```
+  Expected: a valid range to forget exists after the first `keep_first` events, so the request summarizes it and keeps those four events (the system prompt and the first user message among them), with the summary at offset 4; a hard reset is only for a request with no valid range. Known failure (reproduced 2026-12-26, [#7770](https://github.com/OpenHands/software-agent-sdk/issues/7770)): condense records one `Condensation` with `summary_offset` 1 that forgets all 7 events after the system prompt, including the first user message, leaving `["SystemPromptEvent", "CondensationSummaryEvent"]`; the same happens at 6, 7 and 9 events, and only the 10-event view keeps the prefix. For a request, `_get_forgotten_events` keeps `len(view) // 2 - keep_first - 1` tail events, which is negative when the view has at most `2 * keep_first + 1` events, so `find_next` past the end of the view raises `ValueError`, which becomes `NoCondensationAvailableException`, and the hard requirement falls back to `hard_context_reset()`.
 - **Condense while an action awaits confirmation (`S06.condense-pending-action`).** A scripted agent proposes one terminal command under `AlwaysConfirm`; `conversation.condense()` is called while it waits, then `run()` approves it.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)
