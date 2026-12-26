@@ -26,7 +26,6 @@ from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.response_utils import get_agent_final_response
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
-    ConversationState,
 )
 from openhands.sdk.conversation.types import TraceMetadataValue
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
@@ -492,7 +491,7 @@ class TaskManager:
             conversation.state.execution_status
             == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
         ):
-            pending = ConversationState.get_unmatched_actions(conversation.state.events)
+            pending = conversation.state.waiting_actions()
             if not pending:
                 break
 
