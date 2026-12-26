@@ -389,6 +389,12 @@ class LLMSummarizingCondenser(RollingCondenser):
         system_idx = _leading_system_prompt_index(view.events)
         preserve = (system_idx + 1) if system_idx is not None else 0
         forgotten_events = view.events[preserve:]
+        # There is nothing new to condense. Returning None lets the caller
+        # surface the original condensation failure without retrying a summary.
+        if not forgotten_events or all(
+            isinstance(event, CondensationSummaryEvent) for event in forgotten_events
+        ):
+            return None
         summary_offset = preserve
 
         max_event_str_length: int | None = None
@@ -541,6 +547,12 @@ class LLMSummarizingCondenser(RollingCondenser):
         system_idx = _leading_system_prompt_index(view.events)
         preserve = (system_idx + 1) if system_idx is not None else 0
         forgotten_events = view.events[preserve:]
+        # There is nothing new to condense. Returning None lets the caller
+        # surface the original condensation failure without retrying a summary.
+        if not forgotten_events or all(
+            isinstance(event, CondensationSummaryEvent) for event in forgotten_events
+        ):
+            return None
         summary_offset = preserve
 
         max_event_str_length: int | None = None
