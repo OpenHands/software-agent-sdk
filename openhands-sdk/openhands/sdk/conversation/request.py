@@ -54,6 +54,7 @@ from openhands.sdk.settings.model import (
 from openhands.sdk.skills import Skill
 from openhands.sdk.subagent.schema import AgentDefinition
 from openhands.sdk.tool.client_tool import ClientToolSpec
+from openhands.sdk.utils.git_identity import GitIdentity
 from openhands.sdk.utils.models import kind_of
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -177,6 +178,17 @@ class AgentLaunchAdditions(BaseModel):
             "Reasoning effort to apply to the resolved LLM for this launch only. "
             "The saved LLM profile is not modified. Only valid with "
             "`agent_profile_id` launches of OpenHands Agent Profiles."
+        ),
+    )
+
+    git_identity: GitIdentity | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Git author and committer identity for this conversation only. A "
+            "terminal environment that already sets any Git identity variable "
+            "wins as a whole; ACP conversation secrets may still override "
+            "individual variables."
         ),
     )
 
