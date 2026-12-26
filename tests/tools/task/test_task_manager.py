@@ -939,6 +939,46 @@ class TestTaskManagerHooks:
         assert len(sub_conv._pending_hook_config.pre_tool_use) == 1
         assert sub_conv._pending_hook_config.pre_tool_use[0].matcher == "terminal"
 
+    def test_create_task_merges_parent_and_definition_hooks(self, tmp_path):
+        parent_hooks = HookConfig(
+            pre_tool_use=[
+                HookMatcher(
+                    matcher="terminal",
+                    hooks=[HookDefinition(command="./parent-pre.sh")],
+                )
+            ],
+            post_tool_use=[
+                HookMatcher(
+                    matcher="*",
+                    hooks=[HookDefinition(command="./parent-post.sh")],
+                )
+            ],
+        )
+        definition_hooks = HookConfig(
+            pre_tool_use=[
+                HookMatcher(
+                    matcher="file_editor",
+                    hooks=[HookDefinition(command="./definition-pre.sh")],
+                )
+            ]
+        )
+        _register_hooked_agent("merged_hooks", definition_hooks)
+        manager, parent = _manager_with_parent(tmp_path)
+        parent.state.hook_config = parent_hooks
+
+        task = manager._create_task(
+            subagent_type="merged_hooks", description="merged hooks"
+        )
+        sub_conv = task.conversation
+        assert sub_conv is not None
+        assert sub_conv._pending_hook_config is not None
+        assert [m.matcher for m in sub_conv._pending_hook_config.pre_tool_use] == [
+            "terminal",
+            "file_editor",
+        ]
+        assert [m.matcher for m in sub_conv._pending_hook_config.post_tool_use] == ["*"]
+        assert parent.state.hook_config == parent_hooks
+
     def test_create_task_no_hooks_passes_none(self, tmp_path):
         """When the agent definition has no hooks, hook_config should be None."""
         register_builtins_agents()
@@ -984,6 +1024,45 @@ class TestTaskManagerHooks:
         assert sub_conv._pending_hook_config is not None
         assert len(sub_conv._pending_hook_config.post_tool_use) == 1
         assert sub_conv._pending_hook_config.post_tool_use[0].matcher == "*"
+
+    def test_resume_task_merges_parent_hooks(self, tmp_path):
+        parent_hooks = HookConfig(
+            post_tool_use=[
+                HookMatcher(
+                    matcher="terminal",
+                    hooks=[HookDefinition(command="./parent-post.sh")],
+                )
+            ]
+        )
+        definition_hooks = HookConfig(
+            pre_tool_use=[
+                HookMatcher(
+                    matcher="terminal",
+                    hooks=[HookDefinition(command="./definition-pre.sh")],
+                )
+            ]
+        )
+        _register_hooked_agent("merged_resume_hooks", definition_hooks)
+        manager, parent = _manager_with_parent(tmp_path)
+        parent.state.hook_config = parent_hooks
+
+        task = manager._create_task(
+            subagent_type="merged_resume_hooks", description="merged hooks"
+        )
+        original_id = task.id
+        manager._evict_task(task)
+        resumed = manager._resume_task(
+            resume=original_id, subagent_type="merged_resume_hooks"
+        )
+        sub_conv = resumed.conversation
+        assert sub_conv is not None
+        assert sub_conv._pending_hook_config is not None
+        assert [m.matcher for m in sub_conv._pending_hook_config.pre_tool_use] == [
+            "terminal"
+        ]
+        assert [m.matcher for m in sub_conv._pending_hook_config.post_tool_use] == [
+            "terminal"
+        ]
 
     def test_get_conversation_passes_hook_config(self, tmp_path):
         """_get_conversation should forward hook_config to LocalConversation."""
