@@ -97,6 +97,9 @@ logger = get_logger(__name__)
 CONVERSATIONS_PATH = "/api/conversations"
 FATAL_WS_CLOSE_CODES = frozenset({4001, 4004})
 _WEBSOCKET_MAX_MESSAGE_SIZE: Final = 16 * 1024 * 1024
+_TERMINAL_ACP_TOOL_CALL_STATUSES: Final[frozenset[str]] = frozenset(
+    {"completed", "failed"}
+)
 
 
 def _agent_kind_mismatch_message(conversation_id: ConversationID) -> str:
@@ -485,8 +488,8 @@ class RemoteEventsList(EventsListBase):
         with self._lock:
             for event in events:
                 if event.id not in self._cached_event_ids:
-                    self._add_event_unsafe(event)
-                    added_count += 1
+                    if self._add_event_unsafe(event):
+                        added_count += 1
 
         logger.debug(
             f"Reconciliation completed, {added_count} new events added "
@@ -494,8 +497,13 @@ class RemoteEventsList(EventsListBase):
         )
         return added_count
 
-    def _add_event_unsafe(self, event: Event) -> None:
-        """Add event to cache without acquiring lock (caller must hold lock)."""
+    def _add_event_unsafe(self, event: Event) -> bool:
+        """Add event to cache without acquiring lock (caller must hold lock).
+
+        Returns:
+            True if the event was inserted or replaced a cached entry,
+            False if it was suppressed as a regressive ACP update.
+        """
         # ACP emits two ACPToolCallEvents per call — an early ``started`` event
         # and one terminal (``completed`` / ``failed``) event — the
         # action->observation pair for a tool call. Merge by tool_call_id:
@@ -509,8 +517,22 @@ class RemoteEventsList(EventsListBase):
             if existing_id is not None:
                 for i, e in enumerate(self._cached_events):
                     if e.id == existing_id:
+                        if (
+                            isinstance(e, ACPToolCallEvent)
+                            and e.status in _TERMINAL_ACP_TOOL_CALL_STATUSES
+                            and event.status not in _TERMINAL_ACP_TOOL_CALL_STATUSES
+                        ):
+                            self._cached_event_ids.add(event.id)
+                            logger.debug(
+                                f"Ignored non-terminal ACP tool call event {event.id} "
+                                f"(status={event.status}) for terminal "
+                                f"tool_call_id={event.tool_call_id} "
+                                f"(cached={existing_id}, status={e.status})"
+                            )
+                            return False
                         self._cached_events[i] = event
-                        self._cached_event_ids.discard(existing_id)
+                        # Retain existing_id in _cached_event_ids so replaying
+                        # the superseded event during reconcile() is deduplicated.
                         self._cached_event_ids.add(event.id)
                         self._acp_tool_call_id_to_event_id[event.tool_call_id] = (
                             event.id
@@ -519,7 +541,7 @@ class RemoteEventsList(EventsListBase):
                             f"Replaced ACP tool call event {existing_id} -> {event.id} "
                             f"(tool_call_id={event.tool_call_id})"
                         )
-                        return
+                        return True
                 # Index pointed to an event that is no longer in _cached_events;
                 # clean up the stale entry so we don't carry it forward.
                 logger.warning(
@@ -542,6 +564,7 @@ class RemoteEventsList(EventsListBase):
         if isinstance(event, ACPToolCallEvent):
             self._acp_tool_call_id_to_event_id[event.tool_call_id] = event.id
         logger.debug(f"Added event {event.id} to local cache at position {insert_pos}")
+        return True
 
     def add_event(self, event: Event) -> None:
         """Add a new event to the local cache (called by WebSocket callback).

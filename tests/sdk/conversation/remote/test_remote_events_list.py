@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from openhands.sdk.conversation.impl.remote_conversation import RemoteEventsList
+from openhands.sdk.event.acp_tool_call import ACPToolCallEvent
 from openhands.sdk.event.base import Event
 from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.event.streaming_delta import StreamingDeltaEvent
@@ -323,3 +324,246 @@ def test_remote_events_list_identical_timestamps_stable_order(
     assert events_list[0].id == "event-1"
     assert events_list[1].id == "event-2"
     assert events_list[2].id == "event-3"
+
+
+def create_acp_tool_call_event(
+    tool_call_id: str,
+    status: str | None,
+    raw_output: str | None = None,
+    *,
+    is_error: bool = False,
+) -> ACPToolCallEvent:
+    """Create a test ACPToolCallEvent."""
+    return ACPToolCallEvent(
+        tool_call_id=tool_call_id,
+        title="Calculate",
+        status=status,
+        raw_output=raw_output,
+        is_error=is_error,
+    )
+
+
+def _acp_events_for_call(
+    events_list: RemoteEventsList, tool_call_id: str
+) -> list[ACPToolCallEvent]:
+    return [
+        event
+        for event in events_list
+        if isinstance(event, ACPToolCallEvent) and event.tool_call_id == tool_call_id
+    ]
+
+
+@pytest.mark.parametrize(
+    ("terminal_status", "raw_output", "is_error"),
+    [
+        ("completed", "42", False),
+        ("failed", "boom", True),
+    ],
+)
+def test_reconcile_partial_pagination_preserves_terminal_acp_tool_call(
+    terminal_status: str, raw_output: str, is_error: bool
+):
+    """Replaying a start event when a later reconcile page fails must keep
+    the cached terminal ACP call and output intact."""
+    history: list[Event] = [
+        create_acp_tool_call_event(str(i), "completed") for i in range(99)
+    ]
+    start = create_acp_tool_call_event("calc", "in_progress")
+    end = create_acp_tool_call_event(
+        "calc", terminal_status, raw_output, is_error=is_error
+    )
+
+    def handle_search(request: httpx.Request) -> httpx.Response:
+        if "page_id" in request.url.params:
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            json={
+                "items": [e.model_dump(mode="json") for e in history[:100]],
+                "next_page_id": end.id if len(history) > 100 else None,
+            },
+        )
+
+    with httpx.Client(
+        base_url="https://example.invalid",
+        transport=httpx.MockTransport(handle_search),
+    ) as client:
+        events_list = RemoteEventsList(client, "demo")
+        for event in (start, end):
+            history.append(event)
+            events_list.add_event(event)
+
+        added = events_list.reconcile()
+
+        assert added == 0
+        cached = _acp_events_for_call(events_list, "calc")
+        assert [(e.status, e.raw_output) for e in cached] == [
+            (terminal_status, raw_output)
+        ]
+
+
+@pytest.mark.parametrize(
+    ("terminal_status", "raw_output", "is_error"),
+    [
+        ("completed", "42", False),
+        ("failed", "boom", True),
+    ],
+)
+def test_reconcile_full_pagination_unchanged_acp_history_returns_zero(
+    terminal_status: str, raw_output: str, is_error: bool
+):
+    """Reconciling unchanged paginated history with a merged ACP tool call
+    must report zero new events when all pages succeed."""
+    history: list[Event] = [
+        create_acp_tool_call_event(str(i), "completed") for i in range(99)
+    ]
+    start = create_acp_tool_call_event("calc", "in_progress")
+    end = create_acp_tool_call_event(
+        "calc", terminal_status, raw_output, is_error=is_error
+    )
+
+    def handle_search(request: httpx.Request) -> httpx.Response:
+        if "page_id" in request.url.params:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [e.model_dump(mode="json") for e in history[100:]],
+                    "next_page_id": None,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "items": [e.model_dump(mode="json") for e in history[:100]],
+                "next_page_id": end.id if len(history) > 100 else None,
+            },
+        )
+
+    with httpx.Client(
+        base_url="https://example.invalid",
+        transport=httpx.MockTransport(handle_search),
+    ) as client:
+        events_list = RemoteEventsList(client, "demo")
+        for event in (start, end):
+            history.append(event)
+            events_list.add_event(event)
+
+        added = events_list.reconcile()
+
+        assert added == 0
+        cached = _acp_events_for_call(events_list, "calc")
+        assert [(e.status, e.raw_output) for e in cached] == [
+            (terminal_status, raw_output)
+        ]
+
+
+@pytest.mark.parametrize("delivery", ["add_event", "reconcile"])
+@pytest.mark.parametrize("replay_same_id", [True, False])
+@pytest.mark.parametrize(
+    ("terminal_status", "raw_output", "is_error"),
+    [
+        ("completed", "42", False),
+        ("failed", "boom", True),
+    ],
+)
+def test_non_terminal_acp_event_does_not_overwrite_terminal_cached_call(
+    delivery: str,
+    replay_same_id: bool,
+    terminal_status: str,
+    raw_output: str,
+    is_error: bool,
+):
+    """A non-terminal ACP event (replayed or unseen ID) must not overwrite an
+    already-cached terminal event via either add_event() or reconcile()."""
+    server_events: list[Event] = []
+
+    def handle_search(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "items": [e.model_dump(mode="json") for e in server_events],
+                "next_page_id": None,
+            },
+        )
+
+    start = create_acp_tool_call_event("calc", "in_progress")
+    end = create_acp_tool_call_event(
+        "calc", terminal_status, raw_output, is_error=is_error
+    )
+
+    with httpx.Client(
+        base_url="https://example.invalid",
+        transport=httpx.MockTransport(handle_search),
+    ) as client:
+        events_list = RemoteEventsList(client, "demo")
+        events_list.add_event(start)
+        events_list.add_event(end)
+
+        incoming = (
+            start
+            if replay_same_id
+            else create_acp_tool_call_event("calc", "in_progress")
+        )
+
+        if delivery == "add_event":
+            events_list.add_event(incoming)
+        else:
+            server_events.append(incoming)
+            assert events_list.reconcile() == 0
+
+        cached = _acp_events_for_call(events_list, "calc")
+        assert [(e.status, e.raw_output) for e in cached] == [
+            (terminal_status, raw_output)
+        ]
+
+
+def test_acp_tool_calls_progress_and_distinct_ids_stay_separate():
+    """New ACP tool calls collapse start->terminal in place while distinct
+    tool_call_ids remain separate entries."""
+    server_events: list[Event] = []
+
+    def handle_search(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "items": [e.model_dump(mode="json") for e in server_events],
+                "next_page_id": None,
+            },
+        )
+
+    with httpx.Client(
+        base_url="https://example.invalid",
+        transport=httpx.MockTransport(handle_search),
+    ) as client:
+        events_list = RemoteEventsList(client, "demo")
+
+        # Call 1: pending -> in_progress -> completed via add_event
+        events_list.add_event(create_acp_tool_call_event("call-1", "pending"))
+        events_list.add_event(create_acp_tool_call_event("call-1", "in_progress"))
+        events_list.add_event(create_acp_tool_call_event("call-1", "completed", "ok"))
+
+        # Call 2: in_progress -> failed via add_event
+        events_list.add_event(create_acp_tool_call_event("call-2", "in_progress"))
+        events_list.add_event(
+            create_acp_tool_call_event("call-2", "failed", "err", is_error=True)
+        )
+
+        # Call 3: starts via add_event, finishes via reconcile
+        call3_start = create_acp_tool_call_event("call-3", "in_progress")
+        call3_end = create_acp_tool_call_event("call-3", "completed", "done")
+        events_list.add_event(call3_start)
+        server_events.extend([call3_start, call3_end])
+
+        assert events_list.reconcile() == 1
+        assert events_list.reconcile() == 0
+
+        assert len(events_list) == 3
+        assert [
+            (e.tool_call_id, e.status, e.raw_output)
+            for e in events_list
+            if isinstance(e, ACPToolCallEvent)
+        ] == [
+            ("call-1", "completed", "ok"),
+            ("call-2", "failed", "err"),
+            ("call-3", "completed", "done"),
+        ]
