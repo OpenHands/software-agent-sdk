@@ -8,6 +8,7 @@ from pydantic import BeforeValidator, Field, PrivateAttr
 
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.error_origin import error_origin_fields
 from openhands.sdk.git.models import GitChange, GitDiff
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import observability_headers_from_env
@@ -34,6 +35,7 @@ def _completion_callback_error(exc_val: BaseException) -> ConversationErrorEvent
     return ConversationErrorEvent(
         source="environment",
         code=type(cause).__name__,
+        **error_origin_fields(cause),
         detail=str(cause),
     )
 

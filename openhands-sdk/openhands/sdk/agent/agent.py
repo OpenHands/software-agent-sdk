@@ -50,6 +50,7 @@ from openhands.sdk.event import (
     UserRejectObservation,
 )
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
+from openhands.sdk.event.error_origin import error_origin_fields
 from openhands.sdk.event.llm_convertible.observation import ToolValidationError
 from openhands.sdk.event.security import SecurityAnalysisEvent
 from openhands.sdk.event.types import ROOT_PARENT_ID, EventID
@@ -1446,6 +1447,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         responses_reasoning_item: ReasoningItemModel | None = None,
         stream: StreamContext | None = None,
         validation_errors: list[ToolValidationError] | None = None,
+        exc: Exception | None = None,
     ) -> None:
         try:
             json.loads(tool_call.arguments)
@@ -1483,6 +1485,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             stream.commit()
         error_event = AgentErrorEvent(
             error=error,
+            **error_origin_fields(exc),
             action_id=tc_event.id,
             tool_name=tool_name,
             tool_call_id=tool_call.id,
@@ -1607,6 +1610,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             err = f"Error validating tool '{display_tool_name}': {e}. {params}"
             self._emit_tool_error(
                 error=err,
+                exc=e,
                 tool_name=display_tool_name,
                 span_name=(tool.action_type.__name__ if tool else "InvalidToolCall"),
                 conversation=conversation,
@@ -1721,6 +1725,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             logger.warning(err)
             error_event = AgentErrorEvent(
                 error=err,
+                **error_origin_fields(e),
                 action_id=action_event.id,
                 tool_name=tool.name,
                 tool_call_id=action_event.tool_call.id,

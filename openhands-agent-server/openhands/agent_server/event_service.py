@@ -109,6 +109,7 @@ from openhands.sdk.event.conversation_state import (
     ConversationStateUpdateEvent,
 )
 from openhands.sdk.event.error_classification import ErrorClassification, FailureKind
+from openhands.sdk.event.error_origin import error_origin_fields
 from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
 from openhands.sdk.event.user_input import (
     PendingUserInput,
@@ -947,6 +948,7 @@ class EventService:
             error_event = ConversationErrorEvent(
                 source="environment",
                 code=type(exc).__name__,
+                **error_origin_fields(exc),
                 detail=str(exc),
             )
             with self._conversation._state:
@@ -2032,6 +2034,7 @@ class EventService:
                             ConversationErrorEvent(
                                 source="environment",
                                 code=type(exc.original_exception).__name__,
+                                **error_origin_fields(exc.original_exception),
                                 detail=str(exc.original_exception),
                             )
                         )

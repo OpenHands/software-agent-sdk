@@ -9,6 +9,7 @@ read, which is the whole guarantee.
 
 import json
 from dataclasses import asdict
+from types import FunctionType, TracebackType
 
 import pytest
 
@@ -54,6 +55,22 @@ def test_fingerprint_ignores_the_exception_message():
 
     assert fa.error_fingerprint == fb.error_fingerprint
     assert fa.error_class == fb.error_class == "ValueError"
+
+
+def test_fingerprint_counts_nameless_frames_against_traceback_limit():
+    named_raise = FunctionType(_raise.__code__, {"__name__": "openhands.sdk.test"})
+    nameless_raise = FunctionType(_raise.__code__, {})
+    named = named_raise("x").__traceback__
+    nameless = nameless_raise("x").__traceback__
+    assert named is not None and nameless is not None
+
+    chain = named
+    for _ in range(256):
+        chain = TracebackType(chain, nameless.tb_frame, nameless.tb_lasti, 1)
+    truncated = normalize_exception(ValueError("x").with_traceback(chain))
+
+    assert truncated == normalize_exception(ValueError("x"))
+    assert truncated != normalize_exception(ValueError("x").with_traceback(named))
 
 
 def test_fingerprint_distinguishes_different_error_types():

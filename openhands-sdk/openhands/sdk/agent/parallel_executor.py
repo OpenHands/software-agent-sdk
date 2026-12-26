@@ -32,6 +32,7 @@ from openhands.sdk.event.error_classification import (
     ErrorClassification,
     FailureKind,
 )
+from openhands.sdk.event.error_origin import error_origin_fields
 from openhands.sdk.event.llm_convertible import AgentErrorEvent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import record_tool_result
@@ -279,6 +280,7 @@ class ParallelToolExecutor:
             return [
                 AgentErrorEvent(
                     error=f"Error executing tool '{action.tool_name}': {e}",
+                    **error_origin_fields(e),
                     action_id=action.id,
                     tool_name=action.tool_name,
                     tool_call_id=action.tool_call_id,
@@ -293,6 +295,7 @@ class ParallelToolExecutor:
             return [
                 AgentErrorEvent(
                     error=f"Error executing tool '{action.tool_name}': {e}",
+                    **error_origin_fields(e),
                     action_id=action.id,
                     tool_name=action.tool_name,
                     tool_call_id=action.tool_call_id,
