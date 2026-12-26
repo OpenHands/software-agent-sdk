@@ -14,6 +14,7 @@ from openhands.sdk.git.models import GitChange, GitDiff
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.settings import SecretsListResponse, SettingsResponse
+from openhands.sdk.utils.http import _raise_for_status_with_server_reason
 from openhands.sdk.utils.pydantic_secrets import client_context
 from openhands.sdk.workspace.base import BaseWorkspace
 from openhands.sdk.workspace.models import CommandResult, FileOperationResult
@@ -126,7 +127,7 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
             A JSON-serializable dict returned by GET /server_info.
         """
         response = self.client.get("/server_info")
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
         data = response.json()
         assert isinstance(data, dict)
         return data
@@ -362,7 +363,7 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
             headers["X-Expose-Secrets"] = "plaintext"
 
         response = self.client.get("/api/settings", headers=headers)
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
         return SettingsResponse.model_validate(response.json())
 
     def _fetch_agent_settings(
@@ -389,7 +390,7 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
         )
         if response.status_code == 404:
             raise FileNotFoundError(f"LLM profile '{profile_name}' not found")
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
 
         config = response.json().get("config")
         if not isinstance(config, dict):
@@ -524,7 +525,7 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
         if agent_profile_id is not None:
             request_kwargs["params"] = {"agent_profile_id": agent_profile_id}
         response = self.client.get("/api/settings/secrets", **request_kwargs)
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
 
         # Validate response using shared SDK model
         data = SecretsListResponse.model_validate(response.json())
@@ -618,7 +619,7 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
                 f"/api/settings/secrets/{name}",
                 headers=self._headers,
             )
-            resp.raise_for_status()
+            _raise_for_status_with_server_reason(resp)
             return resp
 
         try:
@@ -770,7 +771,7 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
                 headers=headers,
                 timeout=timeout,
             )
-            resp.raise_for_status()
+            _raise_for_status_with_server_reason(resp)
             return resp
 
         try:
