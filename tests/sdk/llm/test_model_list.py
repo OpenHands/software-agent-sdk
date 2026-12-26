@@ -265,8 +265,10 @@ def test_verified_lists_keep_two_latest_versions_per_line():
         ),
         "anthropic": (
             {
+                "claude-opus-5-6",
                 "claude-opus-5-5",
                 "claude-opus-5",
+                "claude-sonnet-5-6",
                 "claude-sonnet-5-5",
                 "claude-sonnet-5",
                 "claude-haiku-5-5",
@@ -310,7 +312,11 @@ def test_verified_lists_keep_two_latest_versions_per_line():
         # OpenRouter routes other vendors' models, so entries are namespaced
         # ids (``anthropic/claude-opus-5``) rather than bare model names.
         "openrouter": (
-            {"anthropic/claude-opus-5", "openai/gpt-6-astra"},
+            {
+                "anthropic/claude-opus-5.6",
+                "anthropic/claude-sonnet-5.6",
+                "openai/gpt-6-astra",
+            },
             {"anthropic/claude-opus-4-7"},
         ),
         "digitalocean": (
@@ -323,7 +329,7 @@ def test_verified_lists_keep_two_latest_versions_per_line():
         models = set(VERIFIED_MODELS[provider])
         assert present <= models, f"{provider}: missing {present - models}"
         assert not (absent & models), f"{provider}: stale {absent & models}"
-    assert {"gpt-6-astra", "gpt-5.6", "claude-opus-5-5", "claude-opus-5"} <= set(
+    assert {"gpt-6-astra", "gpt-5.6", "claude-opus-5-6", "claude-sonnet-5-6"} <= set(
         VERIFIED_OPENHANDS_MODELS
     )
     assert not {"gpt-5.5", "claude-opus-4-8", "claude-opus-4-7", "minimax-m2.5"} & set(
