@@ -287,6 +287,18 @@ def _without_agent_context_secret(
     )
 
 
+def _apply_stored_max_iterations_sync(
+    service: "EventService", conversation: LocalConversation
+) -> None:
+    # The run loop reads max_iteration_per_run; conversation info reads the
+    # state field. Both change under the state lock, to the value persisted
+    # last: overlapping updates may reach this point in either order.
+    with conversation.state:
+        max_iterations = service.stored.max_iterations
+        conversation.state.max_iterations = max_iterations
+        conversation.max_iteration_per_run = max_iterations
+
+
 @dataclass
 class EventService:
     """
@@ -2717,6 +2729,13 @@ class EventService:
         await self.run_state_op(
             setattr, conversation, "max_budget_per_run", max_budget_per_run
         )
+
+    async def apply_stored_max_iterations(self) -> None:
+        """Apply meta.json's per-run iteration limit to the live conversation."""
+        conversation = self._conversation
+        if conversation is None:
+            raise ServiceInactive()
+        await self.run_state_op(_apply_stored_max_iterations_sync, self, conversation)
 
     async def set_security_analyzer(
         self, security_analyzer: SecurityAnalyzerBase | None
