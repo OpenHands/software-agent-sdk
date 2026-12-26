@@ -80,6 +80,15 @@ class LLMConvertibleEvent(Event, ABC):
     def to_llm_message(self) -> Message:
         raise NotImplementedError()
 
+    def to_condensation_text(self) -> str:
+        """Plain text representation used as input to LLM-based condensers.
+
+        Defaults to ``str(self)``. Subclasses whose display ``__str__`` drops
+        information needed for summarization (such as full prior summaries or
+        tool call arguments) override this method without changing ``__str__``.
+        """
+        return str(self)
+
     def __str__(self) -> str:
         """Plain text string representation showing LLM message content."""
         base_str = super().__str__()
