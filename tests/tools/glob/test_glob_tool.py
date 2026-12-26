@@ -386,4 +386,4 @@ def test_glob_tool_truncation():
         # Check LLM content mentions truncation
         content = observation.to_llm_content
         text_content = content[0].text
-        assert "Results truncated to first 100 files" in text_content
+        assert "offset=100" in text_content
