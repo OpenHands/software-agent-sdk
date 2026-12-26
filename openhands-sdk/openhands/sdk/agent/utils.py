@@ -626,7 +626,7 @@ def prepare_llm_messages(
         List of messages ready for LLM completion, or a Condensation event
         if condensation is needed
     """
-    llm_convertible_events: list[LLMConvertibleEvent] = view.events
+    active_view: View = view
 
     # If a condenser is registered, we need to give it an
     # opportunity to transform the events. This will either
@@ -637,13 +637,16 @@ def prepare_llm_messages(
 
         match condensation_result:
             case View():
-                llm_convertible_events = condensation_result.events
+                active_view = condensation_result.with_prefix_modifications_from(view)
 
             case Condensation():
                 return condensation_result
 
     # Convert events to messages
-    messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
+    messages = LLMConvertibleEvent.events_to_messages(
+        active_view.events,
+        prefix_modified_event_ids=active_view.prefix_modified_event_ids,
+    )
 
     # Add any additional messages (e.g., user question for ask_agent)
     if additional_messages:
@@ -669,18 +672,21 @@ async def aprepare_llm_messages(
     Calls ``condenser.acondense()`` so that condensers backed by an LLM can
     use async completions without blocking the event loop.
     """
-    llm_convertible_events: list[LLMConvertibleEvent] = view.events
+    active_view: View = view
 
     if condenser is not None:
         condensation_result = await condenser.acondense(view, agent_llm=llm)
 
         match condensation_result:
             case View():
-                llm_convertible_events = condensation_result.events
+                active_view = condensation_result.with_prefix_modifications_from(view)
             case Condensation():
                 return condensation_result
 
-    messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
+    messages = LLMConvertibleEvent.events_to_messages(
+        active_view.events,
+        prefix_modified_event_ids=active_view.prefix_modified_event_ids,
+    )
 
     if additional_messages:
         messages.extend(additional_messages)
