@@ -16,7 +16,7 @@ All pull requests must follow the repository's contribution and applicable code-
 
 ## Key Features
 
-- **Complete API Coverage**: Implements all endpoints from the OpenHands Agent Server OpenAPI specification
+- **Typed API Coverage**: Provides typed clients for supported Agent Server endpoints; use `npm run audit:endpoints` to inspect coverage gaps
 - **Type Safety**: Full TypeScript support with comprehensive interfaces and type definitions
 - **Real-time Events**: WebSocket client for streaming conversation events and agent status updates
 - **Workspace Management**: File operations, uploads, downloads, and workspace state management
@@ -167,7 +167,7 @@ const completion = await llm.chatCompletion({
 
 // Streaming
 for await (const chunk of llm.chatCompletionStream({ messages })) {
-  process.stdout.write(chunk.choices[0]?.delta?.content || '');
+  console.log(chunk.choices[0]?.delta?.content || '');
 }
 ```
 
@@ -381,11 +381,11 @@ Integration tests cover:
 The root GitHub Actions workflow
 `.github/workflows/typescript-client-integration-tests.yml` automatically:
 
-1. Starts an agent-server container with a mounted workspace
-2. Runs all integration tests against the real server
+1. Builds an agent-server image from the branch and starts a container with a mounted workspace
+2. Runs the deterministic tests, then the LLM-backed tests when `LLM_API_KEY` is available
 3. Reports results and logs on failure
 
-Required GitHub secrets:
+GitHub secrets for LLM-backed tests (the job skips them without `LLM_API_KEY`):
 
 - `LLM_API_KEY`: API key for the LLM provider
 - `LLM_MODEL` (optional): Override the default model
