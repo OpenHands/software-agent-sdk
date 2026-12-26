@@ -25,6 +25,7 @@ from openhands.agent_server.storage import trash as trash_module
 from openhands.sdk import LLM, Agent, Message, TextContent
 from openhands.sdk.conversation.request import ConversationContainerOptions
 from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.errors import Conflict
 from openhands.sdk.security.confirmation_policy import NeverConfirm
 from openhands.sdk.workspace import LocalWorkspace
 
@@ -626,6 +627,36 @@ def _build_container(runtime, monkeypatch, conversation_id):
     result = runtime._build_container(conversation_id)
     command, env = commands[0]
     return result, command, env
+
+
+@pytest.mark.asyncio
+async def test_parent_workspace_survives_while_shared(tmp_path, monkeypatch):
+    runtime = registry(tmp_path, monkeypatch)
+    parent, child = uuid4(), uuid4()
+    owner = runtime.provisioning.create(parent)
+    runtime.conversation_dir(parent).mkdir(parents=True)
+    (runtime.conversation_dir(parent) / "meta.json").write_text("{}")
+    identity = await runtime.provision_child(child, parent, None)
+    runtime.conversation_dir(child).mkdir(parents=True)
+    (runtime.conversation_dir(child) / "meta.json").write_text("{}")
+    assert identity.workspace_path == owner.workspace_path
+    async with runtime.runtime_idle(parent) as idle:
+        assert not idle
+    with pytest.raises(Conflict):
+        await runtime.begin_delete(parent)
+
+    with monkeypatch.context() as patch:
+        _, command, env = _build_container(runtime, patch, child)
+    assert "OH_RUNTIME_PARENT_LINK" in command
+    assert env["OH_RUNTIME_PARENT_LINK"] == f"{child}:{parent}"
+    mounts = [command[i + 1] for i, arg in enumerate(command) if arg == "-v"]
+    assert f"{owner.workspace_path}:/workspace" in mounts
+    assert not any(str(runtime.conversation_dir(parent)) in mount for mount in mounts)
+
+    runtime.provisioning.manifest_path(child).unlink()
+    async with runtime.runtime_idle(parent) as idle:
+        assert idle
+    assert await runtime.begin_delete(parent)
 
 
 def test_container_command_is_hardened_and_mounts_only_its_state(tmp_path, monkeypatch):
