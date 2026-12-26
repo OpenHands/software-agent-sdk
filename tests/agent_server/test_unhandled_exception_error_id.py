@@ -5,6 +5,8 @@ log line (which carries the full traceback), so an otherwise opaque 500 a caller
 receives can be matched to its traceback in the server logs.
 """
 
+import errno
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -81,3 +83,49 @@ def test_conversation_ownership_lost_is_conflict(tmp_path):
 
     assert response.status_code == 409
     assert "owned by another agent server instance" in response.json()["detail"]
+
+
+def _caused_by_full_storage() -> RuntimeError:
+    error = RuntimeError("could not save")
+    error.__cause__ = OSError(errno.ENOSPC, "No space left on device")
+    return error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.ENOSPC, "No space left on device"),
+        OSError(errno.EDQUOT, "Disk quota exceeded"),
+        _caused_by_full_storage(),
+        ExceptionGroup("grouped", [OSError(errno.ENOSPC, "No space left on device")]),
+    ],
+    ids=["enospc", "edquot", "cause", "group"],
+)
+def test_full_storage_is_insufficient_storage(error):
+    app = FastAPI()
+    _add_exception_handlers(app)
+
+    @app.post("/write")
+    async def write():
+        raise error
+
+    response = TestClient(app, raise_server_exceptions=False).post("/write")
+
+    assert response.status_code == 507
+    body = response.json()
+    assert body["detail"].startswith("Insufficient storage")
+    assert len(body["error_id"]) == 32
+
+
+def test_other_os_errors_stay_internal_server_errors():
+    app = FastAPI()
+    _add_exception_handlers(app)
+
+    @app.post("/write")
+    async def write():
+        raise OSError(errno.EIO, "Input/output error")
+
+    response = TestClient(app, raise_server_exceptions=False).post("/write")
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Internal Server Error"

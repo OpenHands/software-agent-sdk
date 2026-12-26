@@ -1,5 +1,6 @@
 """The domain error table answers exactly as the HTTPExceptions it replaced."""
 
+import errno
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from openhands.agent_server.exceptions import (
     ConversationRunLimitExceeded,
     CredentialBindingActivationRequired,
 )
+from openhands.agent_server.utils import STORAGE_FULL_DETAIL
 from openhands.sdk.errors import (
     Busy,
     Conflict,
@@ -27,6 +29,7 @@ from openhands.sdk.errors import (
     Invalid,
     LockTimeout,
     NotFound,
+    OperationFailed,
     RateLimited,
     Unauthenticated,
     Unprocessable,
@@ -79,6 +82,31 @@ def test_retry_after_is_sent_like_the_header_it_replaced() -> None:
 def test_a_domain_error_inside_an_exception_group_is_mapped() -> None:
     group = ExceptionGroup("task group", [NotFound("Conversation not found")])
     assert _response(group) == _response(HTTPException(404, "Conversation not found"))
+
+
+def _caused_by(error: DomainError, code: int) -> DomainError:
+    error.__cause__ = OSError(code, "write failed")
+    return error
+
+
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EDQUOT], ids=["enospc", "edquot"])
+def test_operation_failed_on_full_storage_is_insufficient_storage(code: int) -> None:
+    error = _caused_by(OperationFailed("Failed to save"), code)
+    assert _response(error) == (507, {"detail": STORAGE_FULL_DETAIL}, None)
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (_caused_by(OperationFailed("Failed to save"), errno.EIO), 500),
+        (_caused_by(Conflict("Failed to save"), errno.ENOSPC), 409),
+    ],
+    ids=["other-os-error", "other-category"],
+)
+def test_storage_full_mapping_leaves_other_errors_alone(
+    error: DomainError, status: int
+) -> None:
+    assert _response(error) == _response(HTTPException(status, "Failed to save"))
 
 
 def test_forwarded_status_relays_the_upstream_status() -> None:

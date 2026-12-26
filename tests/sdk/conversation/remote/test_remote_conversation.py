@@ -2196,6 +2196,40 @@ class TestRemoteConversation:
             conversation.run(poll_interval=0.01)
         assert "not found" in str(exc_info.value).lower()
 
+    def _run_with_poll_status(self, mock_ws_client, status: int, timeout: float):
+        conversation_id = str(uuid.uuid4())
+        mock_client_instance = self.setup_mock_client(conversation_id=conversation_id)
+        original_side_effect = mock_client_instance.request.side_effect
+
+        def custom_side_effect(method, url, **kwargs):
+            if method == "GET" and url == f"/api/conversations/{conversation_id}":
+                request = httpx.Request("GET", f"http://localhost{url}")
+                return httpx.Response(status, request=request)
+            return original_side_effect(method, url, **kwargs)
+
+        mock_client_instance.request.side_effect = custom_side_effect
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(agent=self.agent, workspace=self.workspace)
+        with pytest.raises(ConversationRunError) as exc_info:
+            conversation.run(poll_interval=0.01, timeout=timeout)
+        return str(exc_info.value).lower()
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_remote_conversation_run_507_raises(self, mock_ws_client):
+        """A full server disk ends the run instead of polling until timeout."""
+        message = self._run_with_poll_status(mock_ws_client, 507, timeout=30)
+        assert "storage is full" in message
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_remote_conversation_run_500_keeps_polling(self, mock_ws_client):
+        message = self._run_with_poll_status(mock_ws_client, 500, timeout=0.2)
+        assert "timed out" in message
+
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
     )
