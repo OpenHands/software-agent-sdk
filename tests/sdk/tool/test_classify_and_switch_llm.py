@@ -293,10 +293,19 @@ def test_recent_messages_text_takes_last_n() -> None:
         )
         for i in range(8)
     ]
-    conv = types.SimpleNamespace(state=types.SimpleNamespace(events=events))
+    walked: list[MessageEvent] = []
+
+    def walk_back():
+        for event in reversed(events):
+            walked.append(event)
+            yield event
+
+    conv = types.SimpleNamespace(state=types.SimpleNamespace(walk_back=walk_back))
 
     text = _recent_messages_text(conv, limit=3)  # type: ignore[arg-type]
     assert text == "user: m5\nuser: m6\nuser: m7"
+    # Only the tail is read, never the whole history.
+    assert len(walked) <= 4
 
 
 # ── create() ──────────────────────────────────────────────────────────────
