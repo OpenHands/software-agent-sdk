@@ -9,6 +9,7 @@ import pytest
 
 from openhands.sdk.context import AgentContext
 from openhands.sdk.mcp.config import dump_mcp_config
+from openhands.sdk.skills import KeywordTrigger, PathTrigger, Skill, TaskTrigger
 from openhands.sdk.workspace.models import CommandResult, FileOperationResult
 from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
@@ -1095,6 +1096,61 @@ def test_load_skills_from_agent_server_calls_api():
         assert skills[0].is_agentskills_format is True
         assert skills[0].disable_model_invocation is True
         assert context.load_public_skills is False  # Skills were loaded
+
+
+@pytest.mark.parametrize(
+    ("fields", "trigger"),
+    [
+        ({"paths": ["app/**"]}, PathTrigger(paths=["app/**"])),
+        ({"paths": ["app/**"], "triggers": ["db"]}, PathTrigger(paths=["app/**"])),
+        ({"paths": [], "triggers": ["db"]}, KeywordTrigger(keywords=["db"])),
+        ({"triggers": ["/db"]}, TaskTrigger(triggers=["/db"])),
+        ({"paths": [], "triggers": []}, None),
+        ({}, None),
+    ],
+    ids=["paths", "paths_and_triggers", "keyword", "task", "empty", "missing"],
+)
+def test_load_skills_from_agent_server_restores_trigger(fields, trigger):
+    """The trigger is rebuilt from the response; ``paths`` wins over ``triggers``."""
+    workspace = RemoteWorkspace(
+        host="http://localhost:8000", working_dir="/workspace", api_key="test-key"
+    )
+    mock_response = Mock()
+    mock_response.json.return_value = {
+        "skills": [{"name": "db-rule", "content": "Take a session.", **fields}],
+        "sources": {"project": 1},
+    }
+
+    with patch.object(workspace.client, "post", return_value=mock_response):
+        skills, _ = workspace.load_skills_from_agent_server()
+
+    assert [skill.trigger for skill in skills] == [trigger]
+
+
+def test_load_skills_from_agent_server_path_rule_fires_on_matching_file():
+    """A path rule stays out of the system message until a matching file is touched."""
+    workspace = RemoteWorkspace(
+        host="http://localhost:8000", working_dir="/workspace", api_key="test-key"
+    )
+    rule = Skill(
+        name="db-rule",
+        content="Take a session argument.",
+        trigger=PathTrigger(paths=["app/**"]),
+    )
+    mock_response = Mock()
+    mock_response.json.return_value = {
+        "skills": [rule.to_skill_info().model_dump(mode="json")],
+        "sources": {"project": 1},
+    }
+
+    with patch.object(workspace.client, "post", return_value=mock_response):
+        _, context = workspace.load_skills_from_agent_server()
+
+    assert rule.content not in (context.get_system_message_suffix() or "")
+    suffix = context.get_tool_use_suffix("app/db.py", skip_skill_names=[])
+    assert suffix is not None
+    assert rule.content in suffix[0].text
+    assert context.get_tool_use_suffix("docs/db.md", skip_skill_names=[]) is None
 
 
 def test_load_skills_from_agent_server_falls_back_when_no_skills():
