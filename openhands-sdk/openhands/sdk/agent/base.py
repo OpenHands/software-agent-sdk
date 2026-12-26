@@ -17,6 +17,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     SerializeAsAny,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -252,9 +253,10 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
 
     @model_validator(mode="before")
     @classmethod
-    def _validate_system_prompt_fields(cls, data: Any) -> Any:
+    def _validate_system_prompt_fields(cls, data: Any, info: ValidationInfo) -> Any:
         if not isinstance(data, dict):
             return data
+        data = dict(data)
         if (
             "security_policy_filename" in data
             and data["security_policy_filename"] is None
@@ -264,7 +266,7 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
         if isinstance(llm, dict) and "llms_for_routing" in llm:
             from openhands.sdk.llm.router import RouterLLM
 
-            data["llm"] = RouterLLM.model_validate_router(llm)
+            data["llm"] = RouterLLM.model_validate_router(llm, context=info.context)
         has_inline = data.get("system_prompt") is not None
         has_custom_filename = (
             "system_prompt_filename" in data
