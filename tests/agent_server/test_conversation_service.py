@@ -4259,6 +4259,69 @@ class TestConversationServiceDeleteConversation:
             # Verify removal was attempted
             assert mock_rmtree.call_count == 1
 
+    @pytest.mark.asyncio
+    async def test_notify_conversation_webhooks_retains_background_task(
+        self, conversation_service
+    ):
+        """The notification task is kept alive and cleaned up when it finishes.
+
+        A bare ``asyncio.create_task(...)`` leaves no strong reference, so the
+        POST can be collected before it runs and nothing lets shutdown wait for
+        it. See OpenHands/software-agent-sdk#7208.
+        """
+        posted: list[object] = []
+        release = asyncio.Event()
+
+        async def _post(info):
+            await release.wait()
+            posted.append(info)
+
+        subscriber = MagicMock()
+        subscriber.post_conversation_info = _post
+        conversation_service._conversation_webhook_subscribers = [subscriber]
+
+        info = MagicMock()
+        await conversation_service._notify_conversation_webhooks(info)
+
+        # Retained while in flight, not left floating.
+        assert len(getattr(conversation_service, "_background_tasks", set())) == 1
+
+        release.set()
+        await asyncio.gather(*list(conversation_service._background_tasks))
+
+        # The done callback dropped it again, and the webhook was posted once.
+        assert conversation_service._background_tasks == set()
+        assert posted == [info]
+
+    @pytest.mark.asyncio
+    async def test_aexit_drains_in_flight_webhook_notifications(
+        self, conversation_service
+    ):
+        """Shutdown waits for a notification already in flight.
+
+        Retaining the task is not enough on its own: if the process exits right
+        after the triggering request returns, the POST is lost unless shutdown
+        drains it first. See OpenHands/software-agent-sdk#7208.
+        """
+        posted: list[object] = []
+
+        async def _post(info):
+            await asyncio.sleep(0.05)
+            posted.append(info)
+
+        subscriber = MagicMock()
+        subscriber.post_conversation_info = _post
+        conversation_service._conversation_webhook_subscribers = [subscriber]
+
+        info = MagicMock()
+        await conversation_service._notify_conversation_webhooks(info)
+        assert len(getattr(conversation_service, "_background_tasks", set())) == 1
+
+        await conversation_service.__aexit__(None, None, None)
+
+        # The POST still went out: shutdown waited instead of closing the loop.
+        assert posted == [info]
+
 
 class TestSafeRmtree:
     """Test cases for the _safe_rmtree helper function."""
