@@ -2417,7 +2417,8 @@ class ACPAgent(AgentBase):
         has_token_usage = bool(
             input_tokens or output_tokens or cache_read or cache_write or reasoning
         )
-        if has_token_usage:
+        # Context occupancy can arrive without any billable token counts.
+        if has_token_usage or usage_update is not None:
             metrics.add_token_usage(
                 prompt_tokens=input_tokens,
                 completion_tokens=output_tokens,
@@ -2429,6 +2430,11 @@ class ACPAgent(AgentBase):
                 ),
                 response_id=session_id,
             )
+            if usage_update is not None:
+                metrics.token_usages[-1].per_turn_token = usage_update.used
+                accumulated = metrics.accumulated_token_usage
+                assert accumulated is not None
+                accumulated.per_turn_token = usage_update.used
 
         # -- Cost derivation from tokens --------------------------------------
         # gemini-cli: no UsageUpdate cost, so derive from token counts using
