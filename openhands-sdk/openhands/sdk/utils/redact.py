@@ -12,8 +12,10 @@ Copies / consumers (keep in sync when changing):
 
 import copy
 import re
-from collections.abc import Mapping
-from typing import Any
+from binascii import crc32
+from collections.abc import Iterator, Mapping
+from heapq import merge
+from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 import httpx
@@ -360,12 +362,53 @@ _API_KEY_LITERAL_RE = re.compile(
 )
 
 
+_PROVIDER_KEY_RE = re.compile(
+    r"(?<![\w-])(?:"
+    r"(?P<gitlab_token>(?:glpat-|glrt-(?P<runner_version>t[0-9]_)?)"
+    r"(?P<payload>[A-Za-z0-9_-]{27,300})\.(?:[0-9a-z]{2}\.)?"
+    r"(?P<length>[0-9a-z]{2})(?P<crc>[0-9a-z]{7})"
+    r"|(?:glpat-|gldt-|glrt-(?:t[0-9]_)?)[A-Za-z0-9_-]{20})"
+    r"|(?P<google_api_key>AIza[A-Za-z0-9_-]{35})"
+    r"|(?P<google_oauth_client_secret>GOCSPX-[A-Za-z0-9_-]{28})"
+    r"|(?P<stripe_api_key>(?:[rs]k|sk_org)_(?:test|live)_"
+    r"(?![xX]+(?![\w-]))[A-Za-z0-9]{20,247})"
+    r")(?![\w-])"
+)
+
+
+class ApiKeySpan(NamedTuple):
+    """Locate a provider credential using half-open Python character offsets."""
+
+    start: int
+    end: int
+    kind: str
+
+
+def iter_provider_key_spans(text: str) -> Iterator[ApiKeySpan]:
+    """Yield spans of GitLab, Google, and Stripe credentials in source order."""
+    for match in _PROVIDER_KEY_RE.finditer(text):
+        payload = match["payload"]
+        if payload is not None:
+            length = int(match["length"], 36)
+            version_length = len(match["runner_version"] or "")
+            checksum = crc32(text[match.start() : match.start("crc")].encode("ascii"))
+            if (
+                length > 300
+                or length not in (len(payload), len(payload) + version_length)
+                or checksum != int(match["crc"], 36)
+            ):
+                continue
+        kind = match.lastgroup
+        assert kind is not None
+        yield ApiKeySpan(match.start(), match.end(), kind)
+
+
 def redact_api_key_literals(text: str) -> str:
     """Replace bare API key literals from common providers with ``<redacted>``.
 
     Matches known key prefixes (OpenAI, Anthropic, OpenRouter, GROQ,
     HuggingFace, Together AI, GitHub, Sentry, Linear, Tavily, Slack,
-    OpenHands session tokens, etc.) anywhere in the text.
+    OpenHands session tokens, GitLab, Google, Stripe, etc.) anywhere in the text.
 
     Args:
         text: The string to scan.
@@ -373,4 +416,15 @@ def redact_api_key_literals(text: str) -> str:
     Returns:
         The string with matching key literals replaced.
     """
-    return _API_KEY_LITERAL_RE.sub("<redacted>", text)
+    spans = merge(
+        (match.span() for match in _API_KEY_LITERAL_RE.finditer(text)),
+        ((span.start, span.end) for span in iter_provider_key_spans(text)),
+    )
+    parts = []
+    cursor = 0
+    for start, end in spans:
+        if start >= cursor:
+            parts.extend((text[cursor:start], "<redacted>"))
+        cursor = max(cursor, end)
+    parts.append(text[cursor:])
+    return "".join(parts)
