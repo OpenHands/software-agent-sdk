@@ -843,9 +843,11 @@ Preconditions:
   done
   sleep 10
   control-agent-server api GET "/api/conversations/$AGAIN" --check execution_status eq idle
-  control-agent-server api GET "/api/conversations/$AGAIN/events/search" --query kind=MessageEvent \
-    --check items len-eq 3 --check items.0.id eq "$AGAIN_MID" --check items.2.source eq user \
+  control-agent-server api GET "/api/conversations/$AGAIN/events/search" --query kind=MessageEvent --query source=user \
+    --check items len-eq 2 --check items.0.id eq "$AGAIN_MID" --check items.1.llm_message.content.0.text eq QA_F06_LATER \
     --save F06.send-message-id-run/handled
+  control-agent-server api GET "/api/conversations/$AGAIN/events/count" --query source=agent --check . eq 2 \
+    --save F06.send-message-id-run/one-answer
   control-agent-server api GET "/api/conversations/$STOPPED" --check execution_status eq paused
   control-agent-server api GET "/api/conversations/$STOPPED/events/search" --query kind=MessageEvent \
     --check items len-eq 1 --check items.0.id eq "$AGAIN_MID" --save F06.send-message-id-run/stopped
@@ -856,7 +858,9 @@ Preconditions:
   the slot free, the same request starts the run. Once that run has
   finished, the request starts none, even with a later `run: false` message
   waiting: ten seconds on, the log holds the message, one answer and the later
-  message. `STOPPED` is paused, so the same request answers 200 and it stays
+  message. The answer is the agent's one event besides its system prompt: a
+  `MessageEvent` or a `finish` action, as the model chooses (`--tools none`
+  still offers `finish`). `STOPPED` is paused, so the same request answers 200 and it stays
   paused, unanswered, until `POST /run`.
 
 - **Streamed deltas are transient (`F06.ws-streaming-deltas`).** A real
