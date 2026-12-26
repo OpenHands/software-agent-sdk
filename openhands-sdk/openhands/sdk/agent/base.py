@@ -428,8 +428,7 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
         """Raw contents of a custom security policy file -- inserted verbatim, NOT
         rendered as a Jinja template.
 
-        Returns ``None`` -- so ``SecuritySection`` keeps its built-in default policy
-        -- when ``security_policy_filename`` is the default sentinel
+        Returns ``None`` when ``security_policy_filename`` is the default sentinel
         ``"security_policy.j2"`` (a string only; the file was removed, so it is never
         read) or ``""`` (an empty *filename*, which disables the policy). A configured
         file whose own contents are empty still returns ``""`` (an empty custom
