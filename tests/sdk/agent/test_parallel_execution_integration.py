@@ -5,9 +5,11 @@ when tool_concurrency_limit > 1, including event ordering, state transitions,
 FinishTool truncation, and blocked action handling.
 """
 
+import asyncio
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import closing
 from typing import TYPE_CHECKING, Self
 
 import pytest
@@ -15,17 +17,27 @@ from pydantic import Field, ValidationError
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
-from openhands.sdk.conversation.state import ConversationExecutionStatus
-from openhands.sdk.event import ActionEvent, AgentErrorEvent, ObservationEvent
+from openhands.sdk.conversation.state import (
+    ConversationExecutionStatus,
+    ConversationState,
+)
+from openhands.sdk.event import (
+    ActionEvent,
+    AgentErrorEvent,
+    HookExecutionEvent,
+    ObservationEvent,
+    UserRejectObservation,
+)
+from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Action, Observation, Tool, ToolExecutor, register_tool
 from openhands.sdk.tool.tool import DeclaredResources, ToolDefinition
+from tests.command_utils import python_command
 
 
 if TYPE_CHECKING:
     from openhands.sdk.conversation.base import BaseConversation
-    from openhands.sdk.conversation.state import ConversationState
 
 
 # --- Test tools ---
@@ -313,6 +325,192 @@ def test_finish_tool_truncates_subsequent_tools():
         assert (
             conversation.state.execution_status == ConversationExecutionStatus.FINISHED
         )
+
+
+def _assert_discarded_call(events, call_id: str) -> ActionEvent:
+    action = next(
+        e for e in events if isinstance(e, ActionEvent) and e.tool_call_id == call_id
+    )
+    results = [
+        e
+        for e in events
+        if isinstance(e, (ObservationEvent, AgentErrorEvent, UserRejectObservation))
+        and e.tool_call_id == call_id
+    ]
+    assert len(results) == 1
+    assert isinstance(results[0], AgentErrorEvent)
+    assert results[0].action_id == action.id
+    assert "after the finish tool call" in results[0].error
+    assert not results[0].cancelled
+    return action
+
+
+@pytest.mark.parametrize("use_arun", [False, True], ids=["run", "arun"])
+@pytest.mark.parametrize("block_after", [False, True], ids=["no-hook", "blocked"])
+def test_tool_call_after_finish_never_runs_on_a_later_turn(
+    use_arun, block_after, tmp_path, monkeypatch
+):
+    def unexpected_execution(*args, **kwargs):
+        pytest.fail("Discarded tool call executed")
+
+    monkeypatch.setattr(SlowExecutor, "__call__", unexpected_execution)
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                content=[TextContent(text="")],
+                tool_calls=[
+                    _tool_call("call_finish", "finish", '{"message": "All done"}'),
+                    _tool_call(
+                        "call_after", "slow_tool", '{"delay": 0.01, "label": "after"}'
+                    ),
+                    _tool_call(
+                        "call_after_2",
+                        "slow_tool",
+                        '{"delay": 0.01, "label": "after2"}',
+                    ),
+                ],
+            ),
+            Message(role="assistant", content=[TextContent(text="Answered")]),
+        ]
+    )
+    agent = Agent(llm=llm, tools=[Tool(name="SlowTool")])
+    hook_config = None
+    if block_after:
+        hook_config = HookConfig(
+            pre_tool_use=[
+                HookMatcher(
+                    matcher="slow_tool",
+                    hooks=[
+                        HookDefinition(
+                            command=python_command("import sys; sys.exit(2)")
+                        )
+                    ],
+                )
+            ]
+        )
+    with closing(
+        Conversation(
+            agent=agent,
+            workspace=str(tmp_path),
+            visualizer=None,
+            hook_config=hook_config,
+        )
+    ) as conversation:
+
+        def run() -> None:
+            if use_arun:
+                asyncio.run(conversation.arun())
+            else:
+                conversation.run()
+
+        conversation.send_message("Go")
+        run()
+        assert (
+            conversation.state.execution_status == ConversationExecutionStatus.FINISHED
+        )
+        events = conversation.state.active_branch()
+        assert ConversationState.get_unmatched_actions(events) == []
+        actions = [
+            _assert_discarded_call(events, call_id)
+            for call_id in ("call_after", "call_after_2")
+        ]
+        if block_after:
+            blocked = {
+                e.action_id
+                for e in conversation.state.events
+                if isinstance(e, HookExecutionEvent) and e.blocked
+            }
+            assert {a.id for a in actions} <= blocked
+        assert conversation.state.blocked_actions == {}
+
+        conversation.send_message("One more question")
+        run()
+        events = conversation.state.active_branch()
+        assert ConversationState.get_unmatched_actions(events) == []
+        for action in actions:
+            _assert_discarded_call(events, action.tool_call_id)
+        assert not any(
+            isinstance(e, ObservationEvent)
+            and isinstance(e.observation, SlowObservation)
+            for e in events
+        )
+
+
+@pytest.mark.parametrize("use_arun", [False, True], ids=["run", "arun"])
+async def test_discarded_call_after_finish_is_settled_on_interrupt(
+    use_arun, tmp_path, monkeypatch
+):
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+    executed = []
+    original = SlowExecutor.__call__
+
+    def execute(self, action, conversation=None):
+        executed.append(action.label)
+        if action.label != "before":
+            return original(self, action, conversation)
+        entered.set()
+        try:
+            assert release.wait(timeout=10)
+            return original(self, action, conversation)
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(SlowExecutor, "__call__", execute)
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                tool_calls=[
+                    _tool_call(
+                        "call_before", "slow_tool", '{"delay": 0, "label": "before"}'
+                    ),
+                    _tool_call("call_finish", "finish", '{"message": "All done"}'),
+                    _tool_call(
+                        "call_after", "slow_tool", '{"delay": 0, "label": "after"}'
+                    ),
+                ],
+            ),
+            Message(role="assistant", content=[TextContent(text="Answered")]),
+        ]
+    )
+    agent = Agent(llm=llm, tools=[Tool(name="SlowTool")])
+    with closing(
+        Conversation(agent=agent, workspace=str(tmp_path), visualizer=None)
+    ) as conversation:
+
+        async def run() -> None:
+            if use_arun:
+                await conversation.arun()
+            else:
+                await asyncio.to_thread(conversation.run)
+
+        conversation.send_message("Go")
+        task = asyncio.create_task(run())
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            conversation.interrupt()
+            if use_arun:
+                await asyncio.wait_for(task, timeout=5)
+            release.set()
+            await asyncio.wait_for(task, timeout=5)
+            assert await asyncio.to_thread(exited.wait, 5)
+
+            events = conversation.state.active_branch()
+            _assert_discarded_call(events, "call_after")
+            assert ConversationState.get_unmatched_actions(events) == []
+
+            conversation.send_message("One more question")
+            await run()
+            events = conversation.state.active_branch()
+            _assert_discarded_call(events, "call_after")
+            assert ConversationState.get_unmatched_actions(events) == []
+            assert executed == ["before"]
+        finally:
+            release.set()
+            await asyncio.wait_for(task, timeout=5)
 
 
 def test_error_in_parallel_batch_preserves_other_results():

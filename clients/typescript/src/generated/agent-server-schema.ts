@@ -2687,11 +2687,9 @@ export type AskUserAction = {
 /**
  * AskUserAnswerEvent
  *
- * The user picked an option of a pending ``ask_user`` question.
+ * How a card answer was recorded before :class:`UserInputAnswerEvent`.
  *
- * It is recorded just before the user message that carries the answer to
- * the agent, so clients can show the question's card as answered. The LLM
- * never sees this event; it reads that message.
+ * Kept so conversations that hold one still load; nothing writes it now.
  */
 export type AskUserAnswerEvent = {
   /**
@@ -2750,6 +2748,8 @@ export type AskUserAnswerEvent = {
  * AskUserAnswerRequest
  *
  * The user's answer to the agent's pending ``ask_user`` question.
+ *
+ * The deprecated route's body; new clients send a ``UserInputAnswer``.
  */
 export type AskUserAnswerRequest = {
   /**
@@ -5229,6 +5229,12 @@ export type ConversationInfo = {
    */
   persistence_dir?: string | null;
   /**
+   * Run Active
+   *
+   * Whether a run is being started or is still active, when known.
+   */
+  run_active?: boolean | null;
+  /**
    * Availability of the execution runtime. Catalog responses populate this when the hosting server manages runtime lifecycle.
    */
   runtime_info?: ConversationRuntimeInfo | null;
@@ -6108,7 +6114,10 @@ export type Event =
     } & InterruptEvent)
   | ({
       kind: 'openhands__sdk__event__user_action__PauseEvent-Output__1';
-    } & PauseEvent);
+    } & PauseEvent)
+  | ({
+      kind: 'openhands__sdk__event__user_input__UserInputAnswerEvent-Output__1';
+    } & UserInputAnswerEvent);
 
 /**
  * EventSortOrder
@@ -14299,6 +14308,12 @@ export type SendMessageRequest = {
    */
   content?: Array<TextContent | ImageContent>;
   /**
+   * Message Id
+   *
+   * An id the sender chooses for this message, so that it can safely send it again when it does not know whether the first try arrived. The saved message event has this id. A message whose id is already in the conversation is not saved again, whatever its content. Use a new UUID per message, or derive one from the id the message has where it comes from. Without it, every request saves a new message.
+   */
+  message_id?: string | null;
+  /**
    * Role
    */
   role?: 'user' | 'system' | 'assistant' | 'tool';
@@ -17709,6 +17724,71 @@ export type UpdateSkillStateResponse = {
 };
 
 /**
+ * UserInputAnswer
+ *
+ * The user's answer. MCP: ``ElicitResult``.
+ */
+export type UserInputAnswer = {
+  /**
+   * Action
+   */
+  action: 'accept' | 'decline' | 'cancel';
+  /**
+   * Content
+   *
+   * The filled form, with `accept` on a form request only.
+   */
+  content?: {
+    [key: string]: string | number | number | boolean | Array<string>;
+  } | null;
+};
+
+/**
+ * UserInputAnswerEvent
+ *
+ * The user answered a pending request on its card.
+ *
+ * It is recorded just before the user message that carries the answer to
+ * the agent, so clients can show the card as answered. The LLM never sees
+ * this event; it reads that message.
+ */
+export type UserInputAnswerEvent = {
+  answer: UserInputAnswer;
+  /**
+   * Id
+   *
+   * Unique event id (ULID/UUID)
+   */
+  id?: string;
+  /**
+   * Kind
+   */
+  kind: 'UserInputAnswerEvent';
+  /**
+   * Parent Id
+   *
+   * Parent event id in the conversation tree. None for the root, or for legacy events predating the tree (see EventLog's effective-parent rule). Events sharing a parent_id are sibling branches.
+   */
+  parent_id?: string | null;
+  /**
+   * Request Id
+   *
+   * The request answered.
+   */
+  request_id: string;
+  /**
+   * Source
+   */
+  source?: 'agent' | 'user' | 'environment' | 'hook';
+  /**
+   * Timestamp
+   *
+   * Event timestamp
+   */
+  timestamp?: string;
+};
+
+/**
  * UserRejectObservation
  *
  * Observation when an action is rejected by user or hook.
@@ -20779,6 +20859,12 @@ export type ConversationInfoWritable = {
    */
   persistence_dir?: string | null;
   /**
+   * Run Active
+   *
+   * Whether a run is being started or is still active, when known.
+   */
+  run_active?: boolean | null;
+  /**
    * Availability of the execution runtime. Catalog responses populate this when the hosting server manages runtime lifecycle.
    */
   runtime_info?: ConversationRuntimeInfo | null;
@@ -21150,7 +21236,10 @@ export type EventWritable =
     } & InterruptEvent)
   | ({
       kind: 'openhands__sdk__event__user_action__PauseEvent-Output__1';
-    } & PauseEvent);
+    } & PauseEvent)
+  | ({
+      kind: 'openhands__sdk__event__user_input__UserInputAnswerEvent-Output__1';
+    } & UserInputAnswerEvent);
 
 /**
  * FetchPluginRequest
@@ -28199,6 +28288,58 @@ export type UnarchiveConversationApiConversationsConversationIdUnarchivePostResp
 
 export type UnarchiveConversationApiConversationsConversationIdUnarchivePostResponse =
   UnarchiveConversationApiConversationsConversationIdUnarchivePostResponses[keyof UnarchiveConversationApiConversationsConversationIdUnarchivePostResponses];
+
+export type AnswerUserInputApiConversationsConversationIdUserInputRequestIdAnswerPostData = {
+  body: UserInputAnswer;
+  path: {
+    /**
+     * Request Id
+     */
+    request_id: string;
+    /**
+     * Conversation Id
+     */
+    conversation_id: string;
+  };
+  query?: never;
+  url: '/api/conversations/{conversation_id}/user_input/{request_id}/answer';
+};
+
+export type AnswerUserInputApiConversationsConversationIdUserInputRequestIdAnswerPostErrors = {
+  /**
+   * That request is not waiting, or the answer does not fit it
+   */
+  400: unknown;
+  /**
+   * Item not found
+   */
+  404: unknown;
+  /**
+   * Decision cards are turned off
+   */
+  409: unknown;
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+  /**
+   * Answer saved but server run capacity is full
+   */
+  429: unknown;
+};
+
+export type AnswerUserInputApiConversationsConversationIdUserInputRequestIdAnswerPostError =
+  AnswerUserInputApiConversationsConversationIdUserInputRequestIdAnswerPostErrors[keyof AnswerUserInputApiConversationsConversationIdUserInputRequestIdAnswerPostErrors];
+
+export type AnswerUserInputApiConversationsConversationIdUserInputRequestIdAnswerPostResponses = {
+  /**
+   * Successful Response
+   */
+  200: UserInputAnswerEvent;
+};
+
+export type AnswerUserInputApiConversationsConversationIdUserInputRequestIdAnswerPostResponse =
+  AnswerUserInputApiConversationsConversationIdUserInputRequestIdAnswerPostResponses[keyof AnswerUserInputApiConversationsConversationIdUserInputRequestIdAnswerPostResponses];
 
 export type ServeWorkspaceRootApiConversationsConversationIdWorkspaceGetData = {
   body?: never;

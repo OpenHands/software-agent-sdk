@@ -34,6 +34,7 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
 - `F04.create-idempotent`: re-posting an existing client `conversation_id` returns 200 with the same conversation, creates nothing and does not resend the initial message.
 - `F04.create-initial-message-run-false`: an `initial_message` with `"run": false` is recorded without starting a run (the same body with `"run": true` runs).
 - `F04.create-initial-sender`: an `initial_message` with `sender_conversation_id` naming another conversation saves the first user message with `sender: "conversation:<sender id hex>"` and a first text part naming the sender (`[Sent by [<title>](conversation:<hex>), another conversation, not by the user. ...]`); an unknown sender or the new conversation's own id is 422 and creates nothing.
+- `F04.create-initial-message-id`: an `initial_message` with a sender-chosen `message_id` (a UUID) saves the first user `MessageEvent` under that id, so `GET .../events/{message_id}` returns it; a non-UUID `message_id` is 422 at `initial_message.message_id` and creates nothing.
 - `F04.create-parent`: `parent_conversation_id` links a child that the parent lists in `sub_conversation_ids`; an unknown parent, a different workspace and a self-parent are 422.
 - `F04.create-worktree`: `worktree: true` inside a git repository moves the conversation into its own worktree on branch `openhands/<id>`.
 - `F04.create-observability`: the `X-OpenHands-Observability-*` headers are validated (422 for non-object metadata) and stored in `meta.json`.
@@ -48,6 +49,7 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
 - `F04.title-prompt`: a create-time `prompt` replaces the default title request: `{max_length}` and `{conversation_content}` in the template expand to the length limit (50) and the first user message, and the message is placed exactly as written. Same promise: `S04.title-prompt`.
 - `F04.title-usage`: an autotitle call made on the agent's own LLM (no `title_llm_profile`) leaves the agent usage entry's context fields alone: the last `stats` state update after the first turn still carries the turn's `per_turn_token`.
 - `F04.get`: `GET /api/conversations/{id}` returns `runtime_info`, trims skills unless `include_skills=true`, accepts the 32-hex id form, and answers 404, 422 and 401.
+- `F04.get-run-active`: `GET /api/conversations/{id}` and the batch get carry `run_active`: `false` for an idle conversation and for one whose run finished, `true` while a run is in flight (a model call that hangs); search leaves it `null`.
 - `F04.batch-get`: `GET /api/conversations?ids=..` returns a list aligned with the ids, `null` for unknown ones, and 422 without or with malformed ids.
 - `F04.batch-get-limit`: 100 ids in one batch are refused with a client error, not a 500.
 - `F04.search-page`: `limit` and `next_page_id` page newest first by default; `sort_order=CREATED_AT` reverses it; skills are trimmed unless `include_skills=true`; every page carries a `broken_items` list, empty on a healthy store; bad limits and sort orders are 422.
@@ -87,7 +89,8 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
   `confirmation_policy`, `plugins`, `client_tools`,
   `observability_span_name`, `observability_tags`, `observability_metadata`,
   `observability_parent_span_context`, ...; `initial_message` takes the
-  message fields plus an optional `sender_conversation_id`; query
+  message fields plus an optional `sender_conversation_id` and `message_id`
+  (a UUID that becomes the saved first message's event id); query
   `include_skills`; headers
   `X-OpenHands-Observability-Span-Name`, `-Tags`, `-Metadata`,
   `-Parent-Span-Context`, which fill in the body fields the request leaves
@@ -100,7 +103,11 @@ Routes: `GET /api/conversations/search`, `GET /api/conversations/count`,
   `GET /api/conversations/search` (`page_id`, `limit` 1..100, `status`,
   `sort_order`, `include_skills`; a `ConversationPage` of `items`,
   `next_page_id` and `broken_items`), `GET /api/conversations/count` (`status`),
-  `GET /api/conversations/{conversation_id}/agent_final_response`.
+  `GET /api/conversations/{conversation_id}/agent_final_response`. The
+  single and batch reads carry `run_active` (`true` while a run is being
+  started or is still active, `false` when none is, `null` when unknown);
+  the SDK's blocking `run()` reads it to tell a settled confirmation wait
+  from one a run is still producing (F33).
 - REST writes: `PATCH /api/conversations/{conversation_id}` (`title`, `tags`),
   `DELETE /api/conversations/{conversation_id}`.
 - REST archive: `POST /api/conversations/{conversation_id}/archive` and
@@ -1014,6 +1021,58 @@ EOF
   naming it as a conversation mention, the posted text second. An unknown
   sender and a conversation naming itself are 422, and only the accepted
   create added to the count.
+- **First message under a chosen id (`F04.create-initial-message-id`).**
+  The agent is the `finish` stub, so the run ends at once.
+  ```sh
+  IMID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+  NM=$(control-agent-server api GET /api/conversations/count --field .)
+  MRC=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $STUB_AGENT, \"autotitle\": false, \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"QA_F04_KEYED_FIRST\"}], \"message_id\": \"$IMID\"}}" \
+    --expect 201 --save F04.create-initial-message-id/start --field id)
+  control-agent-server conversation wait "$MRC" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$MRC/events/search" --query source=user --check items len-eq 1 \
+    --check items.0.id eq "$IMID" --check items.0.llm_message.content.0.text eq QA_F04_KEYED_FIRST \
+    --save F04.create-initial-message-id/first-message
+  control-agent-server api GET "/api/conversations/$MRC/events/$IMID" --expect 200 --check source eq user
+  control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $STUB_AGENT, \"autotitle\": false, \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"QA_F04_BADMID\"}], \"message_id\": \"qa-not-a-uuid\"}}" \
+    --expect 422 --check detail.0.loc contains message_id --check detail.0.type eq uuid_parsing \
+    --save F04.create-initial-message-id/bad
+  control-agent-server api GET /api/conversations/count --check . eq $((NM + 1))
+  control-agent-server api DELETE "/api/conversations/$MRC" --expect 200
+  ```
+  The one user message has the chosen id and reads back by it; a non-UUID
+  is refused at `message_id` and only the accepted create added to the
+  count.
+- **Whether a run is active (`F04.get-run-active`).** `RIDLE` never runs,
+  `RDONE` runs on the `finish` stub, `RHANG` on the hanging stub.
+  ```sh
+  RIDLE=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $OFFLINE_AGENT, \"autotitle\": false}" --expect 201 --field id)
+  control-agent-server api GET "/api/conversations/$RIDLE" --check execution_status eq idle --check run_active eq false \
+    --save F04.get-run-active/idle
+  RDONE=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W\"}, \"agent\": $STUB_AGENT, \"autotitle\": false, \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Finish.\"}]}}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$RDONE" --until finished --timeout 60
+  control-agent-server api GET "/api/conversations/$RDONE" --check execution_status eq finished --check run_active eq false \
+    --until-ok 15 --save F04.get-run-active/finished
+  mkdir -p "$W/qa-run-active"
+  RHANG=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/qa-run-active\"}, \"agent\": $HANG_AGENT, \"autotitle\": false, \"initial_message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Wait.\"}]}}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$RHANG" --until running --timeout 60
+  control-agent-server api GET "/api/conversations/$RHANG" --check execution_status eq running --check run_active eq true \
+    --save F04.get-run-active/running
+  control-agent-server api GET /api/conversations --query "ids=$RHANG" --query "ids=$RIDLE" \
+    --check 0.run_active eq true --check 1.run_active eq false --save F04.get-run-active/batch
+  control-agent-server api GET /api/conversations/search --query limit=100 \
+    --check items.0.run_active eq null --save F04.get-run-active/search
+  for C in "$RHANG" "$RDONE" "$RIDLE"; do control-agent-server api DELETE "/api/conversations/$C" --expect 200; done
+  ```
+  An idle and a finished conversation read `false`, the hanging run `true`
+  on GET and in the aligned batch; search items carry `null` (the catalog
+  does not ask the live run).
 - **A child's task is sent by its parent (`F04.child-task-sender`).** A
   parent on the `finish` stub; the child inherits it, so its run ends at
   once.
