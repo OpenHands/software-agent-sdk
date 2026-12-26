@@ -453,6 +453,54 @@ def test_responses_non_transient_skips_fallback(mock_resp):
     assert mock_resp.call_count == 1
 
 
+@pytest.mark.parametrize("restore_first", [False, True], ids=["missing", "restored"])
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_fallback_resolution_preserves_order_after_missing_profile(
+    mock_comp, tmp_path, restore_first
+):
+    primary_model = "gpt-4o"
+    preferred_model = "gpt-4o-mini"
+    cached_model = "deepseek-chat"
+    final_model = "gpt-4.1"
+    calls = []
+    cached_unavailable = False
+
+    def complete(**kwargs):
+        model = kwargs["model"]
+        calls.append(model)
+        if model == primary_model or (cached_unavailable and model == cached_model):
+            raise APIConnectionError(
+                message="connection reset", llm_provider="openai", model=model
+            )
+        return _get_mock_response(model, model=model)
+
+    mock_comp.side_effect = complete
+    store = LLMProfileStore(base_dir=tmp_path)
+    store.save("cached", _get_llm(f"deepseek/{cached_model}"), include_secrets=True)
+    store.save("last", _get_llm(final_model), include_secrets=True)
+    strategy = FallbackStrategy(
+        fallback_llms=["preferred", "cached", "last"], profile_store_dir=tmp_path
+    )
+    primary = _get_llm(primary_model, fallback_strategy=strategy)
+
+    primary.completion(_MSGS)
+    assert calls == [primary_model, cached_model]
+
+    calls.clear()
+    cached_unavailable = True
+    if restore_first:
+        store.save("preferred", _get_llm(preferred_model), include_secrets=True)
+
+    response = primary.completion(_MSGS)
+
+    if restore_first:
+        assert calls == [primary_model, preferred_model]
+        assert response.message.content == [TextContent(text=preferred_model)]
+    else:
+        assert calls == [primary_model, cached_model, final_model]
+        assert response.message.content == [TextContent(text=final_model)]
+
+
 @patch("openhands.sdk.llm.llm.litellm_completion")
 def test_fallback_profiles_resolved_via_store(mock_comp, tmp_path):
     """Verify that fallback profile names are resolved through LLMProfileStore."""
