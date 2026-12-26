@@ -1,6 +1,7 @@
 """Tests for LLM completion functionality, configuration, and metrics tracking."""
 
 import asyncio
+import threading
 from collections.abc import Sequence
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1133,46 +1134,106 @@ async def test_streaming_accepts_async_generator(mock_stream_builder, mock_acomp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "provider", "callback"])
 @patch("openhands.sdk.llm.llm.litellm_acompletion", new_callable=AsyncMock)
-@patch("openhands.sdk.llm.llm.litellm.stream_chunk_builder")
-async def test_streaming_accepts_sync_generator_in_async_path(
-    mock_stream_builder, mock_acompletion
+async def test_streaming_delivers_sync_generator_incrementally_in_async_path(
+    mock_acompletion, failure
 ):
-    """A sync generator returned from the async transport path must work.
-
-    Regression test for Engel's review comment on PR #3975: lmnr 0.7.47's
-    litellm wrapper wraps ``litellm.completion`` (sync) and the resulting
-    sync generator propagates back through ``litellm_acompletion``. The
-    awaited value is therefore a plain ``generator`` (no ``__aiter__``)
-    rather than an async generator. ``_atransport_call`` must detect this
-    at runtime and iterate via plain ``for`` instead of ``async for``.
-    """
+    """Sync generators from instrumented transports must stream on the async path."""
     chunks = _make_streaming_chunks()
+    events = []
+    loop_thread = threading.get_ident()
+    provider_threads = set()
 
-    def _return_sync_generator(*args, **kwargs):
-        # ``await litellm_acompletion(...)`` evaluates to this value in
-        # the lmnr-async case — a plain sync generator.
-        return (c for c in chunks)
+    def stream():
+        for i, chunk in enumerate(chunks):
+            provider_threads.add(threading.get_ident())
+            events.append(("yield", i))
+            yield chunk
+            if i == 0 and failure == "provider":
+                raise RuntimeError("provider stopped")
 
-    mock_acompletion.side_effect = _return_sync_generator
-    mock_stream_builder.return_value = create_mock_response("Hello world!")
-
+    mock_acompletion.return_value = stream()
     llm = LLM(
         usage_id="test-llm",
         model="gpt-4o",
         api_key=SecretStr("test_key"),
-        num_retries=2,
-        retry_min_wait=1,
-        retry_max_wait=2,
+        num_retries=1,
+    )
+    received = []
+
+    async def on_token(chunk):
+        await asyncio.sleep(0)
+        assert threading.get_ident() == loop_thread
+        events.append(("callback", len(received)))
+        received.append(chunk)
+        if failure == "callback":
+            raise RuntimeError("callback stopped")
+
+    async def complete():
+        return await llm.acompletion(
+            messages=[Message(role="user", content=[TextContent(text="Hi")])],
+            stream=True,
+            on_token=on_token,
+        )
+
+    if failure is None:
+        response = await complete()
+        assert response.message.content == [TextContent(text="Hello world!")]
+        assert received == chunks
+        assert events == [
+            (event, i) for i in range(len(chunks)) for event in ("yield", "callback")
+        ]
+    else:
+        with pytest.raises(RuntimeError, match=f"{failure} stopped"):
+            await complete()
+        assert received == chunks[:1]
+        assert events == [("yield", 0), ("callback", 0)]
+
+    assert loop_thread not in provider_threads
+    assert len(provider_threads) == 1
+    mock_acompletion.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@patch("openhands.sdk.llm.llm.litellm_acompletion", new_callable=AsyncMock)
+async def test_cancelling_async_completion_closes_sync_stream(mock_acompletion):
+    chunks = _make_streaming_chunks()
+    reading = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    read_after_cancel = threading.Event()
+    received = []
+
+    def stream():
+        try:
+            yield chunks[0]
+            reading.set()
+            if release.wait(timeout=5):
+                yield chunks[1]
+                read_after_cancel.set()
+                yield chunks[2]
+        finally:
+            closed.set()
+
+    mock_acompletion.return_value = stream()
+    llm = LLM(model="gpt-4o", usage_id="test", api_key=SecretStr("test_key"))
+    task = asyncio.create_task(
+        llm.acompletion(
+            messages=[Message(role="user", content=[TextContent(text="Hi")])],
+            stream=True,
+            on_token=received.append,
+        )
     )
 
-    received: list[ModelResponseStream] = []
-    response = await llm.acompletion(
-        messages=[Message(role="user", content=[TextContent(text="Hi")])],
-        stream=True,
-        on_token=received.append,
-    )
+    try:
+        assert await asyncio.to_thread(reading.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+        assert received == chunks[:1]
+    finally:
+        release.set()
 
-    assert received == chunks
-    mock_stream_builder.assert_called_once()
-    assert response.message.role == "assistant"
+    assert await asyncio.to_thread(closed.wait, 2)
+    assert not read_after_cancel.is_set()
