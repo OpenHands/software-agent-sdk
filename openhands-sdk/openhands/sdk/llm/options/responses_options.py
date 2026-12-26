@@ -11,6 +11,7 @@ from openhands.sdk.llm.options.common import (
     apply_extra_body,
     apply_extra_headers,
     is_openrouter,
+    resolve_reasoning_effort,
 )
 
 
@@ -67,8 +68,9 @@ def select_responses_options(
         if include_list:
             out["include"] = include_list
 
-    if llm.reasoning_effort and supports_reasoning:
-        out["reasoning"] = {"effort": llm.reasoning_effort}
+    effective_effort = resolve_reasoning_effort(llm, model_features)
+    if effective_effort and supports_reasoning:
+        out["reasoning"] = {"effort": effective_effort}
         if llm.reasoning_summary and not llm.is_subscription:
             out["reasoning"]["summary"] = llm.reasoning_summary
 

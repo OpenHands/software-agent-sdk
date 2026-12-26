@@ -43,7 +43,35 @@ def endpoint():
                     "total_tokens": 2,
                 },
             }
-            if self.path.endswith("/messages"):
+            if self.path.endswith("/responses"):
+                response = {
+                    "id": "resp-wire-test",
+                    "object": "response",
+                    "created_at": 1,
+                    "status": "completed",
+                    "model": body["model"],
+                    "output": [
+                        {
+                            "id": "msg-wire",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "ok",
+                                    "annotations": [],
+                                }
+                            ],
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": 1,
+                        "output_tokens": 1,
+                        "total_tokens": 2,
+                    },
+                }
+            elif self.path.endswith("/messages"):
                 response = {
                     "id": "wire-test",
                     "type": "message",
@@ -247,3 +275,50 @@ async def test_anthropic_default_output_budget_is_bounded(endpoint, use_async, m
         llm.completion(inputs)
     assert len(requests) == 1
     assert 0 < requests[0]["max_tokens"] <= 16384
+
+
+@pytest.mark.parametrize("api_mode", ["chat", "responses"])
+def test_declared_reasoning_effort_values_reach_and_validate_wire(endpoint, api_mode):
+    base, requests = endpoint
+    overrides = {
+        "supports_reasoning_effort": True,
+        "reasoning_effort_levels": ["low", "medium", "high"],
+    }
+    inputs = messages("user")[:1] + [
+        Message(role="user", content=[TextContent(text="Say ok.")])
+    ]
+    allowed = LLM(
+        model="litellm_proxy/custom-alias",
+        base_url=base,
+        api_key="local-test",
+        num_retries=0,
+        reasoning_effort="medium",
+        capability_overrides=overrides,
+    )
+    if api_mode == "chat":
+        allowed.completion(inputs)
+    else:
+        allowed.responses(inputs)
+    assert len(requests) == 1
+    if api_mode == "chat":
+        assert requests[0].get("reasoning_effort") == "medium"
+    else:
+        assert requests[0].get("reasoning") == {"effort": "medium"}
+
+    unsupported = LLM(
+        model="litellm_proxy/custom-alias",
+        base_url=base,
+        api_key="local-test",
+        num_retries=0,
+        reasoning_effort="max",
+        capability_overrides=overrides,
+    )
+    with pytest.raises(LLMBadRequestError) as exc_info:
+        if api_mode == "chat":
+            unsupported.completion(inputs)
+        else:
+            unsupported.responses(inputs)
+    message = str(exc_info.value)
+    assert "max" in message
+    assert "low, medium, high" in message
+    assert len(requests) == 1

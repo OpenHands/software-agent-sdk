@@ -11,6 +11,7 @@ from openhands.sdk.llm.options.common import (
     apply_extra_body,
     apply_extra_headers,
     is_openrouter,
+    resolve_reasoning_effort,
 )
 
 
@@ -51,9 +52,10 @@ def select_chat_options(
 
     model_features = llm._model_features()
     supports_reasoning_effort = model_features.supports_reasoning_effort
+    effective_effort = resolve_reasoning_effort(llm, model_features)
     if supports_reasoning_effort:
-        if llm.reasoning_effort is not None:
-            out["reasoning_effort"] = llm.reasoning_effort
+        if effective_effort is not None:
+            out["reasoning_effort"] = effective_effort
         explicit_reasoning = model_features.sources.get(
             "supports_reasoning_effort"
         ) in {"caller", "endpoint", "sdk"}
