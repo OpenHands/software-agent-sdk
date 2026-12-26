@@ -69,3 +69,36 @@ def test_run_async_still_works_before_close():
 
     assert executor.run_async(add, 1, 2) == 3
     executor.close()
+
+
+def test_run_async_timeout_fires_when_portal_loop_is_wedged():
+    """run_async(timeout=...) must enforce a wall-clock bound even when the
+    portal's event loop thread itself is blocked and cannot advance timers.
+    """
+    import pytest
+
+    executor = AsyncExecutor()
+    loop_blocked = threading.Event()
+    release_loop = threading.Event()
+
+    async def wedge_event_loop() -> None:
+        loop_blocked.set()
+        # Intentionally block the portal event-loop thread synchronously so
+        # anyio.fail_after timers on that loop cannot fire.
+        release_loop.wait(timeout=5.0)
+
+    async def noop() -> str:
+        return "ok"
+
+    executor.portal.start_task_soon(wedge_event_loop)
+    assert loop_blocked.wait(timeout=2.0)
+
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            executor.run_async(noop, timeout=0.2)
+        elapsed = time.monotonic() - start
+        assert elapsed < 1.5, f"run_async blocked on wedged portal for {elapsed:.2f}s"
+    finally:
+        release_loop.set()
+        executor.close(timeout=1.0)

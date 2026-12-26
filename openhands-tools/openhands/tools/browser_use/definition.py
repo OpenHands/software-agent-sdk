@@ -836,6 +836,8 @@ class BrowserToolSet(ToolDefinition[BrowserAction, BrowserObservation]):
                 executor = cls._shared_executor
 
             if executor is not None:
+                if hasattr(executor, "_acquire_lease"):
+                    executor._acquire_lease(conv_state.id)
                 cls._warn_config_ignored(executor_config)
                 return executor
 
@@ -845,6 +847,8 @@ class BrowserToolSet(ToolDefinition[BrowserAction, BrowserObservation]):
                 full_output_save_dir=conv_state.env_observation_persistence_dir,
                 **executor_config,
             )
+            if hasattr(executor, "_acquire_lease"):
+                executor._acquire_lease(conv_state.id)
             with cls._shared_executor_lock:
                 cls._shared_executor = executor
             return executor

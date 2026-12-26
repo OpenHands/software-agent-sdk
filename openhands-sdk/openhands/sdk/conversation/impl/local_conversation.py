@@ -2082,9 +2082,20 @@ class LocalConversation(BaseConversation):
         return []
 
     def _close_runtime_tools(self, tools: Sequence[ToolDefinition]) -> None:
+        with self._state:
+            conv_id = self._state.id
+        seen_executors: set[int] = set()
         for tool in tools:
             try:
-                tool.as_executable().executor.close()
+                executor = tool.as_executable().executor
+                if id(executor) in seen_executors:
+                    continue
+                seen_executors.add(id(executor))
+                close_for_conv = getattr(executor, "close_for_conversation", None)
+                if callable(close_for_conv):
+                    close_for_conv(conv_id)
+                else:
+                    executor.close()
             except NotImplementedError:
                 continue
             except Exception as exc:
@@ -4217,12 +4228,24 @@ class LocalConversation(BaseConversation):
         # (subprocesses, connections, etc.) that must be released regardless
         # of whether the conversation data is preserved (delete_on_close).
         if first_attempt:
+            seen_executors: set[int] = set()
             with contextlib.suppress(AttributeError, RuntimeError):
+                with self._state:
+                    conv_id = self._state.id
                 for tool in self.agent.tools_map.values():
                     with contextlib.suppress(NotImplementedError):
                         try:
-                            executable_tool = tool.as_executable()
-                            executable_tool.executor.close()
+                            executor = tool.as_executable().executor
+                            if id(executor) in seen_executors:
+                                continue
+                            seen_executors.add(id(executor))
+                            close_for_conv = getattr(
+                                executor, "close_for_conversation", None
+                            )
+                            if callable(close_for_conv):
+                                close_for_conv(conv_id)
+                            else:
+                                executor.close()
                         except Exception as e:
                             logger.warning(
                                 f"Error closing executor for tool '{tool.name}': {e}"

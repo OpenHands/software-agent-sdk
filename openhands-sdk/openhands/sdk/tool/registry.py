@@ -189,9 +189,11 @@ def resolve_tool(
 
 
 def _close_tool_executors(tools: Sequence[ToolDefinition]) -> None:
+    seen_executors: set[int] = set()
     for tool in tools:
-        if tool.executor is None:
+        if tool.executor is None or id(tool.executor) in seen_executors:
             continue
+        seen_executors.add(id(tool.executor))
         try:
             tool.executor.close()
         except Exception:
