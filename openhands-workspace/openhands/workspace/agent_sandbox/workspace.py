@@ -50,14 +50,16 @@ class AgentSandboxWorkspace(RemoteWorkspace):
     connects to it over HTTP, and manages its lifecycle (pause / resume / delete)
     through the agent-sandbox custom resources.
 
-    Two connection modes are supported:
+    Three connection modes are supported:
 
     * ``port_forward`` (default) spawns ``kubectl port-forward`` to the pod, so it
       works from a laptop against a local kind or minikube cluster, and against any
       cluster your kubeconfig can reach.
+    * ``in_cluster`` connects to the claimed pod's IP, read from the Sandbox status
+      after the claim and again after every resume. Use it when the caller runs
+      inside the cluster and can reach pod IPs.
     * ``direct`` means you supply ``host`` yourself, such as a ``sandbox-router`` or
-      Gateway URL, or the in-cluster DNS name when OpenHands runs in the cluster.
-      No port-forward is started.
+      Gateway URL. No port-forward is started.
 
     Example:
         with AgentSandboxWorkspace(warmpool="openhands-pool") as workspace:
@@ -72,8 +74,8 @@ class AgentSandboxWorkspace(RemoteWorkspace):
     host: str = Field(
         default="",
         description=(
-            "Agent server URL. Set automatically in 'port_forward' mode; must be "
-            "provided by the caller in 'direct' mode."
+            "Agent server URL. Set automatically in 'port_forward' and "
+            "'in_cluster' modes; must be provided by the caller in 'direct' mode."
         ),
     )
 
@@ -89,10 +91,10 @@ class AgentSandboxWorkspace(RemoteWorkspace):
         default=8000,
         description="Port the agent server listens on inside the pod.",
     )
-    connection: Literal["port_forward", "direct"] = Field(
+    connection: Literal["port_forward", "in_cluster", "direct"] = Field(
         default="port_forward",
-        description="How to reach the agent server: local kubectl port-forward, or a "
-        "caller-provided 'host' URL.",
+        description="How to reach the agent server: local kubectl port-forward, the "
+        "claimed pod's IP from inside the cluster, or a caller-provided 'host' URL.",
     )
     host_port: int | None = Field(
         default=None,
@@ -195,7 +197,8 @@ class AgentSandboxWorkspace(RemoteWorkspace):
                     preferred_port=self._preferred_host_port
                 )
             else:
-                # 'direct': self.host was provided by the caller.
+                if self.connection == "in_cluster":
+                    self._set_host_from_pod_ip()
                 self._wait_for_health(timeout=self.health_check_timeout)
             logger.info("agent-sandbox workspace is ready at %s", self.host)
 
@@ -263,6 +266,17 @@ class AgentSandboxWorkspace(RemoteWorkspace):
         )
         annotations = (sandbox_object.get("metadata") or {}).get("annotations") or {}
         return annotations.get(POD_NAME_ANNOTATION) or self._sandbox.sandbox_id
+
+    def _set_host_from_pod_ip(self) -> None:
+        """Point ``host`` at the sandbox pod's current IP."""
+        pod_ip = self._sandbox.get_pod_ip()
+        if not pod_ip:
+            raise RuntimeError(
+                f"Sandbox {self._sandbox.sandbox_id!r} reports no pod IP; "
+                "cannot connect in 'in_cluster' mode."
+            )
+        address = f"[{pod_ip}]" if ":" in pod_ip else pod_ip
+        object.__setattr__(self, "host", f"http://{address}:{self.server_port}")
 
     def _start_port_forward(self) -> None:
         """Start (or restart) kubectl port-forward to the sandbox pod."""
@@ -383,6 +397,10 @@ class AgentSandboxWorkspace(RemoteWorkspace):
             self._connect_port_forward_with_retry(preferred_port=None)
             self.reset_client()
         else:
+            if self.connection == "in_cluster":
+                # The resumed pod is a new pod with a new IP.
+                self._set_host_from_pod_ip()
+                self.reset_client()
             self._wait_for_health(timeout=self.health_check_timeout)
         logger.info("Sandbox %r resumed at %s", self._sandbox.sandbox_id, self.host)
 
