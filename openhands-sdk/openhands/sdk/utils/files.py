@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Final
 
@@ -36,7 +37,15 @@ def atomic_write_text(path: Path, value: str, mode: int = 0o600) -> None:
             file.write(value)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary_path, path)
+        # Windows readers can temporarily block replacement of the destination.
+        for attempt in range(1, 11):
+            try:
+                os.replace(temporary_path, path)
+                break
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in {5, 32, 33} or attempt == 10:
+                    raise
+                time.sleep(0.1)
     except BaseException:
         if fd >= 0:
             try:
