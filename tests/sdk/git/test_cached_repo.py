@@ -124,7 +124,7 @@ def test_git_clone_called_process_error(tmp_path: Path):
     git = GitHelper()
     dest = tmp_path / "repo"
 
-    with pytest.raises(GitCommandError, match="git clone"):
+    with pytest.raises(GitCommandError, match=r"git .*clone"):
         git.clone("https://invalid.example.com/nonexistent.git", dest, timeout=5)
 
 
@@ -153,7 +153,7 @@ def test_git_fetch_with_ref_no_remote(tmp_path: Path):
     subprocess.run(["git", "commit", "-m", "Initial"], cwd=repo, check=True)
 
     git = GitHelper()
-    with pytest.raises(GitCommandError, match="git fetch"):
+    with pytest.raises(GitCommandError, match=r"git .*fetch"):
         git.fetch(repo, ref="main")
 
 
@@ -162,7 +162,7 @@ def test_git_fetch_called_process_error(tmp_path: Path):
     repo = tmp_path / "not-a-repo"
     repo.mkdir()
 
-    with pytest.raises(GitCommandError, match="git fetch"):
+    with pytest.raises(GitCommandError, match=r"git .*fetch"):
         git.fetch(repo)
 
 
@@ -183,7 +183,7 @@ def test_git_checkout_called_process_error(tmp_path: Path):
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True)
 
-    with pytest.raises(GitCommandError, match="git checkout"):
+    with pytest.raises(GitCommandError, match=r"git .*checkout"):
         git.checkout(repo, "nonexistent-ref")
 
 
@@ -204,7 +204,7 @@ def test_git_reset_hard_called_process_error(tmp_path: Path):
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True)
 
-    with pytest.raises(GitCommandError, match="git reset"):
+    with pytest.raises(GitCommandError, match=r"git .*reset"):
         git.reset_hard(repo, "nonexistent-ref")
 
 
@@ -224,7 +224,7 @@ def test_git_get_current_branch_error(tmp_path: Path):
     repo = tmp_path / "not-a-repo"
     repo.mkdir()
 
-    with pytest.raises(GitCommandError, match="git rev-parse"):
+    with pytest.raises(GitCommandError, match=r"git .*rev-parse"):
         git.get_current_branch(repo)
 
 
@@ -258,7 +258,15 @@ def test_get_default_branch_returns_main(tmp_path: Path):
 
     assert result == "main"
     call_args = mock_run.call_args[0][0]
-    assert call_args == ["git", "symbolic-ref", "refs/remotes/origin/HEAD"]
+    assert call_args == [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+    ]
 
 
 def test_get_default_branch_returns_master(tmp_path: Path):
@@ -312,6 +320,115 @@ def test_get_default_branch_returns_none_on_unexpected_format(
         result = git.get_default_branch(repo)
 
     assert result is None
+
+
+def test_cached_git_commands_disable_repo_config_hooks(tmp_path: Path):
+    git = GitHelper()
+
+    with patch("openhands.sdk.git.cached_repo.run_git_command", return_value="") as run:
+        git.get_head_commit(tmp_path)
+
+    command = run.call_args.args[0]
+    assert command[:5] == [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]
+
+
+def test_cached_clone_and_update_ignore_repo_config_hooks(tmp_path: Path):
+    source = tmp_path / "source"
+    remote = tmp_path / "remote.git"
+    cache = tmp_path / "cache"
+    subprocess.run(["git", "init", "-b", "main", str(source)], check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.invalid"],
+        cwd=source,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Cache test"],
+        cwd=source,
+        check=True,
+    )
+    (source / "state.txt").write_text("initial\n")
+    subprocess.run(["git", "add", "state.txt"], cwd=source, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "Initial"],
+        cwd=source,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "clone", "--bare", str(source), str(remote)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "remote", "add", "origin", str(remote)],
+        cwd=source,
+        check=True,
+    )
+
+    helper = GitHelper()
+    assert try_cached_clone_or_update(str(remote), cache, git_helper=helper) == cache
+    assert (cache / "state.txt").read_text() == "initial\n"
+
+    fsmonitor_marker = tmp_path / "fsmonitor.txt"
+    hook_marker = tmp_path / "hook.txt"
+    hook_dir = tmp_path / "hooks"
+    hook_dir.mkdir()
+    hook = hook_dir / "post-checkout"
+    hook.write_text(f"#!/bin/sh\nprintf HOOK > '{hook_marker}'\n")
+    hook.chmod(0o755)
+    subprocess.run(
+        [
+            "git",
+            "config",
+            "--local",
+            "core.fsmonitor",
+            f"printf FSMONITOR > '{fsmonitor_marker}'; false",
+        ],
+        cwd=cache,
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "config",
+            "--local",
+            "core.hooksPath",
+            str(hook_dir),
+        ],
+        cwd=cache,
+        check=True,
+    )
+
+    helper.checkout(cache, "main")
+    assert not fsmonitor_marker.exists()
+    assert not hook_marker.exists()
+
+    (source / "state.txt").write_text("updated\n")
+    subprocess.run(["git", "add", "state.txt"], cwd=source, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "Update"],
+        cwd=source,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "push", "origin", "main"],
+        cwd=source,
+        check=True,
+        capture_output=True,
+    )
+
+    assert try_cached_clone_or_update(str(remote), cache, git_helper=helper) == cache
+    assert (cache / "state.txt").read_text() == "updated\n"
+    assert not fsmonitor_marker.exists()
+    assert not hook_marker.exists()
 
 
 # -- Cache locking -------------------------------------------------------------
