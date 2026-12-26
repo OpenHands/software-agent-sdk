@@ -13,6 +13,7 @@ from openhands.sdk.tool import Tool, resolve_tool
 from openhands.tools.terminal import TerminalTool
 from openhands.tools.terminal.definition import TerminalAction, TerminalObservation
 from openhands.tools.terminal.impl import TerminalExecutor
+from openhands.tools.terminal.terminal import subprocess_terminal
 from tests.tools.terminal.test_terminal_tool import _create_test_conv_state
 
 
@@ -199,6 +200,74 @@ def test_continuous_output_is_bounded(executor: TerminalExecutor):
     assert obs.exit_code == -1 and "tick" in obs.text
     obs = executor(TerminalAction(command="C-c", is_input=True, timeout=2))
     assert obs.exit_code != -1
+
+
+def test_utf8_characters_split_across_reads_are_decoded_correctly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+
+    terminal = SubprocessTerminal(work_dir=str(tmp_path))
+
+    data = "中文\n".encode()
+    chunks = [data[:4], data[4:], b""]
+
+    monkeypatch.setattr(
+        subprocess_terminal.select,
+        "select",
+        lambda *args: ([1], [], []),
+    )
+
+    monkeypatch.setattr(
+        subprocess_terminal.os,
+        "read",
+        lambda *args: chunks.pop(0),
+    )
+
+    terminal._pty_master_fd = 1
+    terminal._read_output_continuously_pty()
+
+    assert "".join(terminal.output_buffer) == "中文\n"
+
+
+def test_invalid_utf8_bytes_are_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    terminal = SubprocessTerminal(work_dir=str(tmp_path))
+
+    chunks = [b"valid\xfftext\n", b""]
+
+    monkeypatch.setattr(
+        subprocess_terminal.select,
+        "select",
+        lambda *args: ([1], [], []),
+    )
+    monkeypatch.setattr(
+        subprocess_terminal.os,
+        "read",
+        lambda *args: chunks.pop(0),
+    )
+
+    terminal._pty_master_fd = 1
+    terminal._read_output_continuously_pty()
+
+    assert "".join(terminal.output_buffer) == "valid\ufffdtext\n"
+
+
+def test_large_utf8_output_is_preserved(executor: TerminalExecutor):
+    expected = "中" * 9000
+
+    obs = executor(
+        TerminalAction(
+            command="python3 -c \"print('中' * 9000)\"",
+            timeout=10,
+        )
+    )
+
+    assert obs.exit_code == 0
+    assert expected in obs.text
+    assert "\ufffd" not in obs.text
 
 
 def test_shell_death_with_inherited_pty_returns(executor: TerminalExecutor):
