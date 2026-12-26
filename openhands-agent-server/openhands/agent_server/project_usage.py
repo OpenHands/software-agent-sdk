@@ -85,10 +85,21 @@ class ProjectUsage(BaseModel):
     )
 
 
+def _has_tokens(tokens: TokenUsage | None) -> bool:
+    return tokens is not None and any(
+        (
+            tokens.prompt_tokens,
+            tokens.completion_tokens,
+            tokens.cache_read_tokens,
+            tokens.cache_write_tokens,
+            tokens.reasoning_tokens,
+        )
+    )
+
+
 def _unpriced(metrics: Metrics) -> bool:
-    tokens = metrics.accumulated_token_usage
-    return metrics.accumulated_cost == 0 and (
-        tokens is not None and tokens.prompt_tokens + tokens.completion_tokens > 0
+    return metrics.accumulated_cost == 0 and _has_tokens(
+        metrics.accumulated_token_usage
     )
 
 
@@ -112,10 +123,7 @@ class _Tally:
 
     @property
     def used(self) -> bool:
-        tokens = self.metrics.accumulated_token_usage
-        return self.amount > 0 or (
-            tokens is not None and tokens.prompt_tokens + tokens.completion_tokens > 0
-        )
+        return self.amount > 0 or _has_tokens(self.metrics.accumulated_token_usage)
 
     def spend(self) -> ProjectSpend:
         by_currency = self.metrics.cost_by_currency
