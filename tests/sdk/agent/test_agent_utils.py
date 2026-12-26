@@ -1,13 +1,12 @@
 """Tests for agent message preparation utilities."""
 
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
-from openhands.sdk.agent.utils import aprepare_llm_messages, prepare_llm_messages
-from openhands.sdk.context.condenser.base import CondenserBase
+from openhands.sdk.agent.utils import prepare_llm_messages
 from openhands.sdk.context.view import View
-from openhands.sdk.event import Condensation, MessageEvent
+from openhands.sdk.event import MessageEvent
 from openhands.sdk.llm import Message, TextContent
 
 
@@ -63,22 +62,16 @@ def sample_messages():
     ]
 
 
-@pytest.fixture
-def mock_condenser():
-    """Create a mock condenser for testing."""
-    return Mock(spec=CondenserBase)
-
-
 # ---------------------------------------------------------------------------
 # Tests for prepare_llm_messages
 # ---------------------------------------------------------------------------
 
 
 @patch("openhands.sdk.event.base.LLMConvertibleEvent.events_to_messages")
-def test_prepare_llm_messages_without_condenser(
+def test_prepare_llm_messages_converts_view_events(
     mock_events_to_messages, sample_events, sample_messages
 ):
-    """Test prepare_llm_messages without condenser."""
+    """prepare_llm_messages converts the view's events."""
     mock_events_to_messages.return_value = sample_messages
     view = View(events=sample_events)
 
@@ -108,47 +101,6 @@ def test_prepare_llm_messages_with_additional_messages(
 
     assert result == sample_messages + additional_messages
     mock_events_to_messages.assert_called_once_with(view.events)
-
-
-@patch("openhands.sdk.event.base.LLMConvertibleEvent.events_to_messages")
-def test_prepare_llm_messages_with_condenser_returns_view(
-    mock_events_to_messages,
-    sample_events,
-    sample_messages,
-    mock_condenser,
-):
-    """Test prepare_llm_messages with condenser that returns a View."""
-    view = View(events=sample_events)
-
-    condensed_view = View(events=sample_events[:2])
-    mock_condenser.condense.return_value = condensed_view
-
-    condensed_messages = sample_messages[:2]
-    mock_events_to_messages.return_value = condensed_messages
-
-    result = prepare_llm_messages(view, condenser=mock_condenser)
-
-    assert result == condensed_messages
-    mock_condenser.condense.assert_called_once_with(view, agent_llm=None)
-    mock_events_to_messages.assert_called_once_with(condensed_view.events)
-
-
-def test_prepare_llm_messages_with_condenser_returns_condensation(
-    sample_events, mock_condenser
-):
-    """Test prepare_llm_messages with condenser that returns a Condensation."""
-    view = View(events=sample_events)
-
-    condensation = Condensation(
-        summary="Test condensation summary",
-        llm_response_id="test-response-id",
-    )
-    mock_condenser.condense.return_value = condensation
-
-    result = prepare_llm_messages(view, condenser=mock_condenser)
-
-    assert result == condensation
-    mock_condenser.condense.assert_called_once_with(view, agent_llm=None)
 
 
 @patch("openhands.sdk.event.base.LLMConvertibleEvent.events_to_messages")
@@ -218,16 +170,3 @@ def test_prepare_llm_messages_appends_user_turn_after_trailing_assistant(
     closing = result[-1].content[0]
     assert isinstance(closing, TextContent) and "previous response" in closing.text
     assert len(view.events) == 3, "the closing turn is request-only, never stored"
-
-
-async def test_aprepare_llm_messages_appends_user_turn_after_trailing_assistant(
-    sample_events,
-):
-    """Async variant: same closing user turn, same untouched view."""
-    view = View(events=sample_events)
-
-    result = await aprepare_llm_messages(view)
-
-    assert isinstance(result, list)
-    assert [m.role for m in result] == ["assistant", "user", "assistant", "user"]
-    assert len(view.events) == 3
