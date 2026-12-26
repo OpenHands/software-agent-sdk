@@ -18,11 +18,13 @@ from .remote_api import APIRemoteWorkspace
 
 
 if TYPE_CHECKING:
+    from .amber import AmberWorkspace
     from .docker import DockerDevWorkspace
 
 __all__ = [
     "APIRemoteWorkspace",
     "AgentSandboxWorkspace",
+    "AmberWorkspace",
     "ApptainerWorkspace",
     "CloneResult",
     "DockerDevWorkspace",
@@ -37,7 +39,11 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    """Lazy import DockerDevWorkspace to avoid build module imports."""
+    """Load optional workspace implementations on demand."""
+    if name == "AmberWorkspace":
+        from .amber import AmberWorkspace
+
+        return AmberWorkspace
     if name == "DockerDevWorkspace":
         from .docker import DockerDevWorkspace
 
