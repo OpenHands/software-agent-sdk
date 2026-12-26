@@ -539,6 +539,65 @@ def test_title_preserves_full_input_over_http(title_http_server, prompt):
         )
 
 
+@pytest.mark.parametrize(
+    ("prompt", "expected_user_prompt"),
+    [
+        (
+            "Title: {conversation_content}",
+            "Title: Explain f'limit={max_length}' and {conversation_content}.",
+        ),
+        (
+            "Limit {max_length}: {conversation_content}",
+            "Limit 32: Explain f'limit={max_length}' and {conversation_content}.",
+        ),
+        (
+            "{conversation_content} (max {max_length})",
+            "Explain f'limit={max_length}' and {conversation_content}. (max 32)",
+        ),
+        (
+            "Write a title under {max_length} characters.",
+            "Write a title under 32 characters.\n\n"
+            "Conversation content:\n"
+            "Explain f'limit={max_length}' and {conversation_content}.",
+        ),
+        (
+            None,
+            "Generate a title (maximum 32 characters) "
+            "for a conversation that starts with this message:\n\n"
+            "Explain f'limit={max_length}' and {conversation_content}.",
+        ),
+    ],
+    ids=[
+        "inline-content-only",
+        "max-length-before-content",
+        "max-length-after-content",
+        "appended-content",
+        "default-prompt",
+    ],
+)
+def test_custom_title_prompt_keeps_literal_placeholders_in_user_message(
+    title_http_server, prompt, expected_user_prompt
+):
+    base_url, requests = title_http_server
+    message = "Explain f'limit={max_length}' and {conversation_content}."
+    llm = LLM(
+        model="openai/gpt-4o-mini",
+        api_key=SecretStr("local-test-key"),
+        base_url=base_url,
+        num_retries=0,
+    )
+
+    assert (
+        generate_title_with_llm(message, llm, max_length=32, prompt=prompt)
+        == "Fix title transport"
+    )
+    assert len(requests) == 1
+    user_message = next(m for m in requests[0][1]["messages"] if m["role"] == "user")
+    content = user_message["content"]
+    sent_text = content if isinstance(content, str) else content[0]["text"]
+    assert sent_text == expected_user_prompt
+
+
 def test_title_prompt_accepts_long_content_and_round_trips(tmp_path):
     prompt = "Use the complete writing guidance. " * 100
     config = ConversationConfig(
