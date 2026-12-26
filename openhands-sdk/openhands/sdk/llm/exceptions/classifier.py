@@ -34,6 +34,12 @@ LONG_PROMPT_PATTERNS: Final[list[str]] = [
     "context length exceeded",
     "input exceeds the context window",
     "context window exceeds limit",  # Minimax provider
+    "range of input length should be",  # DashScope
+    "prompt exceeds max length",  # Z.AI (code 1261)
+    "tokens in request more than max tokens allowed",  # Z.AI GLM
+    "exceeds maximum input length",  # DeepInfra
+    "exceeded this model context window limit",  # Cloudflare Workers AI
+    "number of input tokens exceeds maximum length",  # Bedrock Nova
 ]
 
 # These indicate malformed tool-use/tool-result history being sent to the
