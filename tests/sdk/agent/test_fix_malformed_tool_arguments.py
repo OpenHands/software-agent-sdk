@@ -398,3 +398,88 @@ def test_optional_annotated_fields_are_repaired():
     fixed = fix_malformed_tool_arguments(data, OptionalAnnotatedAction)
 
     assert fixed == {"items": [1, 2], "text": "ab"}
+
+
+_MCP_LIKE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "config": {"type": "object"},
+        "name": {"type": "string"},
+        "filters": {
+            "type": "object",
+            "properties": {
+                "labels": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+}
+
+
+def test_json_schema_decodes_stringified_list_and_dict():
+    data = {
+        "tags": '["alpha", "beta"]',
+        "config": '{"retries": 2}',
+        "name": "demo",
+    }
+
+    fixed = fix_malformed_tool_arguments(data, _MCP_LIKE_SCHEMA)
+
+    assert fixed["tags"] == ["alpha", "beta"]
+    assert fixed["config"] == {"retries": 2}
+    assert fixed["name"] == "demo"
+
+
+def test_json_schema_decodes_nested_object_string():
+    data = {
+        "tags": "[]",
+        "config": "{}",
+        "name": "nested",
+        "filters": '{"labels": ["x", "y"]}',
+    }
+
+    fixed = fix_malformed_tool_arguments(data, _MCP_LIKE_SCHEMA)
+
+    assert fixed["filters"] == {"labels": ["x", "y"]}
+
+
+def test_json_schema_anyof_and_ref_are_repaired():
+    schema = {
+        "type": "object",
+        "$defs": {"TagList": {"type": "array", "items": {"type": "string"}}},
+        "properties": {
+            "maybe_tags": {
+                "anyOf": [
+                    {"type": "array", "items": {"type": "string"}},
+                    {"type": "null"},
+                ]
+            },
+            "tags": {"$ref": "#/$defs/TagList"},
+        },
+    }
+    data = {"maybe_tags": '["a"]', "tags": '["b", "c"]'}
+
+    fixed = fix_malformed_tool_arguments(data, schema)
+
+    assert fixed["maybe_tags"] == ["a"]
+    assert fixed["tags"] == ["b", "c"]
+
+
+def test_empty_json_schema_leaves_stringified_values_unchanged():
+    data = {"tags": '["alpha"]'}
+
+    fixed = fix_malformed_tool_arguments(data, {})
+
+    assert fixed["tags"] == '["alpha"]'
+
+
+def test_json_schema_does_not_decode_string_fields():
+    data = {
+        "tags": "[]",
+        "config": "{}",
+        "name": '["not", "a", "list"]',
+    }
+
+    fixed = fix_malformed_tool_arguments(data, _MCP_LIKE_SCHEMA)
+
+    assert fixed["name"] == '["not", "a", "list"]'
