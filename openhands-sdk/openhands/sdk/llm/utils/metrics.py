@@ -9,6 +9,7 @@ class Cost(BaseModel):
     model: str
     cost: float = Field(ge=0.0, description="Cost must be non-negative")
     timestamp: float = Field(default_factory=time.time)
+    source: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("cost")
     @classmethod
@@ -57,6 +58,7 @@ class TokenUsage(BaseModel):
         default=0, ge=0, description="Per turn tokens must be non-negative"
     )
     response_id: str = Field(default="")
+    attempt_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     def __add__(self, other: "TokenUsage") -> "TokenUsage":
         """Add two TokenUsage instances together."""
@@ -71,6 +73,20 @@ class TokenUsage(BaseModel):
             per_turn_token=other.per_turn_token,
             response_id=self.response_id,
         )
+
+
+USD = "USD"
+
+
+def _add_amounts(
+    into: dict[str, float], amounts: dict[str, float], sign: float = 1.0
+) -> None:
+    for currency, amount in amounts.items():
+        total = into.get(currency, 0.0) + sign * amount
+        if total > 0:
+            into[currency] = total
+        else:
+            into.pop(currency, None)
 
 
 class MetricsSnapshot(BaseModel):
@@ -89,6 +105,38 @@ class MetricsSnapshot(BaseModel):
     accumulated_token_usage: TokenUsage | None = Field(
         default=None, description="Accumulated token usage across all calls"
     )
+    cost_by_currency: dict[str, float] = Field(
+        default_factory=dict,
+        description=(
+            "`accumulated_cost` split by ISO 4217 currency code. Costs priced "
+            "by the SDK are US dollars; an ACP agent reports its own currency. "
+            "With more than one entry, `accumulated_cost` adds up amounts in "
+            "different currencies and has no unit: read this instead."
+        ),
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _saved_before_currencies(cls, data: object) -> object:
+        # Before the currency split existed, all persisted costs meant USD.
+        # An explicit empty split belongs to the newer format.
+        if (
+            isinstance(data, dict)
+            and "cost_by_currency" not in data
+            and (data.get("accumulated_cost") or 0) > 0
+        ):
+            return {**data, "cost_by_currency": {USD: data["accumulated_cost"]}}
+        return data
+
+    @property
+    def currency(self) -> str | None:
+        """The one currency of ``accumulated_cost``; ``None`` when it mixes
+        several. US dollars when nothing was spent."""
+        if not self.cost_by_currency:
+            return USD
+        if len(self.cost_by_currency) == 1:
+            return next(iter(self.cost_by_currency))
+        return None
 
     @property
     def cache_hit_rate(self) -> float | None:
@@ -167,6 +215,7 @@ class Metrics(MetricsSnapshot):
             accumulated_token_usage=copy.deepcopy(self.accumulated_token_usage)
             if self.accumulated_token_usage
             else None,
+            cost_by_currency=dict(self.cost_by_currency),
         )
 
     def roll_up_into(self, target: "Metrics | None") -> None:
@@ -186,14 +235,30 @@ class Metrics(MetricsSnapshot):
         except AttributeError:  # never attached: the slot is still empty
             return None
 
-    def add_cost(self, value: float, *, model_name: str | None = None) -> None:
+    def add_cost(
+        self,
+        value: float,
+        *,
+        model_name: str | None = None,
+        source: str | None = None,
+        currency: str = USD,
+    ) -> None:
         if value < 0:
             raise ValueError("Added cost cannot be negative.")
+        _add_amounts(self.cost_by_currency, {currency: value})
         self.accumulated_cost += value
-        self.costs.append(Cost(cost=value, model=model_name or self.model_name))
+        self.costs.append(
+            Cost(
+                cost=value,
+                model=model_name or self.model_name,
+                source=source,
+            )
+        )
         target = self.rolls_up_into
         if target is not None:
-            target.add_cost(value, model_name=model_name)
+            target.add_cost(
+                value, model_name=model_name, source=source, currency=currency
+            )
 
     def add_response_latency(
         self, value: float, response_id: str, *, model_name: str | None = None
@@ -220,6 +285,7 @@ class Metrics(MetricsSnapshot):
         reasoning_tokens: int = 0,
         *,
         model_name: str | None = None,
+        attempt_id: str | None = None,
     ) -> None:
         """Add a single usage record."""
         # Token each turn for calculating context usage.
@@ -235,6 +301,7 @@ class Metrics(MetricsSnapshot):
             context_window=context_window,
             per_turn_token=per_turn_token,
             response_id=response_id,
+            attempt_id=attempt_id,
         )
         self.token_usages.append(usage)
 
@@ -264,6 +331,7 @@ class Metrics(MetricsSnapshot):
                 cache_write_tokens=cache_write_tokens,
                 context_window=context_window,
                 response_id=response_id,
+                attempt_id=attempt_id,
                 reasoning_tokens=reasoning_tokens,
                 model_name=model_name,
             )
@@ -274,6 +342,7 @@ class Metrics(MetricsSnapshot):
         if target is not None:
             target.merge(other)
 
+        _add_amounts(self.cost_by_currency, other.cost_by_currency)
         self.accumulated_cost += other.accumulated_cost
 
         # Keep the max_budget_per_task from other if it's set and this one isn't
@@ -296,6 +365,7 @@ class Metrics(MetricsSnapshot):
         """Return the metrics in a dictionary."""
         return {
             "accumulated_cost": self.accumulated_cost,
+            "cost_by_currency": dict(self.cost_by_currency),
             "max_budget_per_task": self.max_budget_per_task,
             "accumulated_token_usage": self.accumulated_token_usage.model_dump()
             if self.accumulated_token_usage
@@ -334,6 +404,8 @@ class Metrics(MetricsSnapshot):
 
         # Calculate cost difference
         result.accumulated_cost = self.accumulated_cost - baseline.accumulated_cost
+        result.cost_by_currency = dict(self.cost_by_currency)
+        _add_amounts(result.cost_by_currency, baseline.cost_by_currency, sign=-1.0)
 
         # Include only the costs appended after the baseline. The baseline is a
         # prefix of this history, so slice by position rather than filtering on

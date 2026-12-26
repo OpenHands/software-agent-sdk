@@ -1,4 +1,5 @@
-import { HttpClient } from './http-client';
+import { HttpClient, type FetchLike, type CallOptions } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import type {
   AgentProfile,
   AgentProfileDiagnostics,
@@ -10,6 +11,10 @@ import type { ExposeSecretsMode } from '../models/api';
 export interface AgentProfilesClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
+  /** Sends every HTTP request. Defaults to the global `fetch`. */
+  fetch?: FetchLike;
   timeout?: number;
 }
 
@@ -70,18 +75,25 @@ export class AgentProfilesClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
+      fetch: options.fetch,
       timeout: options.timeout ?? 60000,
     });
   }
 
-  async listAgentProfiles(): Promise<AgentProfileListResponse> {
-    const response = await this.client.get<AgentProfileListResponse>('/api/agent-profiles');
+  async listAgentProfiles(callOptions?: CallOptions): Promise<AgentProfileListResponse> {
+    const response = await this.client.get<AgentProfileListResponse>(
+      '/api/agent-profiles',
+      callOptions
+    );
     return response.data;
   }
 
   async getAgentProfile(
     name: string,
-    options: GetAgentProfileOptions = {}
+    options: GetAgentProfileOptions = {},
+    callOptions?: CallOptions
   ): Promise<AgentProfileDetailResponse> {
     const headers: Record<string, string> = {};
     if (options.exposeSecrets) {
@@ -89,33 +101,44 @@ export class AgentProfilesClient {
     }
     const response = await this.client.get<AgentProfileDetailResponse>(
       `/api/agent-profiles/${encodeURIComponent(name)}`,
-      { headers }
+      { headers, ...callOptions }
     );
     return response.data;
   }
 
   async saveAgentProfile(
     name: string,
-    profile: AgentProfileSaveInput
+    profile: AgentProfileSaveInput,
+    callOptions?: CallOptions
   ): Promise<AgentProfileMutationResponse> {
     const response = await this.client.post<AgentProfileMutationResponse>(
       `/api/agent-profiles/${encodeURIComponent(name)}`,
-      profile
+      profile,
+      callOptions
     );
     return response.data;
   }
 
-  async deleteAgentProfile(name: string): Promise<AgentProfileMutationResponse> {
+  async deleteAgentProfile(
+    name: string,
+    callOptions?: CallOptions
+  ): Promise<AgentProfileMutationResponse> {
     const response = await this.client.delete<AgentProfileMutationResponse>(
-      `/api/agent-profiles/${encodeURIComponent(name)}`
+      `/api/agent-profiles/${encodeURIComponent(name)}`,
+      callOptions
     );
     return response.data;
   }
 
-  async renameAgentProfile(name: string, newName: string): Promise<AgentProfileMutationResponse> {
+  async renameAgentProfile(
+    name: string,
+    newName: string,
+    callOptions?: CallOptions
+  ): Promise<AgentProfileMutationResponse> {
     const response = await this.client.post<AgentProfileMutationResponse>(
       `/api/agent-profiles/${encodeURIComponent(name)}/rename`,
-      { new_name: newName }
+      { new_name: newName },
+      callOptions
     );
     return response.data;
   }
@@ -126,10 +149,14 @@ export class AgentProfilesClient {
    *
    * @param profileId  The stable `id` UUID of the profile to activate.
    */
-  async activateAgentProfile(profileId: string): Promise<ActivateAgentProfileResponse> {
+  async activateAgentProfile(
+    profileId: string,
+    callOptions?: CallOptions
+  ): Promise<ActivateAgentProfileResponse> {
     const response = await this.client.post<ActivateAgentProfileResponse>(
       `/api/agent-profiles/${encodeURIComponent(profileId)}/activate`,
-      {}
+      {},
+      callOptions
     );
     return response.data;
   }
@@ -144,11 +171,13 @@ export class AgentProfilesClient {
    */
   async materializeAgentProfile(
     name: string,
-    draft?: AgentProfileSaveInput
+    draft?: AgentProfileSaveInput,
+    callOptions?: CallOptions
   ): Promise<AgentProfileDiagnostics> {
     const response = await this.client.post<AgentProfileDiagnostics>(
       `/api/agent-profiles/${encodeURIComponent(name)}/materialize`,
-      draft ? { profile: draft } : {}
+      draft ? { profile: draft } : {},
+      callOptions
     );
     return response.data;
   }

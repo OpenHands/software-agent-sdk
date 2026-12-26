@@ -87,6 +87,24 @@ export interface Success {
   message?: string;
 }
 
+export interface ModelRouterSelection {
+  mode: 'auto' | 'manual';
+  manual_route_name?: string | null;
+}
+
+export interface ModelRouteInfo {
+  name: string;
+  model?: string | null;
+  label?: string | null;
+}
+
+export interface ModelRouterStatus {
+  enabled: boolean;
+  selection?: ModelRouterSelection | null;
+  last_route_name?: string | null;
+  routes: ModelRouteInfo[];
+}
+
 export interface EventPage {
   items: Event[];
   next_page_id?: string;
@@ -118,6 +136,25 @@ export enum ConversationExecutionStatus {
   ERROR = 'error',
   STUCK = 'stuck',
   DELETING = 'deleting',
+}
+
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
+  ConversationExecutionStatus.FINISHED,
+  ConversationExecutionStatus.ERROR,
+  ConversationExecutionStatus.STUCK,
+]);
+
+/**
+ * Whether a run in this status is over: `finished`, `error` or `stuck`, as in
+ * the SDK's `ConversationExecutionStatus.is_terminal()`. `idle` is not
+ * terminal: it is also the status before a run starts, and after one when a
+ * newer message still waits for a run. `paused` and
+ * `waiting_for_confirmation` wait for the caller.
+ */
+export function isTerminalStatus(
+  status: ConversationExecutionStatus | string | null | undefined
+): boolean {
+  return status != null && TERMINAL_STATUSES.has(status);
 }
 
 /**

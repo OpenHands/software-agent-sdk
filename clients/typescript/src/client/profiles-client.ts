@@ -1,4 +1,5 @@
-import { HttpClient } from './http-client';
+import { HttpClient, type FetchLike, type CallOptions } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import {
   ActivateProfileResponse,
   ExposeSecretsMode,
@@ -12,6 +13,10 @@ import {
 export interface ProfilesClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
+  /** Sends every HTTP request. Defaults to the global `fetch`. */
+  fetch?: FetchLike;
   timeout?: number;
 }
 
@@ -36,54 +41,73 @@ export class ProfilesClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
+      fetch: options.fetch,
       timeout: options.timeout || 60000,
     });
   }
 
-  async listProfiles(): Promise<ProfileListResponse> {
-    const response = await this.client.get<ProfileListResponse>('/api/profiles');
+  async listProfiles(callOptions?: CallOptions): Promise<ProfileListResponse> {
+    const response = await this.client.get<ProfileListResponse>('/api/profiles', callOptions);
     return response.data;
   }
 
-  async getProfile(name: string, options: GetProfileOptions = {}): Promise<ProfileDetailResponse> {
+  async getProfile(
+    name: string,
+    options: GetProfileOptions = {},
+    callOptions?: CallOptions
+  ): Promise<ProfileDetailResponse> {
     const headers: Record<string, string> = {};
     if (options.exposeSecrets) {
       headers['X-Expose-Secrets'] = options.exposeSecrets;
     }
     const response = await this.client.get<ProfileDetailResponse>(
       `/api/profiles/${encodeURIComponent(name)}`,
-      { headers }
+      { headers, ...callOptions }
     );
     return response.data;
   }
 
-  async saveProfile(name: string, request: SaveProfileRequest): Promise<ProfileMutationResponse> {
+  async saveProfile(
+    name: string,
+    request: SaveProfileRequest,
+    callOptions?: CallOptions
+  ): Promise<ProfileMutationResponse> {
     const response = await this.client.post<ProfileMutationResponse>(
       `/api/profiles/${encodeURIComponent(name)}`,
-      request
+      request,
+      callOptions
     );
     return response.data;
   }
 
-  async deleteProfile(name: string): Promise<ProfileMutationResponse> {
+  async deleteProfile(name: string, callOptions?: CallOptions): Promise<ProfileMutationResponse> {
     const response = await this.client.delete<ProfileMutationResponse>(
-      `/api/profiles/${encodeURIComponent(name)}`
+      `/api/profiles/${encodeURIComponent(name)}`,
+      callOptions
     );
     return response.data;
   }
 
-  async renameProfile(name: string, newName: string): Promise<ProfileMutationResponse> {
+  async renameProfile(
+    name: string,
+    newName: string,
+    callOptions?: CallOptions
+  ): Promise<ProfileMutationResponse> {
     const response = await this.client.post<ProfileMutationResponse>(
       `/api/profiles/${encodeURIComponent(name)}/rename`,
-      { new_name: newName }
+      { new_name: newName },
+      callOptions
     );
     return response.data;
   }
 
-  async activateProfile(name: string): Promise<ActivateProfileResponse> {
+  async activateProfile(name: string, callOptions?: CallOptions): Promise<ActivateProfileResponse> {
     const response = await this.client.post<ActivateProfileResponse>(
       `/api/profiles/${encodeURIComponent(name)}/activate`,
-      {}
+      {},
+      callOptions
     );
     return response.data;
   }
@@ -102,11 +126,13 @@ export class ProfilesClient {
    */
   async validateProfile(
     name: string,
-    request: SaveProfileRequest
+    request: SaveProfileRequest,
+    callOptions?: CallOptions
   ): Promise<ValidateProfileResponse> {
     const response = await this.client.post<ValidateProfileResponse>(
       `/api/profiles/${encodeURIComponent(name)}/validate`,
-      request
+      request,
+      callOptions
     );
     return response.data;
   }

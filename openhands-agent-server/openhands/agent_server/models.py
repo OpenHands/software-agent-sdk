@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC
 from datetime import datetime
 from enum import Enum, StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, field_validator
@@ -31,6 +31,7 @@ from openhands.sdk.llm.message import (  # re-export
     TextContent as TextContent,
 )
 from openhands.sdk.llm.utils.metrics import MetricsSnapshot
+from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles.agent_profile import (
     LaunchedAgentProfile as LaunchedAgentProfile,
 )
@@ -124,6 +125,10 @@ class StoredConversation(ConversationConfig):
     metrics: MetricsSnapshot | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+    archived_at: datetime | None = Field(
+        default=None,
+        description="When this conversation was archived by the control plane.",
+    )
     forked_from_conversation_id: OpenHandsUUID | None = Field(
         default=None,
         description=(
@@ -257,6 +262,10 @@ class _ConversationInfoBase(BaseModel):
     metrics: MetricsSnapshot | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+    archived_at: datetime | None = Field(
+        default=None,
+        description="UTC datetime the conversation was archived, if applicable.",
+    )
     # Plain ``UUID`` (not ``OpenHandsUUID``) so it JSON-serializes dashed, exactly
     # like the ``id`` field above — clients must be able to correlate the two.
     forked_from_conversation_id: UUID | None = Field(
@@ -333,18 +342,21 @@ class _ConversationInfoBase(BaseModel):
     current_effort: str | None = Field(
         default=None,
         description=(
-            "Reasoning effort the ACP session reports for its current model "
-            "(the server's own default when none was requested). ``None`` when "
-            "the model offers no effort setting, the server doesn't report one, "
-            "or the agent is not ACP."
+            "Reasoning effort currently applied to the conversation. For ACP "
+            "agents this is reported by the ACP session. For native OpenHands "
+            "agents this is the conversation LLM's ``reasoning_effort`` when "
+            "the SDK reports that the active model supports configurable "
+            "effort. ``None`` when the current model offers no effort setting "
+            "or the server does not report one."
         ),
     )
     available_efforts: list[ACPEffortOption] = Field(
         default_factory=list,
         description=(
-            "Reasoning-effort levels the ACP session offers for its current "
-            "model, verbatim from the server. Pass a ``value`` to "
-            "``switch_acp_effort``. Empty when the model offers none."
+            "Reasoning-effort levels the current conversation model offers. "
+            "For ACP agents these come from the ACP server; for native "
+            "OpenHands agents the SDK reports them. Pass a ``value`` to "
+            "``switch_reasoning_effort``. Empty when the model offers none."
         ),
     )
     supports_runtime_model_switch: bool = Field(
@@ -376,6 +388,10 @@ class _ConversationInfoBase(BaseModel):
 class ConversationInfo(_ConversationInfoBase):
     """Information about a conversation running locally without a Runtime sandbox."""
 
+    run_active: bool | None = Field(
+        default=None,
+        description="Whether a run is being started or is still active, when known.",
+    )
     agent: AgentBase = Field(
         ...,
         description="The agent running in the conversation.",
@@ -406,9 +422,22 @@ class ConversationInfo(_ConversationInfoBase):
     )
 
 
+class BrokenConversationInfo(BaseModel):
+    id: UUID
+    title: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    tags: dict[str, str] = Field(default_factory=dict)
+    reason: Literal["metadata", "state"]
+
+
 class ConversationPage(BaseModel):
     items: list[ConversationInfo]
     next_page_id: str | None = None
+    broken_items: list[BrokenConversationInfo] = Field(
+        default_factory=list,
+        description="Unreadable conversations in this page of unfiltered results.",
+    )
 
 
 INCLUDE_SKILLS_PARAM_TITLE = (
@@ -473,6 +502,25 @@ class ReactionRequest(BaseModel):
     removed: bool = Field(default=False, description="True to remove the reaction.")
 
 
+class AskUserAnswerRequest(BaseModel):
+    """The user's answer to the agent's pending ``ask_user`` question.
+
+    The deprecated route's body; new clients send a ``UserInputAnswer``.
+    """
+
+    ask_id: EventID = Field(
+        description="Id of the agent's `ask_user` call (its ActionEvent) answered."
+    )
+    option_index: int | None = Field(
+        default=None, ge=0, description="The option picked, counted from 0."
+    )
+    text: str | None = Field(
+        default=None,
+        max_length=10_000,
+        description="The user's own words, instead of an option or with one.",
+    )
+
+
 class ConfirmationResponseRequest(BaseModel):
     """Payload to accept or reject a pending action."""
 
@@ -491,6 +539,34 @@ class FileUploadResult(Success):
 class EventPage(OpenHandsModel):
     items: list[Event]
     next_page_id: str | None = None
+
+
+class AddModelRouterRouteRequest(BaseModel):
+    """Payload to add a saved LLM profile as a model-router route."""
+
+    profile_name: str = Field(description="Saved LLM profile to install as a route.")
+    route_name: str | None = Field(
+        default=None,
+        description=(
+            "Optional route name to add to the model router. Defaults to profile_name."
+        ),
+    )
+    base_route_name: str = Field(
+        default="default",
+        description=(
+            "Route name assigned to the conversation's current LLM when it must be "
+            "wrapped in a model router."
+        ),
+    )
+
+
+class AddMCPServersRequest(BaseModel):
+    """Payload to add modern MCP servers to a running conversation."""
+
+    mcp_servers: dict[str, MCPServer] = Field(
+        default_factory=dict,
+        description="MCP servers to add to this conversation by server name.",
+    )
 
 
 class UpdateSecretsRequest(BaseModel):
@@ -636,6 +712,28 @@ class NavigateConversationRequest(BaseModel):
             "runs on. All branches stay on disk; this creates no new "
             "conversation. ``None`` selects the empty tree."
         ),
+    )
+
+
+class UnloadConversationsRequest(BaseModel):
+    """Payload to unload every loaded conversation before the server stops."""
+
+    timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=60,
+        description="Deadline, from the request, for trajectory journals to "
+        "upload. Closing conversations always finishes first.",
+    )
+
+
+class UnloadConversationsResponse(BaseModel):
+    """What an unload closed and what it could not deliver in time."""
+
+    unloaded: int = Field(description="Conversations that were closed")
+    trajectories_pending: int = Field(
+        description="Trajectory journals that still hold rows Cloud has not "
+        "acknowledged"
     )
 
 

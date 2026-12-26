@@ -13,13 +13,49 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from openhands.sdk.conversation.goal.judge import GoalVerdict, judge_goal
+from openhands.sdk.conversation.goal.policy import Complete, Continue, _resolve
 from openhands.sdk.conversation.goal.prompts import FOLLOWUP_PROMPT
-from openhands.sdk.event import Event
+from openhands.sdk.event import (
+    Event,
+    HookExecutionEvent,
+    LLMConvertibleEvent,
+    MessageEvent,
+)
+from openhands.sdk.event.user_input import find_pending_user_input
 from openhands.sdk.llm import LLM
 from openhands.sdk.logger import get_logger
 
 
 logger = get_logger(__name__)
+
+
+class GoalPromptBlocked(RuntimeError):
+    """UserPromptSubmit vetoed a Goal message, so there is no attempt to audit."""
+
+
+def _check_goal_prompt(events: Sequence[Event]) -> None:
+    # A blocked message ends a run as FINISHED without an agent response.
+    # The local log appends hook results before the message, but the remote
+    # cache sorts by timestamp and can put them after it. Match only the
+    # unanswered prompt's id. The remote API need not preserve its sender.
+    prompt_id: str | None = None
+    vetoes: set[str] = set()
+    for event in reversed(events):
+        if (
+            isinstance(event, HookExecutionEvent)
+            and event.hook_event_type == "UserPromptSubmit"
+            and event.blocked
+            and event.message_id is not None
+        ):
+            vetoes.add(event.message_id)
+        elif isinstance(event, LLMConvertibleEvent):
+            if prompt_id is not None:
+                break
+            if not isinstance(event, MessageEvent) or event.source != "user":
+                return
+            prompt_id = event.id
+    if prompt_id is not None and prompt_id in vetoes:
+        raise GoalPromptBlocked("UserPromptSubmit blocked the goal message")
 
 
 class GoalOutcome(BaseModel):
@@ -71,8 +107,28 @@ class GoalDone(BaseModel):
     outcome: GoalOutcome
 
 
-GoalStep = GoalContinue | GoalDone
+class GoalAsked(BaseModel):
+    """Decision to stop for now: the agent asked the user a question.
+
+    The run ended on an ``ask_user`` call that only the user can answer, so a
+    driver sends nothing more (a followup would land over the question) and
+    stops; the user answers, then the goal can be resumed. No round is
+    counted and the judge is not called.
+    """
+
+    ask_id: str = Field(description="The pending `ask_user` call.")
+    question: str
+
+
+GoalStep = GoalContinue | GoalDone | GoalAsked
 """One decision returned by :meth:`GoalController.on_run_finished`."""
+
+
+def _judge_decision(verdict: GoalVerdict, iteration: int) -> Complete | Continue:
+    if verdict.complete:
+        return Complete(verdict)
+    missing = verdict.missing or "Some requirements are not yet verified."
+    return Continue(FOLLOWUP_PROMPT.format(iteration=iteration, missing=missing))
 
 
 class GoalController:
@@ -107,8 +163,31 @@ class GoalController:
         has returned a verdict, and returns a :class:`GoalContinue` (with a
         followup) or a terminal :class:`GoalDone` (with a :class:`GoalOutcome`).
         A judge call that raises leaves the count unchanged: a failed or
-        abandoned audit is not a completed round.
+        abandoned audit is not a completed round. A run that ended on a
+        question for the user returns :class:`GoalAsked` without judging.
+        A vetoed Goal prompt raises :class:`GoalPromptBlocked` before the
+        judge runs or the audit counter advances.
         """
+        pending = find_pending_user_input(events)
+        if pending is not None:
+            return GoalAsked(ask_id=pending.request_id, question=pending.message)
+        _check_goal_prompt(events)
+        verdict = self._audit(events)
+        decision = _judge_decision(verdict, self.iteration)
+        result = _resolve(
+            decision, self.iteration, self.max_iterations - self.iteration
+        )
+        if result is not None:
+            assert result.status in ("complete", "capped")
+            return GoalDone(
+                outcome=GoalOutcome(
+                    status=result.status, iterations=self.iteration, verdict=verdict
+                )
+            )
+        assert isinstance(decision, Continue)
+        return GoalContinue(followup=decision.feedback, verdict=verdict)
+
+    def _audit(self, events: Sequence[Event]) -> GoalVerdict:
         verdict = judge_goal(self.judge_llm, self.objective, events)
         self.iteration += 1
         logger.info(
@@ -118,18 +197,4 @@ class GoalController:
             verdict.score,
             verdict.complete,
         )
-        if verdict.complete:
-            return GoalDone(
-                outcome=GoalOutcome(
-                    status="complete", iterations=self.iteration, verdict=verdict
-                )
-            )
-        if self.iteration >= self.max_iterations:
-            return GoalDone(
-                outcome=GoalOutcome(
-                    status="capped", iterations=self.iteration, verdict=verdict
-                )
-            )
-        missing = verdict.missing or "Some requirements are not yet verified."
-        followup = FOLLOWUP_PROMPT.format(iteration=self.iteration, missing=missing)
-        return GoalContinue(followup=followup, verdict=verdict)
+        return verdict

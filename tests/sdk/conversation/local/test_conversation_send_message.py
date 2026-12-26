@@ -1,5 +1,5 @@
 import asyncio
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from pydantic import SecretStr
@@ -22,8 +22,10 @@ from openhands.sdk.conversation.types import (
 )
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import MessageEvent, SystemPromptEvent
+from openhands.sdk.hooks.config import HookConfig
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.skills import KeywordTrigger, Skill
+from tests.command_utils import python_command
 
 
 class SendMessageDummyAgent(AgentBase):
@@ -517,18 +519,32 @@ async def test_acp_arun_recovers_when_persisted_cursor_is_missing(tmp_path):
 async def test_acp_arun_sends_stop_hook_feedback_to_acp(tmp_path):
     """ACP stop-hook feedback should be queued as the next prompt."""
 
+    stop_calls = tmp_path / "stop_calls"
+    stop_calls.write_text("0")
+    deny_first = python_command(
+        "import json, sys; from pathlib import Path; "
+        f"p = Path({str(stop_calls)!r}); n = int(p.read_text()); "
+        "p.write_text(str(n + 1)); "
+        "print(json.dumps({'decision': 'deny', "
+        "'additionalContext': 'please continue'} if n == 0 "
+        "else {'decision': 'allow'})); "
+        "sys.exit(2 if n == 0 else 0)"
+    )
     agent = ACPAgent(acp_command=["echo", "test"])
     conversation = LocalConversation(
         agent=agent,
         workspace=str(tmp_path),
         max_iteration_per_run=3,
         stuck_detection=False,
+        hook_config=HookConfig.from_dict(
+            {
+                "hooks": {
+                    "Stop": [{"hooks": [{"type": "command", "command": deny_first}]}]
+                }
+            }
+        ),
     )
     conversation.send_message("initial request")
-
-    hook = MagicMock()
-    hook.run_stop.side_effect = [(False, "please continue"), (True, None)]
-    conversation._hook_processor = hook
     prompts_seen: list[str] = []
 
     def user_text(event: MessageEvent | None) -> str:
@@ -553,7 +569,7 @@ async def test_acp_arun_sends_stop_hook_feedback_to_acp(tmp_path):
     ):
         await asyncio.wait_for(conversation.arun(), timeout=1.0)
 
-    assert hook.run_stop.call_count == 2
+    assert stop_calls.read_text() == "2"
     assert prompts_seen == [
         "initial request",
         "[Stop hook feedback] please continue",

@@ -18,6 +18,7 @@ from fastmcp import FastMCP
 from fastmcp.client.auth import OAuth
 from fastmcp.mcp_config import MCPConfig as FastMCPConfig, RemoteMCPServer
 from key_value.aio.stores.memory import MemoryStore
+from mcp.shared.exceptions import MCPError as MCPProtocolError
 from pydantic import SecretStr
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import PlainTextResponse
@@ -666,13 +667,13 @@ def test_execute_sse_tool(sse_mcp_server: MCPTestServer):
     assert "42" in observation.text
 
 
-def test_create_mcp_tools_connection_to_nonexistent_server():
+def test_create_mcp_tools_connection_to_nonexistent_server(unused_tcp_port: int):
     """Test that connection to non-existent server fails gracefully."""
     config = {
         "mcpServers": {
             "nonexistent": {
                 "transport": "http",
-                "url": "http://127.0.0.1:59999/mcp",
+                "url": f"http://127.0.0.1:{unused_tcp_port}/mcp",
             }
         }
     }
@@ -682,7 +683,14 @@ def test_create_mcp_tools_connection_to_nonexistent_server():
     try:
         tools = create_mcp_tools(native_mcp_config(config), timeout=5.0)
         assert len(tools) == 0  # No tools from failed connection
-    except (ConnectionError, TimeoutError, MCPTimeoutError, OSError, MCPError):
+    except (
+        ConnectionError,
+        TimeoutError,
+        MCPTimeoutError,
+        OSError,
+        MCPError,
+        MCPProtocolError,
+    ):
         pass  # Expected connection errors are acceptable
 
 

@@ -7,7 +7,9 @@ tmux session, enabling concurrent command execution across panes.
 from __future__ import annotations
 
 import shlex
+import sys
 import threading
+import time
 import uuid
 from collections import deque
 from collections.abc import Iterator, Mapping
@@ -16,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Final
 
 import libtmux
+from libtmux.exc import LibTmuxException
 
 from openhands.sdk.logger import get_logger
 from openhands.tools.terminal.constants import (
@@ -34,6 +37,7 @@ from openhands.tools.terminal.terminal.process_priority import (
 from openhands.tools.terminal.terminal.tmux_terminal import (
     TmuxTerminal,
     _new_owned_session,
+    run_tmux_commands,
 )
 
 
@@ -135,9 +139,12 @@ class TmuxPanePool:
             x=TMUX_SESSION_WIDTH,
             y=TMUX_SESSION_HEIGHT,
         )
-        for k, v in env.items():
-            self._session.set_environment(k, v)
-        self._session.set_option("history-limit", str(HISTORY_LIMIT))
+        session_id = str(self._session.session_id)
+        run_tmux_commands(
+            self._server,
+            [["set-environment", "-t", session_id, k, v] for k, v in env.items()]
+            + [["set-option", "-t", session_id, "history-limit", str(HISTORY_LIMIT)]],
+        )
 
         # Keep a reference to the default window so we can kill it once
         # the first real pane window is created (tmux requires at least
@@ -171,6 +178,14 @@ class TmuxPanePool:
         except Exception as e:
             logger.warning(f"Error killing pool session: {e}")
 
+        # This pool owns its server, which outlives the session when
+        # exit-empty is off.
+        try:
+            if self._server is not None:
+                self._server.kill()
+        except Exception as e:
+            logger.debug(f"Error killing pool tmux server (may already be dead): {e}")
+
     def _create_pane(self) -> PooledTmuxTerminal:
         """Create a new PooledTmuxTerminal within the shared session."""
         assert self._session is not None
@@ -180,11 +195,25 @@ class TmuxPanePool:
             shell_command = ["su", self.username, "-"]
         priority_prefix = process_priority_prefix(build_terminal_env(self.env))
 
-        window = self._session.new_window(
-            window_name=f"pane-{len(self._all_panes)}",
-            window_shell=shlex.join([*priority_prefix, *shell_command]),
-            start_directory=self.work_dir,
-        )
+        attempt = 0
+        while True:
+            try:
+                window = self._session.new_window(
+                    window_name=f"pane-{len(self._all_panes)}",
+                    window_shell=shlex.join([*priority_prefix, *shell_command]),
+                    start_directory=self.work_dir,
+                )
+                break
+            except LibTmuxException as exc:
+                if (
+                    sys.platform != "darwin"
+                    or "fork failed: Device not configured" not in str(exc)
+                    or attempt == 2
+                ):
+                    raise
+                # XNU can race PTY allocation against an asynchronously closing pane.
+                attempt += 1
+                time.sleep(0.05)
         active_pane = window.active_pane
         assert active_pane is not None
 
@@ -212,7 +241,9 @@ class TmuxPanePool:
                 self._initial_window.kill()
             self._initial_window = None
 
-        logger.debug(f"Created pooled pane #{len(self._all_panes)}: {active_pane}")
+        logger.debug(
+            "Created pooled pane #%d: %s", len(self._all_panes), active_pane.pane_id
+        )
         return terminal
 
     def checkout(
@@ -248,17 +279,17 @@ class TmuxPanePool:
             with self._lock:
                 if prefer is not None and prefer in self._available:
                     self._available.remove(prefer)
-                    logger.debug(f"Checked out preferred pane: {prefer.pane}")
+                    logger.debug("Checked out preferred pane: %s", prefer.pane.pane_id)
                     return prefer
                 if self._available:
                     terminal = self._available.popleft()
-                    logger.debug(f"Checked out existing pane: {terminal.pane}")
+                    logger.debug("Checked out existing pane: %s", terminal.pane.pane_id)
                     return terminal
 
                 # Create a new pane (still under max_panes thanks to semaphore)
                 terminal = self._create_pane()
                 self._all_panes.append(terminal)
-                logger.debug(f"Checked out new pane: {terminal.pane}")
+                logger.debug("Checked out new pane: %s", terminal.pane.pane_id)
                 return terminal
         except Exception:
             self._semaphore.release()
@@ -274,7 +305,7 @@ class TmuxPanePool:
                 self._available.append(terminal)
 
         self._semaphore.release()
-        logger.debug(f"Checked in pane: {terminal.pane}")
+        logger.debug("Checked in pane: %s", terminal.pane.pane_id)
 
     def replace(self, old_terminal: PooledTmuxTerminal) -> PooledTmuxTerminal:
         """Replace a checked-out pane with a fresh one.

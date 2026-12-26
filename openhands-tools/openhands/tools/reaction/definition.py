@@ -55,7 +55,7 @@ class ReactionObservation(Observation):
     """The result of ``react`` or ``unreact``.
 
     On success it carries the reaction, which the agent records as a
-    :class:`ReactionEvent` right after this observation.
+    :class:`ReactionEvent` after this observation, in the same step.
     """
 
     target_event_id: EventID | None = None
@@ -127,8 +127,10 @@ def _annotations() -> ToolAnnotations:
 class ReactTool(ToolDefinition[ReactAction, ReactionObservation]):
     """Tool that puts an emoji reaction on a message."""
 
-    # Given by the conversation_reactions feature, not picked in agent settings.
-    user_selectable: ClassVar[bool] = False
+    # Off by default: the user picks it for an agent profile.
+    catalog_description: ClassVar[str] = (
+        "React to your messages with an emoji, such as 👀 when it starts on one."
+    )
 
     @classmethod
     def create(
@@ -154,8 +156,10 @@ class ReactTool(ToolDefinition[ReactAction, ReactionObservation]):
 class UnreactTool(ToolDefinition[UnreactAction, ReactionObservation]):
     """Tool that takes an emoji reaction off a message."""
 
-    # Given by the conversation_reactions feature, not picked in agent settings.
-    user_selectable: ClassVar[bool] = False
+    # Off by default: the user picks it for an agent profile, next to react.
+    catalog_description: ClassVar[str] = (
+        "Take back an emoji reaction the agent put on a message."
+    )
 
     @classmethod
     def create(
