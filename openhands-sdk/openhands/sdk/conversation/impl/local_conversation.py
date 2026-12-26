@@ -593,6 +593,7 @@ class LocalConversation(BaseConversation):
             if self._trajectory is None:
                 self._state.append_event(e)
             else:
+                self._trajectory.restart(self._state)
                 e = self._state._stamp_parent_id(e)
                 index = self._state.append_event(e)
                 self._trajectory.event(e, event_index=index, state=self._state)
