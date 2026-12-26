@@ -85,6 +85,62 @@ def test_remote_events_list_pagination(mock_client, conversation_id):
     assert mock_client.request.call_count == 2
 
 
+def test_reconcile_resumes_at_last_page_despite_socket_gap(
+    mock_client, conversation_id
+):
+    """Only REST pagination can certify a prefix, even if the socket is ahead."""
+    first, tail, missed, live, last = [
+        create_mock_event(str(i)).model_copy(
+            update={"timestamp": f"2026-01-01T00:00:0{i}"}
+        )
+        for i in range(5)
+    ]
+    mock_client.request.side_effect = [
+        create_mock_api_response([first], "cursor-a"),
+        create_mock_api_response([tail]),
+        create_mock_api_response([tail, missed], "cursor-b"),
+        httpx.ReadTimeout("interrupted between pages"),
+        create_mock_api_response([tail, missed], "cursor-b"),
+        create_mock_api_response([live, last]),
+        create_mock_api_response([live, last]),
+    ]
+    events = RemoteEventsList(mock_client, conversation_id)
+    events.add_event(live)
+    assert events.reconcile() == 1  # Keep the first page despite the timeout.
+    assert [e.id for e in events[:]] == [first.id, tail.id, missed.id, live.id]
+    assert events.reconcile() == 1
+    assert events.reconcile() == 0
+    assert [e.id for e in events[:]] == [first.id, tail.id, missed.id, live.id, last.id]
+    assert [
+        call.kwargs["params"].get("page_id")
+        for call in mock_client.request.call_args_list
+    ] == [None, "cursor-a", "cursor-a", "cursor-b", "cursor-a", "cursor-b", "cursor-b"]
+
+
+def test_overlapping_reconcile_does_not_rewind_page(mock_client, conversation_id):
+    """A slow request can return after another sync has advanced the cursor."""
+    first, second = create_mock_event("first"), create_mock_event("second")
+    old_page = create_mock_api_response([first])
+    new_page = create_mock_api_response([second])
+    mock_client.request.return_value = old_page
+    events = RemoteEventsList(mock_client, conversation_id)
+
+    def finish_newer_sync(*args, **kwargs):
+        mock_client.request.side_effect = [
+            create_mock_api_response([first], "next"),
+            new_page,
+            new_page,
+        ]
+        assert events.reconcile() == 1
+        return old_page
+
+    mock_client.request.side_effect = finish_newer_sync
+    assert events.reconcile() == 0
+    assert events.reconcile() == 0
+    assert mock_client.request.call_args.kwargs["params"]["page_id"] == "next"
+    assert [e.id for e in events[:]] == [first.id, second.id]
+
+
 def test_remote_events_list_indexing_and_slicing(mock_client, conversation_id):
     """Test list-like indexing and slicing operations."""
     events = [

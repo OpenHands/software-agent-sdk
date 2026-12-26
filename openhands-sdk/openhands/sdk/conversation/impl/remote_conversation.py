@@ -408,11 +408,15 @@ class RemoteEventsList(EventsListBase):
 
     def _fetch_events(self) -> list[Event]:
         """Fetch every event before cache ordering or ACP card merging."""
+        events, _ = self._fetch_pages()
+        return events
+
+    def _fetch_pages(self) -> tuple[list[Event], str | None]:
         events = []
         page_id = None
 
         while True:
-            params = {"limit": 100}
+            params: dict[str, int | str] = {"limit": 100}
             if page_id:
                 params["page_id"] = page_id
 
@@ -429,12 +433,14 @@ class RemoteEventsList(EventsListBase):
             if not data.get("next_page_id"):
                 break
             page_id = data["next_page_id"]
-        return events
+        return events, page_id
 
     def _do_full_sync(self) -> None:
         """Perform a full sync with the remote API."""
         logger.debug(f"Performing full sync for conversation {self._conversation_id}")
-        events = self._fetch_events()
+        # Only a full cache sync can seed the cursor. Goal checks also read
+        # the full log, but do not merge those events into this cache.
+        events, self._reconcile_page_id = self._fetch_pages()
         self._cached_events = events
         self._cached_event_ids.update(e.id for e in events)
         logger.debug(f"Full sync completed, {len(events)} events cached")
@@ -442,10 +448,8 @@ class RemoteEventsList(EventsListBase):
     def reconcile(self) -> int:
         """Reconcile local cache with server by fetching and merging events.
 
-        This method fetches all events from the server and merges them with
-        the local cache, deduplicating by event ID. This ensures no events
-        are missed due to race conditions between REST sync and WebSocket
-        subscription.
+        Fetch from the last REST page and merge by event ID to cover gaps
+        between REST sync and WebSocket subscription.
 
         Returns:
             Number of new events added during reconciliation.
@@ -455,10 +459,12 @@ class RemoteEventsList(EventsListBase):
         )
 
         events = []
-        page_id = None
+        with self._lock:
+            start_page_id = self._reconcile_page_id
+        page_id = start_page_id
 
         while True:
-            params = {"limit": 100}
+            params: dict[str, int | str] = {"limit": 100}
             if page_id:
                 params["page_id"] = page_id
 
@@ -472,7 +478,9 @@ class RemoteEventsList(EventsListBase):
                 data = resp.json()
             except Exception as e:
                 logger.warning(f"Failed to fetch events during reconciliation: {e}")
-                break  # Return partial results rather than failing completely
+                # Merge the partial results, but retry from the last known page.
+                page_id = start_page_id
+                break
 
             events.extend([Event.model_validate(item) for item in data["items"]])
 
@@ -487,6 +495,9 @@ class RemoteEventsList(EventsListBase):
                 if event.id not in self._cached_event_ids:
                     self._add_event_unsafe(event)
                     added_count += 1
+            # Another reconciliation may have advanced while we were fetching.
+            if self._reconcile_page_id == start_page_id:
+                self._reconcile_page_id = page_id
 
         logger.debug(
             f"Reconciliation completed, {added_count} new events added "
