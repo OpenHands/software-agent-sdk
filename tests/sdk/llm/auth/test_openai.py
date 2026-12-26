@@ -32,6 +32,7 @@ from openhands.sdk.llm.auth.openai import (
     _poll_device_code,
     _request_device_code,
     create_subscription_llm_from_config,
+    normalize_openai_subscription_model,
 )
 
 
@@ -193,6 +194,20 @@ def test_openai_subscription_auth_create_llm_invalid_model(tmp_path, model):
     )
     with pytest.raises(ValueError, match="OpenAI model ID"):
         auth.create_llm(model=model)
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [("gpt-5.5", "gpt-5.5"), (" openai/codex-preview ", "codex-preview")],
+)
+def test_normalize_openai_subscription_model(model, expected):
+    assert normalize_openai_subscription_model(model) == expected
+
+
+@pytest.mark.parametrize("model", ["", "openai/", "other/model", "bad id"])
+def test_normalize_openai_subscription_model_rejects(model):
+    with pytest.raises(ValueError, match="OpenAI model ID"):
+        normalize_openai_subscription_model(model)
 
 
 def test_openai_subscription_auth_create_llm_no_credentials(tmp_path):
