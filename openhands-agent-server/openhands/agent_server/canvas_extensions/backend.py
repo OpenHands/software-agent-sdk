@@ -956,8 +956,9 @@ class CanvasExtensionBackendManager:
                     if runtime.windows_job is not None:
                         runtime.windows_job.assign(runtime.process.pid)
                         assert runtime.process.stdout is not None
+                        # One-file binaries can take over 30s to unpack on busy runners.
                         greeting = await asyncio.wait_for(
-                            runtime.process.stdout.readline(), timeout=30
+                            runtime.process.stdout.readline(), timeout=90
                         )
                         match = re.fullmatch(
                             rb"OPENHANDS_BACKEND_LAUNCHER:(\d+)\r?\n", greeting
