@@ -102,7 +102,10 @@ from openhands.sdk.llm import (
 )
 from openhands.sdk.llm.auth.openai import create_subscription_llm_from_config
 from openhands.sdk.llm.call_context import LLMCallContext, llm_call_context_scope
-from openhands.sdk.llm.exceptions import LLMAuthenticationError
+from openhands.sdk.llm.exceptions import (
+    LLMAuthenticationError,
+    map_provider_exception,
+)
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.llm.llm_registry import LLMRegistry
 from openhands.sdk.logger import get_logger
@@ -217,6 +220,24 @@ def _agent_already_surfaced_error(events: Sequence[Event], since: int = 0) -> bo
     """
     latest = _latest_conversation_error(events, since)
     return latest is not None and latest.source == "agent"
+
+
+_AUTH_ERROR_EVENT_DETAIL = "Your LLM API key appears to be invalid or has expired."
+
+
+def _normalize_run_error(exc: Exception) -> tuple[Exception, str, str]:
+    """Normalize unmapped provider errors before emitting a ConversationErrorEvent.
+
+    Translates raw provider/LiteLLM exceptions that reached the conversation
+    loop directly (for example from a custom or test LLM) into SDK exceptions
+    while preserving the original exception on ``__cause__``.
+    """
+    mapped = map_provider_exception(exc)
+    if mapped is not exc:
+        mapped.__cause__ = exc
+    if isinstance(mapped, LLMAuthenticationError):
+        return mapped, "LLMAuthenticationError", _AUTH_ERROR_EVENT_DETAIL
+    return mapped, mapped.__class__.__name__, str(mapped)
 
 
 def _latest_conversation_error(
@@ -3220,9 +3241,7 @@ class LocalConversation(BaseConversation):
                     ConversationErrorEvent(
                         source="environment",
                         code="LLMAuthenticationError",
-                        detail=(
-                            "Your LLM API key appears to be invalid or has expired."
-                        ),
+                        detail=_AUTH_ERROR_EVENT_DETAIL,
                     )
                 )
             raise ConversationRunError(
@@ -3234,10 +3253,11 @@ class LocalConversation(BaseConversation):
                 ),
             ) from e
         except Exception as e:
+            effective_exc, error_code, error_detail = _normalize_run_error(e)
             with _recording_run_error(), self._state:
                 self._state.transition(
                     ConversationExecutionStatus.ERROR,
-                    f"run failed with {type(e).__name__}",
+                    f"run failed with {type(effective_exc).__name__}",
                 )
 
                 # Add an error event — unless the agent already surfaced a typed,
@@ -3249,20 +3269,20 @@ class LocalConversation(BaseConversation):
                     self._on_event(
                         ConversationErrorEvent(
                             source="environment",
-                            code=e.__class__.__name__,
-                            detail=str(e),
+                            code=error_code,
+                            detail=error_detail,
                         )
                     )
 
             # Re-raise with conversation id and persistence dir for better UX
             raise ConversationRunError(
                 self._state.id,
-                e,
+                effective_exc,
                 persistence_dir=self._state.persistence_dir,
                 conversation_error=_latest_conversation_error(
                     self._state.events, _run_start_event_count
                 ),
-            ) from e
+            ) from effective_exc
         finally:
             self._cancel_token = None
             self._drain_inbox()
@@ -3805,9 +3825,7 @@ class LocalConversation(BaseConversation):
                     ConversationErrorEvent(
                         source="environment",
                         code="LLMAuthenticationError",
-                        detail=(
-                            "Your LLM API key appears to be invalid or has expired."
-                        ),
+                        detail=_AUTH_ERROR_EVENT_DETAIL,
                     )
                 )
             raise ConversationRunError(
@@ -3819,6 +3837,7 @@ class LocalConversation(BaseConversation):
                 ),
             ) from e
         except Exception as e:
+            effective_exc, error_code, error_detail = _normalize_run_error(e)
             with _recording_run_error(), self._state:
                 updated_agent_state = dict(self._state.agent_state)
                 updated_agent_state.pop(ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID, None)
@@ -3826,7 +3845,7 @@ class LocalConversation(BaseConversation):
                 self._state.agent_state = updated_agent_state
                 self._state.transition(
                     ConversationExecutionStatus.ERROR,
-                    f"run failed with {type(e).__name__}",
+                    f"run failed with {type(effective_exc).__name__}",
                 )
                 # Skip the generic event if the agent already surfaced a typed,
                 # detailed one for this failure (see _agent_already_surfaced_error).
@@ -3836,18 +3855,18 @@ class LocalConversation(BaseConversation):
                     self._on_event(
                         ConversationErrorEvent(
                             source="environment",
-                            code=e.__class__.__name__,
-                            detail=str(e),
+                            code=error_code,
+                            detail=error_detail,
                         )
                     )
             raise ConversationRunError(
                 self._state.id,
-                e,
+                effective_exc,
                 persistence_dir=self._state.persistence_dir,
                 conversation_error=_latest_conversation_error(
                     self._state.events, _run_start_event_count
                 ),
-            ) from e
+            ) from effective_exc
         finally:
             self._drain_inbox()
             self._apply_pending_pause()

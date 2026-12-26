@@ -72,6 +72,7 @@ def classify_error(code: str, detail: str = "") -> ErrorClassification:
         return _failure(FailureKind.QUOTA, user_action="settings")
     if code in {
         "LLMBadRequestError",
+        "LLMNotFoundError",
         "ACPInitError",
         "ACPSpawnError",
         "ACPPromptError",
@@ -79,6 +80,8 @@ def classify_error(code: str, detail: str = "") -> ErrorClassification:
         "LibTmuxException",
     }:
         return _failure(FailureKind.CONFIG, user_action="settings")
+    if code == "LLMProviderError":
+        return _failure(FailureKind.UNKNOWN)
     # Context-window / conversation-history errors are recoverable via
     # condensation, so classify them as agent outcomes, not diagnostics.
     if code in {"LLMContextWindowExceedError", "LLMMalformedConversationHistoryError"}:
