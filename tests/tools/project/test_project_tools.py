@@ -214,7 +214,6 @@ def test_tools_say_so_when_projects_was_turned_off(tmp_path, executor_type, acti
     [
         ("finished", "idle"),
         ("idle", "idle"),
-        ("running", "working"),
     ],
 )
 def test_message_posts_to_member_conversation(tmp_path, status, attention):
@@ -244,7 +243,7 @@ def test_message_posts_to_member_conversation(tmp_path, status, attention):
 
 
 def test_message_timeout_says_not_to_resend(tmp_path):
-    conversation = _conversation("running", "working")
+    conversation = _conversation("idle", "idle")
     server = _Server([conversation], message_response=httpx.ReadTimeout("slow"))
     executor = MessageWorkerExecutor(
         _conv_state(tmp_path), timeout=1, transport=httpx.MockTransport(server)
@@ -277,6 +276,25 @@ def test_message_refuses_conversation_waiting_for_confirmation(tmp_path):
 
     assert observation.is_error
     assert "would approve that action" in observation.text
+    assert server.posts() == []
+
+
+def test_message_refuses_running_conversation(tmp_path):
+    """A running worker is refused before anything is sent."""
+    conversation = _conversation("running", "working")
+    server = _Server([conversation])
+    executor = MessageWorkerExecutor(
+        _conv_state(tmp_path), transport=httpx.MockTransport(server)
+    )
+
+    observation = executor(
+        MessageWorkerAction(
+            conversation_id=conversation["conversation_id"], message="Also add docs"
+        )
+    )
+
+    assert observation.is_error
+    assert "currently running" in observation.text
     assert server.posts() == []
 
 
