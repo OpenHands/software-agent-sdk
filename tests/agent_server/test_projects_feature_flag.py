@@ -106,3 +106,31 @@ async def test_no_wake_ups_while_off():
     )
     await subscriber.drain()
     assert told == []
+
+
+def test_client_writes_while_off_cannot_add_project_members(tmp_path):
+    switch = "/api/settings/experimental/projects"
+    with _app(tmp_path) as client:
+        assert client.patch(switch, json={"enabled": True}).status_code == 200
+        project = client.post("/api/projects", json={"name": "P"}).json()["id"]
+        board = f"/api/projects/{project}/conversations"
+        assert client.patch(switch, json={"enabled": False}).status_code == 200
+        start = {
+            "agent": {"llm": {"model": "gpt-4o", "usage_id": "test"}, "tools": []},
+            "workspace": {"working_dir": str(tmp_path)},
+        }
+        ordinary = {"project": uuid4().hex, "env": "dev"}
+        created = client.post("/api/conversations", json={**start, "tags": ordinary})
+        assert created.status_code == 201, created.text
+        url = f"/api/conversations/{created.json()['id']}"
+        tags = {"project": project, "resolved": "user", "prs": "owner/repo#1"}
+        for response in (
+            client.post("/api/conversations", json={**start, "tags": tags}),
+            client.post(f"{url}/fork", json={"tags": tags}),
+            client.patch(url, json={"tags": tags}),
+        ):
+            assert response.status_code == 422, response.text
+            assert "coordinator" in response.json()["detail"]
+        assert client.get(url).json()["tags"] == ordinary
+        assert client.patch(switch, json={"enabled": True}).status_code == 200
+        assert client.get(board).json()["conversations"] == []

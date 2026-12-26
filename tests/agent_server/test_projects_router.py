@@ -2029,28 +2029,21 @@ async def test_project_keys_naming_no_project_are_the_clients_own(
 
 @pytest.mark.projects_off
 @pytest.mark.asyncio
-async def test_with_projects_off_a_patch_sets_and_clears_the_project_keys(
-    service, stores, tmp_path
-):
+async def test_a_patch_while_off_preserves_server_tags(service, stores, tmp_path):
     project = ProjectItem(name="P")
     stores.projects.save(PersistedProjects(projects=[project]))
     tags = {
         "project": project.id.hex,
-        "turn": "asking",
-        "ask": "Mine",
-        "resolved": "user",
-        "resolvenote": "note",
+        "turn": "finished",
+        "resolved": "auto",
+        "resolvenote": "done",
+        "prs": "owner/repo#1",
     }
-    conversation = await _start(service, tmp_path)
-
+    member = await _start(service, tmp_path, tags=tags)
     await service.projects.update_conversation_from_client(
-        conversation, UpdateConversationRequest(tags=tags)
+        member, UpdateConversationRequest(tags={"ask": "new", "env": "prod"})
     )
-    assert await _tags(service, conversation) == tags
-    await service.projects.update_conversation_from_client(
-        conversation, UpdateConversationRequest(tags={})
-    )
-    assert await _tags(service, conversation) == {}
+    assert await _tags(service, member) == {**tags, "env": "prod"}
 
 
 @pytest.mark.asyncio
