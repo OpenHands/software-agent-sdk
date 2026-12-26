@@ -26,7 +26,11 @@ from openhands.sdk.llm import (
     TextContent,
 )
 from openhands.sdk.tool import Action, Observation
-from openhands.sdk.tool.builtins import FinishTool, ThinkTool
+from openhands.sdk.tool.builtins import (
+    FinishTool,
+    InvokeSkillAction,
+    ThinkTool,
+)
 
 
 class EventSerializationMockEvent(Event):
@@ -144,6 +148,37 @@ def test_action_event_serialization() -> None:
     assert deserialized.tool_call == event.tool_call
     assert deserialized.llm_response_id == event.llm_response_id
     # Action is deserialized as Action, so we can't check exact equality
+
+
+@pytest.mark.parametrize("legacy_payload", [False, True])
+def test_invoke_skill_action_event_round_trip_keeps_legacy_default(
+    legacy_payload: bool,
+) -> None:
+    action = InvokeSkillAction(name="review", commands=["echo reviewed"])
+    event = ActionEvent(
+        thought=[TextContent(text="Invoke the review skill.")],
+        action=action,
+        tool_name="invoke_skill",
+        tool_call_id="call_review",
+        tool_call=MessageToolCall(
+            id="call_review",
+            name="invoke_skill",
+            arguments=json.dumps({"name": "review", "commands": action.commands}),
+            origin="completion",
+        ),
+        llm_response_id="response_review",
+    )
+    payload = json.loads(event.model_dump_json())
+    if legacy_payload:
+        payload["action"].pop("commands")
+        payload["tool_call"]["arguments"] = json.dumps({"name": "review"})
+
+    restored = Event.model_validate_json(json.dumps(payload))
+
+    assert isinstance(restored, ActionEvent)
+    assert isinstance(restored.action, InvokeSkillAction)
+    assert restored.action.name == "review"
+    assert restored.action.commands == ([] if legacy_payload else ["echo reviewed"])
 
 
 def test_observation_event_serialization() -> None:

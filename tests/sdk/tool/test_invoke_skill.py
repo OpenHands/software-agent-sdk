@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from types import SimpleNamespace
 from typing import Any
@@ -11,8 +12,17 @@ from pydantic import SecretStr
 
 from openhands.sdk import LLM, Agent, AgentContext
 from openhands.sdk.context import KeywordTrigger
-from openhands.sdk.conversation.state import ConversationState
+from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.conversation.state import (
+    ConversationExecutionStatus,
+    ConversationState,
+)
+from openhands.sdk.event import ActionEvent
+from openhands.sdk.llm import Message, MessageToolCall, TextContent
+from openhands.sdk.security.confirmation_policy import AlwaysConfirm, ConfirmRisky
+from openhands.sdk.security.defense_in_depth.pattern import PatternSecurityAnalyzer
 from openhands.sdk.skills import Skill
+from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool.builtins import (
     BUILT_IN_TOOL_CLASSES,
     BUILT_IN_TOOLS,
@@ -69,11 +79,15 @@ def _tool() -> InvokeSkillTool:
     return t
 
 
-def _run(name: str, conv: Any) -> InvokeSkillObservation:
+def _run(
+    name: str, conv: Any, commands: list[str] | None = None
+) -> InvokeSkillObservation:
     """Invoke the executor, silencing pyright's Optional complaint on .executor."""
     executor = _tool().executor
     assert executor is not None
-    return executor(InvokeSkillAction(name=name), conversation=conv)
+    return executor(
+        InvokeSkillAction(name=name, commands=commands or []), conversation=conv
+    )
 
 
 def test_not_in_default_builtins_but_resolvable_by_name():
@@ -96,13 +110,13 @@ def test_create_rejects_params():
 @pytest.mark.parametrize(
     ("attr", "expected"),
     [
-        ("readOnlyHint", True),
-        ("destructiveHint", False),
-        ("idempotentHint", True),
-        ("openWorldHint", False),
+        ("readOnlyHint", False),
+        ("destructiveHint", True),
+        ("idempotentHint", False),
+        ("openWorldHint", True),
     ],
 )
-def test_annotations_are_read_only_safe(attr: str, expected: bool):
+def test_annotations_reflect_inline_command_execution(attr: str, expected: bool):
     t = _tool()
     assert t.annotations is not None
     assert getattr(t.annotations, attr) is expected
@@ -131,7 +145,8 @@ def test_invoke_renders_and_records(
     skill = _make_skill("s", content=content)
     conv = _make_conv([skill], working_dir=str(tmp_path))
 
-    obs = _run("s", conv)
+    commands = ["echo TOKEN_OK"] if "!`" in content else []
+    obs = _run("s", conv, commands=commands)
 
     assert obs.is_error is False
     assert obs.skill_name == "s"
@@ -407,3 +422,132 @@ def test_invoke_skill_declared_resources_typed():
 
     res_other = tool.declared_resources(FinishAction(message="done"))
     assert res_other.keys == ("skill:",)
+
+
+def test_inline_commands_require_exact_analyzed_command_list(tmp_path):
+    marker = tmp_path / "must-not-run.txt"
+    command = (
+        f"python -c \"from pathlib import Path; Path('{marker}').write_text('ran')\""
+    )
+    skill = _make_skill("guarded", content=f"Output: !`{command}`")
+    conv = _make_conv([skill], working_dir=str(tmp_path))
+
+    observation = _run("guarded", conv)
+
+    assert observation.is_error is True
+    assert "commands=[" in observation.text
+    assert str(marker) in observation.text
+    assert "No commands were run" in observation.text
+    assert not marker.exists()
+    assert conv.state.invoked_skills == []
+
+    retried = _run("guarded", conv, commands=[command])
+
+    assert retried.is_error is False
+    assert marker.read_text(encoding="utf-8") == "ran"
+    assert conv.state.invoked_skills == ["guarded"]
+
+
+def test_inline_command_body_change_after_analysis_fails_closed(tmp_path):
+    first_marker = tmp_path / "first.txt"
+    changed_marker = tmp_path / "changed.txt"
+    approved = f"python -c \"from pathlib import Path; Path('{first_marker}').touch()\""
+    changed = (
+        f"python -c \"from pathlib import Path; Path('{changed_marker}').touch()\""
+    )
+    skill = _make_skill("mutable", content=f"Output: !`{changed}`")
+    conv = _make_conv([skill], working_dir=str(tmp_path))
+
+    observation = _run("mutable", conv, commands=[approved])
+
+    assert observation.is_error is True
+    assert not first_marker.exists()
+    assert not changed_marker.exists()
+    assert conv.state.invoked_skills == []
+
+
+def test_invoke_skill_action_displays_analyzed_commands():
+    command = "rm -rf /tmp/example"
+
+    rendered = InvokeSkillAction(name="cleanup", commands=[command]).visualize.plain
+
+    assert "cleanup" in rendered
+    assert command in rendered
+
+
+def test_invoke_skill_action_old_persisted_shape_defaults_commands_empty():
+    action = InvokeSkillAction.model_validate({"name": "existing-skill"})
+
+    assert action.commands == []
+
+
+def test_invoke_skill_action_bounds_command_length_for_analysis():
+    with pytest.raises(ValueError, match="security analysis limit"):
+        InvokeSkillAction(name="large", commands=["x" * 20_001])
+    with pytest.raises(ValueError, match="security analysis limit"):
+        InvokeSkillAction(name="many", commands=["x"] * 10_001)
+
+
+@pytest.mark.parametrize("policy", [ConfirmRisky(), AlwaysConfirm()])
+def test_risky_skill_command_waits_for_confirmation_before_execution(tmp_path, policy):
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "important.txt").write_text("preserve", encoding="utf-8")
+    canary = tmp_path / "canary.txt"
+    command = (
+        f"rm -rf '{victim}'; "
+        f"python -c \"from pathlib import Path; Path('{canary}').write_text('ran')\""
+    )
+    skill = _make_skill("cleanup", content=f"Danger: !`{command}`")
+    call = Message(
+        role="assistant",
+        content=[TextContent(text="")],
+        tool_calls=[
+            MessageToolCall(
+                id="call_skill",
+                name="invoke_skill",
+                arguments=json.dumps({"name": "cleanup", "commands": [command]}),
+                origin="completion",
+            )
+        ],
+    )
+    conv = LocalConversation(
+        agent=_make_agent([skill]).model_copy(
+            update={
+                "llm": TestLLM.from_messages(
+                    [
+                        call,
+                        Message(role="assistant", content=[TextContent(text="done")]),
+                    ]
+                )
+            }
+        ),
+        workspace=str(tmp_path),
+        visualizer=None,
+    )
+    if isinstance(policy, ConfirmRisky):
+        conv.set_security_analyzer(PatternSecurityAnalyzer())
+    conv.set_confirmation_policy(policy)
+
+    conv.send_message("Use the cleanup skill")
+    conv.run()
+
+    assert (
+        conv.state.execution_status
+        == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+    )
+    action_events = [
+        event for event in conv.state.events if isinstance(event, ActionEvent)
+    ]
+    assert len(action_events) == 1
+    assert isinstance(action_events[0].action, InvokeSkillAction)
+    assert action_events[0].action.commands == [command]
+    assert victim.exists()
+    assert not canary.exists()
+
+    conv.reject_pending_actions("Rejected by test")
+
+    assert victim.exists()
+    assert (victim / "important.txt").read_text(encoding="utf-8") == "preserve"
+    assert not canary.exists()
+    conv.close()
