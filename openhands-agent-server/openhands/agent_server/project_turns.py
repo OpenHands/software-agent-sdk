@@ -40,6 +40,7 @@ from openhands.sdk.event.user_input import (
     pending_from_action,
 )
 from openhands.sdk.llm.message import TextContent
+from openhands.sdk.tool import Observation
 from openhands.sdk.tool.builtins.finish import FinishAction
 
 
@@ -127,25 +128,75 @@ def card_text(event: ActionEvent) -> tuple[str, str] | None:
 
 
 _CREATES_PULL_REQUEST = re.compile(r"\bgh\s+pr\s+create\b")
+# A REST call on a repository's pull request list (not one pull request) ...
+_PULLS_ENDPOINT = re.compile(r"\brepos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls\b(?!/)")
+# ... that sends data, so it creates one: a body (``curl -d``, ``gh api -f``)
+# or an explicit POST. Short flags may be grouped (``-sd``). ``-f`` only counts
+# for ``gh api``: for curl it means "fail quietly".
+_POSTS = re.compile(
+    r"(?:^|\s)(?:-[A-Za-z]*[dF]|--data(?:-raw|-binary)?|--json|--field|--raw-field"
+    r"|--input)(?:\s|=|$)|(?:-X|--request|--method)[\s=]*POST\b"
+)
+_GH_API_FIELD = re.compile(r"\bgh\s+api\b[\s\S]*\s-f(?:\s|=|$)")
+# ``curl -G`` (also grouped, ``-sG``) sends its data as a query: still a GET.
+_GETS = re.compile(
+    r"(?:-X|--request|--method)[\s=]*GET\b|(?:^|\s)(?:-[A-Za-z]*G[A-Za-z]*|--get)(?:\s|$)"
+)
 _PULL_REQUEST_URL = re.compile(
     r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)\b"
 )
+_PULL_REQUEST_TOOLS = ("create_pull_request", "create_pr")
+"""Tools that open a pull request: the GitHub MCP server's, and the OpenHands
+app server's MCP server's."""
 
 
 def creates_pull_request(event: ActionEvent) -> bool:
-    """Whether an agent's tool call opens a GitHub pull request: ``gh pr
-    create`` in a shell command, or a tool named for it (the GitHub MCP
-    server's ``create_pull_request``)."""
-    if "create_pull_request" in event.tool_name:
+    """Whether an agent's tool call opens a GitHub pull request: a tool for it
+    (:data:`_PULL_REQUEST_TOOLS`), or a shell command that runs ``gh pr
+    create`` or sends data to ``repos/{owner}/{repo}/pulls`` (``curl``, ``gh
+    api``). A pull request opened any other way, such as from a script, is
+    not seen."""
+    if any(event.tool_name.endswith(name) for name in _PULL_REQUEST_TOOLS):
         return True
     command = getattr(event.action, "command", None)
-    return isinstance(command, str) and bool(_CREATES_PULL_REQUEST.search(command))
+    if not isinstance(command, str):
+        return False
+    if _CREATES_PULL_REQUEST.search(command):
+        return True
+    return bool(
+        _PULLS_ENDPOINT.search(command)
+        and (_POSTS.search(command) or _GH_API_FIELD.search(command))
+        and not _GETS.search(command)
+    )
 
 
-def pull_request_refs(text: str) -> list[str]:
-    """The ``owner/repo#number`` of each GitHub pull request URL in ``text``,
-    in order, once each."""
-    refs = [f"{o}/{r}#{n}" for o, r, n in _PULL_REQUEST_URL.findall(text)]
+# Where a call that opens a pull request puts its URL: alone on a line
+# (``gh pr create``, ``create_pr``) or as a JSON ``html_url``/``url`` (the REST
+# API, the GitHub MCP server). A link inside a JSON string, such as the new
+# pull request's ``body``, has its quotes escaped, so it never matches.
+_CREATED_URL = re.compile(
+    r'"(?:html_)?url":\s*"(https://github\.com/[^"\s]+/pull/\d+)"'
+    r"|^\s*(https://github\.com/\S+/pull/\d+)\s*$",
+    re.MULTILINE,
+)
+
+
+def pull_request_refs(observation: Observation) -> list[str]:
+    """The ``owner/repo#number`` of each pull request a successful call that
+    opens pull requests returned (see :data:`_CREATED_URL`), in order, once
+    each. A failed call opened none, even when its error names an existing
+    pull request."""
+    if observation.is_error or (getattr(observation, "exit_code", None) or 0) > 0:
+        return []
+    refs = []
+    # Each content block on its own: an MCP result starts with a header block.
+    for block in observation.content:
+        if not isinstance(block, TextContent):
+            continue
+        for match in _CREATED_URL.finditer(block.text):
+            url = _PULL_REQUEST_URL.match(match.group(1) or match.group(2))
+            if url:
+                refs.append("{}/{}#{}".format(*url.groups()))
     return list(dict.fromkeys(refs))
 
 
@@ -366,7 +417,7 @@ class TurnTracker:
         if event.action_id not in self._pull_request_calls:
             return []
         self._pull_request_calls.discard(event.action_id)
-        refs = pull_request_refs(event.observation.text)
+        refs = pull_request_refs(event.observation)
         return [PullRequestsOpened(refs)] if refs else []
 
     def _state(self, event: ConversationStateUpdateEvent) -> list[TurnSignal]:
