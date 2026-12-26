@@ -344,10 +344,8 @@ def _truncate_structured(value: list | dict) -> str:
 def validate_workflow_script(script: str) -> None:
     """Perform best-effort validation for generated workflow scripts.
 
-    Note: The private-attribute guard checks the literal name ``wf``, so aliasing
-    (e.g. ``x = wf; x._attr``) can bypass the check. The attributes accessible
-    through ``WorkflowContext`` do not expose dangerous capabilities, so this is
-    a documentation gap rather than a security gap.
+    Private attributes are rejected on any attribute chain so aliases of ``wf``
+    cannot reach internal workflow context state.
     """
     if len(script) > _MAX_SCRIPT_CHARS:
         raise WorkflowScriptError(
@@ -389,10 +387,9 @@ def validate_workflow_script(script: str) -> None:
             raise WorkflowScriptError(
                 "Workflow scripts may not access dunder attributes"
             )
-        if (
-            isinstance(node, ast.Attribute)
-            and _attribute_root_name(node) == "wf"
-            and (node.attr.startswith("_") or node.attr == "close")
+        if isinstance(node, ast.Attribute) and (
+            node.attr.startswith("_")
+            or (_attribute_root_name(node) == "wf" and node.attr == "close")
         ):
             raise WorkflowScriptError(
                 "Workflow scripts may not access private wf attributes"
