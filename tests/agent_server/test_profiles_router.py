@@ -2156,6 +2156,40 @@ def test_validate_profile_empty_completion_does_not_block(client):
     assert len(calls) == 1
 
 
+def test_validate_profile_reasoning_only_completion_does_not_block(client):
+    """A reasoning-only HTTP-200 completion is transient like an empty one."""
+    from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelResponse
+
+    calls: list[dict[str, Any]] = []
+
+    async def fake_litellm_acompletion(*args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        message = LiteLLMMessage(role="assistant", content="")
+        message.reasoning_content = "thinking..."  # type: ignore[attr-defined]
+        return ModelResponse(
+            id="reasoning-only",
+            model="gpt-4o",
+            choices=[Choices(index=0, finish_reason="stop", message=message)],
+        )
+
+    with (
+        patch("openhands.sdk.llm.llm.LLM.uses_responses_api", return_value=False),
+        patch(
+            "openhands.sdk.llm.llm.litellm_acompletion", new=fake_litellm_acompletion
+        ),
+    ):
+        response = client.post(
+            "/api/profiles/reasoning-only/validate",
+            json={"llm": {"model": "openai/gpt-4o", "api_key": "sk-test"}},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["valid"] is True
+    assert body["error"] is None
+    assert len(calls) == 1
+
+
 def test_validate_profile_does_not_retry_unreachable_endpoint(client):
     """Pre-flight answers after one attempt, whatever the profile's retry policy.
 
