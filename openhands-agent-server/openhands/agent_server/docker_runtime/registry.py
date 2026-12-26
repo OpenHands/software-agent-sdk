@@ -137,6 +137,7 @@ class DockerConversationRegistry(ConversationRegistry):
         self.provisioning = RuntimeProvisioningStore(config)
         self._containers: dict[UUID, ConversationContainer] = {}
         self._starts: dict[UUID, asyncio.Task[ConversationContainer]] = {}
+        self._rootless_docker: bool | None = None
         self._deleting: set[UUID] = set()
         self._stopping: dict[UUID, asyncio.Event] = {}
         self._leases: dict[UUID, int] = {}
@@ -643,6 +644,50 @@ class DockerConversationRegistry(ConversationRegistry):
             return {}
         return dict(settings.experimental_features) if settings else {}
 
+    def _is_rootless_docker(self, env: dict[str, str]) -> bool:
+        """Detect whether the connected Docker daemon is rootless."""
+        mode = env.get("OH_DOCKER_ROOTLESS_MODE", "auto").lower()
+
+        if mode == "true":
+            return True
+        if mode == "false":
+            return False
+        if mode != "auto":
+            raise ValueError(
+                "OH_DOCKER_ROOTLESS_MODE must be "
+                "'auto', 'true', or 'false'"
+            )
+
+        result = subprocess.run(
+            [
+                "docker",
+                "info",
+                "--format",
+                "{{json .SecurityOptions}}",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        if result.returncode != 0:
+            logger.warning(
+                "Could not determine Docker daemon mode: %s", 
+                result.stderr.strip()
+            )
+            return False
+
+        try:
+            security_options = json.loads(result.stdout)
+        except (json.JSONDecodeError, TypeError):
+            logger.warning(
+                "Could not determine whether Docker is rootless. "
+                "Falling back to standard container user."
+            )
+            return False
+        return any("rootless" in option.lower() for option in security_options)
+        
     def _build_container(self, conversation_id: UUID) -> ConversationContainer:
         identity = self.provisioning.load(conversation_id)
         options = identity.container or ConversationContainerOptions()
@@ -663,6 +708,13 @@ class DockerConversationRegistry(ConversationRegistry):
             directory.mkdir(parents=True, mode=0o700, exist_ok=True)
 
         env = sanitized_env()
+        if self._rootless_docker is None:
+            self._rootless_docker = self._is_rootless_docker(env)
+        container_user = (
+            "0:0"
+            if self._rootless_docker
+            else f"{os.getuid()}:{os.getgid()}"
+        )
         env.update(
             {
                 "HOME": _PERSISTENCE_DIR,
@@ -756,7 +808,7 @@ class DockerConversationRegistry(ConversationRegistry):
             "-d",
             "--rm",
             "--user",
-            f"{os.getuid()}:{os.getgid()}",
+            container_user,
             "--cap-drop",
             "ALL",
             "--security-opt",
