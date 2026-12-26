@@ -12,6 +12,7 @@ from litellm.exceptions import (
 from .classifier import (
     is_content_policy_violation,
     is_context_window_exceeded,
+    is_html_error_body,
     looks_like_auth_error,
     looks_like_malformed_conversation_history_error,
 )
@@ -62,6 +63,11 @@ def map_provider_exception(exception: Exception) -> Exception:
     # bad requests so the agent can recover softly instead of hard-erroring.
     if is_content_policy_violation(exception):
         return LLMContentPolicyViolationError(str(exception))
+
+    # An HTML block/error page from a gateway or intermediary is an upstream
+    # provider failure, not a bad request from the caller.
+    if is_html_error_body(exception):
+        return LLMServiceUnavailableError(str(exception))
 
     # Generic client-side 4xx errors
     if isinstance(exception, BadRequestError):

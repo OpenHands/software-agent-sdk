@@ -183,6 +183,7 @@ ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
 ACP_SUPERSEDE_INFLIGHT_PROMPT = "acp_supersede_inflight_prompt"
 _RUNTIME_MCP_TIMEOUT_SECS = 30
 _INBOX_POLL_SECS = 0.05
+_MAX_ERROR_EVENT_DETAIL_CHARS = 2000
 
 ACP_STOP_HOOK_FEEDBACK_PREFIX = "[Stop hook feedback]"
 
@@ -217,6 +218,14 @@ def _agent_already_surfaced_error(events: Sequence[Event], since: int = 0) -> bo
     """
     latest = _latest_conversation_error(events, since)
     return latest is not None and latest.source == "agent"
+
+
+def _error_event_detail(error: BaseException) -> str:
+    """Raw error text for a ConversationErrorEvent, bounded to stay UI-safe."""
+    detail = str(error)
+    if len(detail) <= _MAX_ERROR_EVENT_DETAIL_CHARS:
+        return detail
+    return detail[:_MAX_ERROR_EVENT_DETAIL_CHARS] + " ... [truncated]"
 
 
 def _latest_conversation_error(
@@ -3250,7 +3259,7 @@ class LocalConversation(BaseConversation):
                         ConversationErrorEvent(
                             source="environment",
                             code=e.__class__.__name__,
-                            detail=str(e),
+                            detail=_error_event_detail(e),
                         )
                     )
 
@@ -3837,7 +3846,7 @@ class LocalConversation(BaseConversation):
                         ConversationErrorEvent(
                             source="environment",
                             code=e.__class__.__name__,
-                            detail=str(e),
+                            detail=_error_event_detail(e),
                         )
                     )
             raise ConversationRunError(
