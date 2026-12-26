@@ -1087,6 +1087,19 @@ class RemoteConversation(BaseConversation):
                 request.observability_metadata
             ),
         }
+        workspace_tags = workspace.default_conversation_tags or {}
+        automation_tags = {
+            key: workspace_tags[key]
+            for key in (
+                "automationtrigger",
+                "automationid",
+                "automationname",
+                "automationrunid",
+            )
+            if key in workspace_tags
+        }
+        if automation_tags:
+            updates["tags"] = {**automation_tags, **request.tags}
         default_span_name = default_observability_span_name_from_env()
         if default_span_name and request.observability_span_name == "conversation":
             updates["observability_span_name"] = default_span_name

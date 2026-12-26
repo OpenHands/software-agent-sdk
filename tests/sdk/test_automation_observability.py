@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from openhands.sdk.automation import (
     automation_conversation_kwargs,
     automation_conversation_tags,
@@ -54,6 +56,40 @@ def test_automation_conversation_tags_from_metadata(monkeypatch):
         "automationname": "Trace me",
         "automationrunid": "run-1",
     }
+
+
+def test_automation_name_tag_is_bounded_without_truncating_observability(monkeypatch):
+    name = "é🐙" * 250
+    monkeypatch.setenv(
+        "OPENHANDS_OBSERVABILITY_METADATA", json.dumps({"automation.name": name})
+    )
+
+    assert automation_conversation_tags()["automationname"] == name[:256]
+    kwargs = automation_conversation_kwargs(
+        conversation_tags={"automationname": "label from caller"}
+    )
+    assert kwargs.get("tags", {}).get("automationname") == "label from caller"
+    assert kwargs.get("observability_metadata") == {"automation.name": name}
+
+
+@pytest.mark.parametrize("run_id", [None, "run-2"])
+def test_automation_tags_from_run_environment(monkeypatch, run_id):
+    name = "é🐙" * 250
+    monkeypatch.setenv("OPENHANDS_OBSERVABILITY_METADATA", "invalid json")
+    monkeypatch.setenv("AUTOMATION_ID", "auto-2")
+    monkeypatch.setenv("AUTOMATION_NAME", name)
+
+    if run_id is None:
+        monkeypatch.delenv("AUTOMATION_RUN_ID", raising=False)
+        assert automation_conversation_tags() == {}
+    else:
+        monkeypatch.setenv("AUTOMATION_RUN_ID", run_id)
+        assert automation_conversation_tags() == {
+            "automationtrigger": "automation",
+            "automationid": "auto-2",
+            "automationname": name[:256],
+            "automationrunid": run_id,
+        }
 
 
 def test_automation_conversation_kwargs_include_product_and_observability_tags(
