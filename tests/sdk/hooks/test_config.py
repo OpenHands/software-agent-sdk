@@ -552,3 +552,35 @@ def test_hook_config_typed_events_and_merge():
 
     with pytest.raises(RuntimeError, match="Unhandled hook event type"):
         cfg1._get_matchers_for_event("unknown_event")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("hook", "matcher", "error"),
+    [
+        ({"command": "x", "onFailure": "block"}, "*", None),
+        ({"command": "x"}, "/[/", None),
+        ({"command": "x", "async": True, "onFailure": "block"}, "*", "async"),
+        ({"command": "x", "onFailure": "block"}, "/[/", "not a valid regex"),
+        ({"command": "x", "onFailure": "block"}, "term(inal", "not a valid regex"),
+    ],
+)
+def test_on_failure_config(hook, matcher, error, caplog):
+    data = {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [hook]}]}}
+    loaded = HookConfig.from_dict(data).pre_tool_use[0].hooks[0]
+
+    assert loaded.on_failure == hook.get("onFailure", "continue")
+    assert (error in caplog.text) if error else not caplog.text
+
+
+@pytest.mark.parametrize(
+    ("matcher", "on_failure", "warns"),
+    [("terminal", "block", True), ("terminal", "continue", False)]
+    + [(matcher, "block", False) for matcher in ("*", "")],
+)
+def test_blocking_prompt_hook_behind_a_matcher_warns(
+    matcher, on_failure, warns, caplog
+):
+    hook = {"command": "x", "onFailure": on_failure}
+    HookConfig.from_dict({"UserPromptSubmit": [{"matcher": matcher, "hooks": [hook]}]})
+
+    assert ("the hook never runs" in caplog.text) == warns
