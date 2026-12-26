@@ -145,10 +145,21 @@ class ListDirectoryExecutor(
                 agent_obs += f", truncated to {MAX_ENTRIES}"
             agent_obs += ")"
 
+            listed_entries = entries[:MAX_ENTRIES]
+            lines = [agent_obs]
+            if listed_entries:
+                lines.append("Path\tSize (bytes)\tModified")
+            for entry in listed_entries:
+                path = Path(entry.path).relative_to(resolved_path).as_posix()
+                if entry.is_directory:
+                    path += "/"
+                modified = entry.modified_time.isoformat(timespec="seconds")
+                lines.append(f"{path}\t{entry.size}\t{modified}")
+
             return ListDirectoryObservation.from_text(
-                text=agent_obs,
+                text="\n".join(lines),
                 dir_path=str(resolved_path),
-                entries=entries[:MAX_ENTRIES],
+                entries=listed_entries,
                 total_count=total_count,
                 is_truncated=is_truncated,
             )

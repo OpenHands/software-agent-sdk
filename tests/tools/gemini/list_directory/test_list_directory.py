@@ -4,13 +4,26 @@ import threading
 
 import pytest
 
+from openhands.sdk.event import ObservationEvent
+from openhands.sdk.llm import content_to_str
 from openhands.sdk.tool.tool import DeclaredResources
+from openhands.tools.gemini.list_directory import impl
 from openhands.tools.gemini.list_directory.definition import (
     ListDirectoryAction,
     ListDirectoryObservation,
     ListDirectoryTool,
 )
 from openhands.tools.gemini.list_directory.impl import ListDirectoryExecutor
+
+
+def _tool_message_text(observation: ListDirectoryObservation) -> str:
+    event = ObservationEvent(
+        observation=observation,
+        tool_name="list_directory",
+        tool_call_id="call-1",
+        action_id="action-1",
+    )
+    return "".join(content_to_str(event.to_llm_message().content))
 
 
 def test_list_directory_basic(tmp_path):
@@ -38,6 +51,11 @@ def test_list_directory_basic(tmp_path):
     subdir_entry = next(e for e in obs.entries if e.name == "subdir")
     assert subdir_entry.is_directory
 
+    text = _tool_message_text(obs)
+    assert "file1.txt" in text
+    assert "file2.py" in text
+    assert "subdir/" in text
+
 
 def test_list_directory_empty(tmp_path):
     """Test listing empty directory."""
@@ -61,6 +79,8 @@ def test_list_directory_recursive(tmp_path):
     (tmp_path / "subdir1" / "file2.txt").write_text("content")
     (tmp_path / "subdir1" / "subdir2").mkdir()
     (tmp_path / "subdir1" / "subdir2" / "file3.txt").write_text("content")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "file2.txt").touch()
 
     executor = ListDirectoryExecutor(workspace_root=str(tmp_path))
     action = ListDirectoryAction(dir_path=".", recursive=True)
@@ -79,6 +99,28 @@ def test_list_directory_recursive(tmp_path):
     assert "subdir2" in names
     # file3.txt is at level 3, which is beyond our 2-level limit
     assert "file3.txt" not in names
+
+    text = _tool_message_text(obs)
+    assert "subdir1/file2.txt" in text
+    assert "other/file2.txt" in text
+    assert "subdir1/subdir2/" in text
+    assert "file3.txt" not in text
+
+
+def test_recursive_tool_message_respects_entry_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(impl, "MAX_ENTRIES", 2)
+    for name in ("alpha.txt", "beta.txt", "gamma.txt"):
+        (tmp_path / name).touch()
+
+    executor = ListDirectoryExecutor(workspace_root=str(tmp_path))
+    obs = executor(ListDirectoryAction(recursive=True))
+
+    assert obs.is_truncated
+    text = _tool_message_text(obs)
+    assert "alpha.txt" in text
+    assert "beta.txt" in text
+    assert "gamma.txt" not in text
+    assert "truncated" in text.lower()
 
 
 def test_list_directory_not_found(tmp_path):
@@ -122,6 +164,8 @@ def test_list_directory_file_metadata(tmp_path):
     assert not entry.is_directory
     assert entry.size == 11
     assert entry.modified_time is not None
+    modified = entry.modified_time.isoformat(timespec="seconds")
+    assert f"test.txt\t11\t{modified}" in _tool_message_text(obs)
 
 
 def test_list_directory_absolute_path(tmp_path):
