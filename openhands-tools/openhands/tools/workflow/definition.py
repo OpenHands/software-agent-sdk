@@ -86,6 +86,12 @@ Available `wf` methods:
   the previous result. Stages may be sync or async. A stage that raises drops that
   item to `None`. Prefer this over chained `map_agents` calls when per-item stages
   are independent, since `map_agents` fully drains each stage before the next.
+- `wf.plan_replay(previous, current, completed, invalidate=[])` — compare two maps
+  of step IDs to JSON objects with optional `depends_on` lists. Include every
+  input in the step spec. Pass completed IDs only for available successful
+  results. Explicitly invalidate steps whose external inputs changed. Returns
+  `reuse`, `rerun` (dependency order), and `removed` ID lists without launching
+  agents. Only replay work that is safe to repeat.
 - `wf.flatten(values)` — flatten one level of nesting (not recursive)
 
 `subagent_type` must be a sub-agent type registered in the parent application.

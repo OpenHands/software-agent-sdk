@@ -507,3 +507,65 @@ def test_format_value_long_string_char_truncated() -> None:
     out = _format_value("q" * (_MAX_REDUCE_INPUT_CHARS + 100))
     assert out.endswith("[truncated workflow intermediate results]")
     assert len(out) <= _MAX_REDUCE_INPUT_CHARS + 60
+
+
+def test_plan_replay_only_runs_changed_branch_and_join() -> None:
+    manager = _FakeTaskManager()
+    script = """
+async def main(wf):
+    old = {
+        "review": {"depends_on": ["edit", "docs"]},
+        "locate": {"prompt": "Find the parser"},
+        "edit": {"depends_on": ["locate"], "prompt": "Change API"},
+        "docs": {"depends_on": ["locate"]},
+        "obsolete": {},
+    }
+    current = {
+        "review": old["review"], "locate": old["locate"], "docs": old["docs"],
+        "edit": {"depends_on": ["locate"], "prompt": "Keep API"},
+    }
+    saved = {
+        "locate": "parse.py", "edit": "old patch",
+        "docs": "guide", "review": "old review",
+    }
+    plan = wf.plan_replay(old, current, list(saved))
+    outputs = {name: saved[name] for name in plan["reuse"]}
+    for name in plan["rerun"]:
+        step = current[name]
+        inputs = [outputs[parent] for parent in step["depends_on"]]
+        prompt = step.get("prompt", name) + " " + " ".join(inputs)
+        outputs[name] = await wf.run_agent(prompt)
+    return plan
+"""
+    result = execute_workflow_script(script, _context(manager))
+    assert result == {
+        "reuse": ["locate", "docs"],
+        "rerun": ["edit", "review"],
+        "removed": ["obsolete"],
+    }
+    assert manager.prompts == [
+        "general-purpose: Keep API parse.py",
+        "general-purpose: review result:Keep API parse.py guide",
+    ]
+
+
+def test_plan_replay_propagates_missing_and_invalidated_results() -> None:
+    plan = {"a": {}, "b": {"depends_on": ["a"]}, "c": {"depends_on": ["b"]}}
+    replay = WorkflowContext.plan_replay
+    assert replay(plan, plan, ["a", "b", "c"])["rerun"] == []
+    assert replay(plan, plan, ["b", "c"])["rerun"] == ["a", "b", "c"]
+    assert replay(plan, plan, list(plan), invalidate=["b"])["rerun"] == ["b", "c"]
+    assert replay({}, plan, [])["rerun"] == ["a", "b", "c"]
+    assert replay(plan, {}, [])["removed"] == ["a", "b", "c"]
+
+
+def test_plan_replay_checks_input_values_and_dependency_edits() -> None:
+    old = {"a": {"value": True}, "b": {"depends_on": ["a"]}}
+    new = {"a": {"value": 1}, "b": {"depends_on": []}}
+    assert WorkflowContext.plan_replay(old, new, ["a", "b"])["rerun"] == ["a", "b"]
+
+
+@pytest.mark.parametrize("deps", [["a"], ["missing"], "a"])
+def test_plan_replay_rejects_invalid_dependencies(deps: object) -> None:
+    with pytest.raises(ValueError):
+        WorkflowContext.plan_replay({}, {"a": {"depends_on": deps}}, [])

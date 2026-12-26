@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json as jsonlib
 from collections.abc import Callable, Sequence
+from graphlib import TopologicalSorter
 from typing import TYPE_CHECKING, Any, Protocol
 
 from openhands.sdk.logger import get_logger
@@ -242,6 +243,69 @@ class WorkflowContext:
             subagent_type=subagent_type,
             description=description,
         )
+
+    @staticmethod
+    def plan_replay(
+        previous: dict[str, dict[str, Any]],
+        current: dict[str, dict[str, Any]],
+        completed: Sequence[str],
+        *,
+        invalidate: Sequence[str] = (),
+    ) -> dict[str, list[str]]:
+        """Choose which steps to rerun after revising a workflow.
+
+        A step is a JSON object with optional "depends_on" step IDs. Include
+        the prompt, worker type and any other inputs affecting the result.
+        Only pass completed IDs for successful results still available to
+        this workflow. Invalidate changed external inputs explicitly.
+
+        This does not launch agents or persist outputs. The caller decides
+        whether repeating a step is safe and how to supply its inputs.
+        """
+
+        def index(
+            plan: dict[str, dict[str, Any]],
+        ) -> tuple[dict[str, list[str]], dict[str, str]]:
+            edges: dict[str, list[str]] = {}
+            specs: dict[str, str] = {}
+            for name, spec in plan.items():
+                if not isinstance(name, str) or not name or not isinstance(spec, dict):
+                    raise ValueError("Expected named workflow steps")
+                deps = spec.get("depends_on", [])
+                if not isinstance(deps, list) or not all(
+                    isinstance(d, str) and d in plan for d in deps
+                ):
+                    raise ValueError(f"Invalid dependencies for {name}")
+                edges[name] = deps
+                specs[name] = jsonlib.dumps(spec, sort_keys=True, allow_nan=False)
+            return edges, specs
+
+        if isinstance(completed, str) or isinstance(invalidate, str):
+            raise ValueError("Expected sequences of step IDs, not a single string")
+        available = set(completed)
+        invalid = set(invalidate)
+        if not available.issubset(previous) or not invalid.issubset(current):
+            raise ValueError("Unknown completed or invalidated step")
+        _, old = index(previous)
+        edges, new = index(current)
+        rerun: list[str] = []
+        reuse: list[str] = []
+        for name in TopologicalSorter(edges).static_order():
+            if (
+                name not in available
+                or name in invalid
+                or old[name] != new[name]
+                or any(dep in invalid for dep in edges[name])
+            ):
+                invalid.add(name)
+                rerun.append(name)
+            else:
+                reuse.append(name)
+        return {
+            "reuse": reuse,
+            "rerun": rerun,
+            "removed": sorted(previous.keys() - current.keys()),
+        }
 
     def flatten(self, values: list[Any]) -> list[Any]:
         """Flatten one list level."""
