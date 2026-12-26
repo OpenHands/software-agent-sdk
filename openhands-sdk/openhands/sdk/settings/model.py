@@ -53,6 +53,7 @@ from openhands.sdk.mcp.config import (
     drop_mcp_servers_without_endpoint,
 )
 from openhands.sdk.plugin import PluginSource
+from openhands.sdk.subagent.capabilities import SubagentCapabilityLimits
 from openhands.sdk.subagent.schema import AgentDefinition
 from openhands.sdk.tool import Tool
 from openhands.sdk.tool.builtins import BUILT_IN_TOOLS, ClassifyAndSwitchLLMTool
@@ -1577,6 +1578,14 @@ class OpenHandsAgentSettings(AgentSettingsBase):
             ).model_dump()
         },
     )
+    mcp_server_refs: list[str] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Explicit MCP selection for delegation. None adds no restriction "
+            "to inherited servers; [] denies MCP servers."
+        ),
+    )
     enable_classify_and_switch_llm_tool: bool = Field(
         default=False,
         description=(
@@ -1766,7 +1775,19 @@ class OpenHandsAgentSettings(AgentSettingsBase):
             persona=self.persona,
             condenser=condenser,
             critic=self.build_critic(),
+            subagent_capability_limits=self.delegation_limits(tools),
             tool_concurrency_limit=self.tool_concurrency_limit,
+        )
+
+    def delegation_limits(
+        self, tools: Sequence[Tool]
+    ) -> SubagentCapabilityLimits | None:
+        """Bound the resolved tools only if the source explicitly selected tools."""
+        if self.tools is None and self.mcp_server_refs is None:
+            return None
+        return SubagentCapabilityLimits.from_selection(
+            tools=tools if self.tools is not None else None,
+            mcp_server_refs=self.mcp_server_refs,
         )
 
     def build_condenser(self, llm: LLM) -> CondenserBase | None:
