@@ -1216,6 +1216,12 @@ export type ActionEvent = {
    */
   critic_result?: CriticResult | null;
   /**
+   * Hook Confirmation Reason
+   *
+   * Why a PreToolUse hook requested confirmation for this action.
+   */
+  hook_confirmation_reason?: string | null;
+  /**
    * Id
    *
    * Unique event id (ULID/UUID)
@@ -7317,7 +7323,7 @@ export type HookConfig = {
   /**
    * Pre Tool Use
    *
-   * Hooks that run before tool execution
+   * Synchronous command hooks can return a JSON decision of allow, deny or ask. An ask requires an interactive caller to opt in to confirmation or the hook blocks the action. Async hooks cannot request confirmation.
    */
   pre_tool_use?: Array<HookMatcher>;
   /**
@@ -7426,6 +7432,10 @@ export type HookExecutionEvent = {
    */
   blocked?: boolean;
   /**
+   * Decision
+   */
+  decision?: 'allow' | 'deny' | 'ask' | null;
+  /**
    * Error
    *
    * Error message if hook execution failed
@@ -7483,7 +7493,7 @@ export type HookExecutionEvent = {
   /**
    * Reason
    *
-   * Reason provided by hook (for blocking)
+   * Reason for the hook decision
    */
   reason?: string | null;
   /**

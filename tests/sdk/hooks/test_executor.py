@@ -90,6 +90,23 @@ class TestHookExecutor:
 
         assert result.decision == HookDecision.ALLOW
 
+    @pytest.mark.parametrize(
+        "event_type", [HookEventType.PRE_TOOL_USE, HookEventType.STOP]
+    )
+    def test_ask_decision(self, executor, event_type):
+        hook = HookDefinition(
+            command=python_command(
+                """print('{"decision":"ask","reason":"Review this"}')"""
+            )
+        )
+        result = executor.execute(hook, HookEvent(event_type=event_type))
+        assert result.success and result.should_continue
+        assert result.reason == "Review this"
+        if event_type == HookEventType.PRE_TOOL_USE:
+            assert result.decision == HookDecision.ASK
+        else:
+            assert result.decision is None
+
     def test_execute_blocking_exit_code(self, executor, sample_event):
         """Test that exit code 2 blocks the operation."""
         hook = HookDefinition(command=python_command("import sys; sys.exit(2)"))

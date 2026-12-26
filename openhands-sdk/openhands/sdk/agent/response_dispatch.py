@@ -22,6 +22,7 @@ from openhands.sdk.llm import (
     ThinkingBlock,
 )
 from openhands.sdk.logger import get_logger
+from openhands.sdk.tool.builtins import FinishTool
 
 
 if TYPE_CHECKING:
@@ -158,6 +159,39 @@ class ResponseDispatchMixin:
             event: ActionEvent | MessageEvent,
         ) -> CriticResult | None: ...
 
+    @staticmethod
+    def _confirmation_batch(
+        state: ConversationState, actions: list[ActionEvent]
+    ) -> tuple[list[ActionEvent], set[str]]:
+        """Only calls through finish can request approval.
+
+        Drain hook requests for the full response. Keep the original actions
+        for _ActionBatch to record a result for each discarded call.
+        """
+        requested = state.take_hook_requests(actions)
+        for i, action in enumerate(actions):
+            if action.tool_name == FinishTool.name:
+                actions = actions[: i + 1]
+                requested.intersection_update(a.id for a in actions)
+                break
+        return actions, requested
+
+    @staticmethod
+    def _ready_actions(
+        actions: list[ActionEvent], requested: set[str]
+    ) -> list[ActionEvent]:
+        """Leave hook requests unmatched for the next run or rejection."""
+        if not requested:
+            return actions
+        # Do not run finish (or anything it would discard) ahead of a pending tool.
+        ready = []
+        for action in actions:
+            if action.tool_name == FinishTool.name:
+                break
+            if action.id not in requested:
+                ready.append(action)
+        return ready
+
     def _handle_tool_calls(
         self,
         message: Message,
@@ -200,11 +234,19 @@ class ResponseDispatchMixin:
                 continue
             action_events.append(action_event)
 
-        if self._requires_user_confirmation(state, action_events, on_event):
+        confirmable, requested = self._confirmation_batch(state, action_events)
+        if self._requires_user_confirmation(state, confirmable, on_event):
             return
 
-        if action_events:
-            self._execute_actions(conversation, action_events, on_event)
+        ready = self._ready_actions(action_events, requested)
+        if ready:
+            self._execute_actions(conversation, ready, on_event)
+        if requested:
+            state.transition(
+                ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
+                "PreToolUse hook requested confirmation",
+            )
+            return
 
         self._maybe_emit_vllm_tokens(llm_response, on_event)
 
@@ -255,13 +297,21 @@ class ResponseDispatchMixin:
                 continue
             action_events.append(action_event)
 
+        confirmable, requested = self._confirmation_batch(state, action_events)
         if await self._arequires_user_confirmation(
-            conversation, state, action_events, on_event
+            conversation, state, confirmable, on_event
         ):
             return
 
-        if action_events:
-            await self._aexecute_actions(conversation, action_events, on_event)
+        ready = self._ready_actions(action_events, requested)
+        if ready:
+            await self._aexecute_actions(conversation, ready, on_event)
+        if requested:
+            state.transition(
+                ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
+                "PreToolUse hook requested confirmation",
+            )
+            return
 
         self._maybe_emit_vllm_tokens(llm_response, on_event)
 
