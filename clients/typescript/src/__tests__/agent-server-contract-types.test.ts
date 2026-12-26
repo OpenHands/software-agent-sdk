@@ -295,6 +295,8 @@ describe('Agent Server generated contract aliases', () => {
         | 'sandbox'
         | 'sandbox_grouping_strategy'
         | 'sandbox_permission_level'
+        | 'secret_scope'
+        | 'mcp_server_scope'
       >
     >(true);
     assertType<
@@ -304,6 +306,8 @@ describe('Agent Server generated contract aliases', () => {
         | 'sandbox'
         | 'sandbox_grouping_strategy'
         | 'sandbox_permission_level'
+        | 'secret_scope'
+        | 'mcp_server_scope'
       >
     >(true);
     assertType<
@@ -347,6 +351,14 @@ describe('Agent Server generated contract aliases', () => {
     assertType<Equal<Pick<OpenHandsAgentProfile, 'sandbox_permission_level'>, ExpectedLevel>>(true);
     assertType<Equal<Pick<ACPAgentProfile, 'sandbox_permission_level'>, ExpectedLevel>>(true);
     assertType<Equal<Pick<AgentProfileSaveInput, 'sandbox_permission_level'>, ExpectedLevel>>(true);
+  });
+
+  it('keeps the secret and MCP server scopes typed, optional and nullable on profiles and save inputs', () => {
+    type ScopeKeys = 'secret_scope' | 'mcp_server_scope';
+    type ExpectedScopes = { secret_scope?: string | null; mcp_server_scope?: string | null };
+    assertType<Equal<Pick<OpenHandsAgentProfile, ScopeKeys>, ExpectedScopes>>(true);
+    assertType<Equal<Pick<ACPAgentProfile, ScopeKeys>, ExpectedScopes>>(true);
+    assertType<Equal<Pick<AgentProfileSaveInput, ScopeKeys>, ExpectedScopes>>(true);
   });
 
   it('preserves optional nullable ACP effort in profiles and save inputs', () => {

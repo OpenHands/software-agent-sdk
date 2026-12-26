@@ -68,6 +68,17 @@ interface AgentProfileBase {
    * `[]` = none; a non-null list = filter to the named integrations.
    */
   integration_refs?: string[] | null;
+  /**
+   * Which of the host's sets of secrets a `null` `secret_refs` stands for.
+   * The values are the host's own; `null` or absent = the host's default set.
+   */
+  secret_scope?: string | null;
+  /**
+   * Which of the host's sets of MCP servers a `null` `mcp_server_refs` stands
+   * for. The values are the host's own; `null` or absent = the host's default
+   * set.
+   */
+  mcp_server_scope?: string | null;
   /** `null` or absent leaves image selection to the host's defaults. */
   sandbox?: ProfileSandboxSettings | null;
   /**
