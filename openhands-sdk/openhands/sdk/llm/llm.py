@@ -153,7 +153,9 @@ from openhands.sdk.llm.chat_replay import (
 )
 from openhands.sdk.llm.exceptions import (
     LLMContextWindowTooSmallError,
+    LLMError,
     LLMNoResponseError,
+    LLMServiceUnavailableError,
     is_prompt_cache_too_small,
     looks_like_auth_error,
     map_provider_exception,
@@ -712,11 +714,14 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     fallback_strategy: FallbackStrategy | None = Field(
         default=None,
         description=(
-            "Optional fallback strategy for trying alternate LLMs on transient "
-            "failure. Construct with FallbackStrategy(fallback_llms=[...])."
-            "Excluded from serialization; must be reconfigured after load."
+            "Optional ordered fallback chain of LLM profile names for retryable "
+            "transient provider failures after per-call retries. Construct with "
+            "FallbackStrategy(fallback_llms=[...])."
         ),
-        exclude=True,
+        json_schema_extra=field_meta(
+            SettingProminence.MAJOR,
+            label="Fallback LLM profiles",
+        ),
     )
 
     # =========================================================================
@@ -1144,6 +1149,176 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         self._session = LLMSession(self)
         self._registry_session = None
 
+    def _pinned_fallback_target(
+        self, context: LLMCallContext
+    ) -> tuple[FallbackStrategy, str, int, LLM] | None:
+        strategy = self.fallback_strategy
+        if strategy is None or strategy.mode != "sticky_session":
+            return None
+        state = context.fallback_state
+        if state is None:
+            return None
+        profile = state.pinned_profile(self.usage_id)
+        if not profile:
+            return None
+        if profile not in strategy.fallback_llms:
+            state.clear(self.usage_id)
+            return None
+        fallback = strategy.fallback_for_profile(
+            profile,
+            cipher=context.cipher,
+            profile_store=context.profile_store,
+        )
+        if fallback is None:
+            state.clear(self.usage_id)
+            return None
+        index = strategy.fallback_llms.index(profile)
+        return strategy, profile, index, strategy.prepare_fallback(fallback, self)
+
+    def _call_pinned_fallback(
+        self,
+        fallback_call_fn: Callable[[LLM], LLMResponse],
+        call_context: LLMCallContext | None,
+    ) -> LLMResponse | None:
+        context = resolve_llm_call_context(call_context)
+        target = self._pinned_fallback_target(context)
+        if target is None:
+            return None
+        strategy, profile, index, fallback = target
+        logger.info(
+            "[Fallback Strategy] Using pinned fallback profile %s for this session",
+            profile,
+        )
+        try:
+            return fallback_call_fn(fallback)
+        except Exception as e:
+            mapped = map_provider_exception(e)
+            if mapped is not e:
+                mapped.__cause__ = e
+            effective_error = mapped if mapped is not e else e
+            if not strategy.should_fallback(effective_error):
+                if mapped is not e:
+                    raise mapped from e
+                raise
+            result = strategy.try_fallback(
+                primary_model=self.model,
+                primary_error=effective_error,
+                primary_metrics=self.session_for(context).metrics,
+                call_fn=fallback_call_fn,
+                primary=self,
+                cipher=context.cipher,
+                profile_store=context.profile_store,
+                on_event=context.event_callback,
+                session_state=context.fallback_state,
+                start_index=index + 1,
+            )
+            if result is not None:
+                return result
+            self._log_fallback_exhausted(e)
+            raise self._fallback_exhausted_error(e, mapped) from e
+
+    async def _acall_pinned_fallback(
+        self,
+        fallback_call_fn: Callable[[LLM], LLMResponse],
+        call_context: LLMCallContext | None,
+    ) -> LLMResponse | None:
+        context = resolve_llm_call_context(call_context)
+        target = self._pinned_fallback_target(context)
+        if target is None:
+            return None
+        strategy, profile, index, fallback = target
+        logger.info(
+            "[Fallback Strategy] Using pinned fallback profile %s for this session",
+            profile,
+        )
+        try:
+            return await asyncio.to_thread(fallback_call_fn, fallback)
+        except Exception as e:
+            mapped = map_provider_exception(e)
+            if mapped is not e:
+                mapped.__cause__ = e
+            effective_error = mapped if mapped is not e else e
+            if not strategy.should_fallback(effective_error):
+                if mapped is not e:
+                    raise mapped from e
+                raise
+            pending_events: list[Any] = []
+            try:
+                result = await asyncio.to_thread(
+                    strategy.try_fallback,
+                    self.model,
+                    effective_error,
+                    self.session_for(context).metrics,
+                    fallback_call_fn,
+                    primary=self,
+                    cipher=context.cipher,
+                    profile_store=context.profile_store,
+                    on_event=pending_events.append,
+                    session_state=context.fallback_state,
+                    start_index=index + 1,
+                )
+            except Exception:
+                self._emit_pending_fallback_events(
+                    context.event_callback, pending_events
+                )
+                raise
+            self._emit_pending_fallback_events(context.event_callback, pending_events)
+            if result is not None:
+                return result
+            self._log_fallback_exhausted(e)
+            raise self._fallback_exhausted_error(e, mapped) from e
+
+    def _fallback_exhausted_error(
+        self, original_error: Exception, mapped_error: Exception
+    ) -> Exception:
+        """Build a safe, clearly retryable error for a failed fallback chain."""
+        total = (
+            len(self.fallback_strategy.fallback_llms)
+            if self.fallback_strategy is not None
+            else 0
+        )
+        message = (
+            "Transient provider failure: retries and "
+            f"{total} configured fallback(s) were exhausted for primary model "
+            f"'{self.model}'; no fallback model succeeded "
+            f"(primary error type: {type(original_error).__name__})."
+        )
+        error_cls: type[Exception] = (
+            type(mapped_error)
+            if isinstance(mapped_error, LLMError)
+            else LLMServiceUnavailableError
+        )
+        try:
+            return error_cls(message)
+        except TypeError:
+            return LLMServiceUnavailableError(message)
+
+    @staticmethod
+    def _emit_pending_fallback_events(
+        callback: Callable[[Any], None] | None, events: list[Any]
+    ) -> None:
+        if callback is None:
+            return
+        for event in events:
+            try:
+                callback(event)
+            except Exception:
+                logger.warning("Failed to emit LLM fallback event", exc_info=True)
+
+    def _log_fallback_exhausted(self, original_error: Exception) -> None:
+        total = (
+            len(self.fallback_strategy.fallback_llms)
+            if self.fallback_strategy is not None
+            else 0
+        )
+        logger.error(
+            "[Fallback Strategy] Exhausted per-call retries and %d configured "
+            "fallback(s) for primary model %s (%s); raising terminal error",
+            total,
+            self.model,
+            type(original_error).__name__,
+        )
+
     def _handle_error(
         self,
         error: Exception,
@@ -1160,18 +1335,33 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         if session is None:
             session = self.session
         session.telemetry.on_error(error)
-        if self.fallback_strategy and self.fallback_strategy.should_fallback(error):
+        context = resolve_llm_call_context(call_context)
+        mapped = map_provider_exception(error)
+        if mapped is not error:
+            # Preserve the provider cause chain before eligibility checks so
+            # quota/auth classifiers can inspect the original error.
+            mapped.__cause__ = error
+        effective_error = mapped if mapped is not error else error
+        if (
+            self.fallback_strategy
+            and self.fallback_strategy.fallback_llms
+            and self.fallback_strategy.should_fallback(effective_error)
+        ):
             result = self.fallback_strategy.try_fallback(
                 primary_model=self.model,
-                primary_error=error,
+                primary_error=effective_error,
                 primary_metrics=session.metrics,
                 call_fn=fallback_call_fn,
                 primary=self,
-                cipher=resolve_llm_call_context(call_context).cipher,
+                cipher=context.cipher,
+                profile_store=context.profile_store,
+                on_event=context.event_callback,
+                session_state=context.fallback_state,
             )
             if result is not None:
                 return result
-        mapped = map_provider_exception(error)
+            self._log_fallback_exhausted(error)
+            raise self._fallback_exhausted_error(error, mapped) from error
         if mapped is not error:
             raise mapped from error
         raise
@@ -1193,19 +1383,42 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         if session is None:
             session = self.session
         session.telemetry.on_error(error)
-        if self.fallback_strategy and self.fallback_strategy.should_fallback(error):
-            result = await asyncio.to_thread(
-                self.fallback_strategy.try_fallback,
-                self.model,
-                error,
-                session.metrics,
-                fallback_call_fn,
-                primary=self,
-                cipher=resolve_llm_call_context(call_context).cipher,
-            )
+        context = resolve_llm_call_context(call_context)
+        mapped = map_provider_exception(error)
+        if mapped is not error:
+            # Preserve the provider cause chain before eligibility checks so
+            # quota/auth classifiers can inspect the original error.
+            mapped.__cause__ = error
+        effective_error = mapped if mapped is not error else error
+        if (
+            self.fallback_strategy
+            and self.fallback_strategy.fallback_llms
+            and self.fallback_strategy.should_fallback(effective_error)
+        ):
+            pending_events: list[Any] = []
+            try:
+                result = await asyncio.to_thread(
+                    self.fallback_strategy.try_fallback,
+                    self.model,
+                    effective_error,
+                    session.metrics,
+                    fallback_call_fn,
+                    primary=self,
+                    cipher=context.cipher,
+                    profile_store=context.profile_store,
+                    on_event=pending_events.append,
+                    session_state=context.fallback_state,
+                )
+            except Exception:
+                self._emit_pending_fallback_events(
+                    context.event_callback, pending_events
+                )
+                raise
+            self._emit_pending_fallback_events(context.event_callback, pending_events)
             if result is not None:
                 return result
-        mapped = map_provider_exception(error)
+            self._log_fallback_exhausted(error)
+            raise self._fallback_exhausted_error(error, mapped) from error
         if mapped is not error:
             raise mapped from error
         raise
@@ -2062,6 +2275,22 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             Summary field is always added to tool schemas for transparency and
             explainability of agent actions.
         """
+        _pinned_kwargs = kwargs.copy()
+        pinned = self._call_pinned_fallback(
+            lambda fb: fb.completion(
+                messages,
+                tools,
+                add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
+                on_token=on_token,
+                call_context=call_context,
+                **_pinned_kwargs,
+            ),
+            call_context,
+        )
+        if pinned is not None:
+            return pinned
+
         # Resolve provider-aware runtime metadata (e.g. OpenRouter route limits)
         # before the first completion so ``effective_max_input_tokens`` /
         # ``effective_max_output_tokens`` reflect the actual runtime route for
@@ -2204,6 +2433,23 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         Uses ``litellm.acompletion`` under the hood, freeing the event loop
         while waiting for the LLM provider response.
         """
+        _pinned_kwargs = kwargs.copy()
+        _pinned_token = cast("TokenCallbackType | None", on_token)
+        pinned = await self._acall_pinned_fallback(
+            lambda fb: fb.completion(
+                messages,
+                tools,
+                add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
+                on_token=_pinned_token,
+                call_context=call_context,
+                **_pinned_kwargs,
+            ),
+            call_context,
+        )
+        if pinned is not None:
+            return pinned
+
         # Resolve provider-aware runtime metadata (e.g. OpenRouter route limits)
         # before the first completion on the agent-server async path so
         # ``effective_max_input_tokens`` reflects the actual runtime route.
@@ -2367,6 +2613,24 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             Summary field is always added to tool schemas for transparency and
             explainability of agent actions.
         """
+        _pinned_kwargs = kwargs.copy()
+        pinned = self._call_pinned_fallback(
+            lambda fb: fb.responses(
+                messages,
+                tools,
+                include,
+                store,
+                add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
+                on_token=on_token,
+                call_context=call_context,
+                **_pinned_kwargs,
+            ),
+            call_context,
+        )
+        if pinned is not None:
+            return pinned
+
         # Resolve provider-aware runtime metadata before the first request so
         # ``effective_max_input_tokens`` / ``effective_max_output_tokens``
         # reflect the actual runtime route during subsequent context management.
@@ -2575,6 +2839,25 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         Uses ``litellm.aresponses`` under the hood, freeing the event loop
         while waiting for the LLM provider response.
         """
+        _pinned_kwargs = kwargs.copy()
+        _pinned_token = cast("TokenCallbackType | None", on_token)
+        pinned = await self._acall_pinned_fallback(
+            lambda fb: fb.responses(
+                messages,
+                tools,
+                include,
+                store,
+                add_security_risk_prediction=add_security_risk_prediction,
+                add_summary=add_summary,
+                on_token=_pinned_token,
+                call_context=call_context,
+                **_pinned_kwargs,
+            ),
+            call_context,
+        )
+        if pinned is not None:
+            return pinned
+
         # See :meth:`acompletion`: resolve provider-aware runtime metadata before
         # the first request so context management reads runtime (not model-level)
         # limits. No blocking network I/O in-process.

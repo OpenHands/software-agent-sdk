@@ -19,6 +19,7 @@ from openhands.sdk.event import (
     AgentErrorEvent,
     ConfirmationDecisionEvent,
     ConversationStateUpdateEvent,
+    LLMFallbackEvent,
     MessageEditEvent,
     MessageEvent,
     ObservationEvent,
@@ -270,6 +271,10 @@ EVENT_VISUALIZATION_CONFIG: dict[type[Event], EventVisualizationConfig] = {
         title="Conversation State Update",
         color=_SYSTEM_COLOR,
         skip=True,
+    ),
+    LLMFallbackEvent: EventVisualizationConfig(
+        title="LLM Fallback",
+        color=_SYSTEM_COLOR,
     ),
 }
 

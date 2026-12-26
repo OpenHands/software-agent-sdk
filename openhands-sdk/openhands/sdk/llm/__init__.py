@@ -25,7 +25,7 @@ from openhands.sdk.llm.decision import (
     Score,
     ScoreAnswer,
 )
-from openhands.sdk.llm.fallback_strategy import FallbackStrategy
+from openhands.sdk.llm.fallback_strategy import FallbackSessionState, FallbackStrategy
 from openhands.sdk.llm.llm import LLM, LLM_PROFILE_SCHEMA_VERSION
 from openhands.sdk.llm.llm_profile_store import (
     LLMProfileLoader,
@@ -97,6 +97,7 @@ __all__ = [
     "aclean_outward_text",
     "clean_outward_text",
     "FallbackStrategy",
+    "FallbackSessionState",
     "LLMResponse",
     "LLM",
     "LLMCallContext",

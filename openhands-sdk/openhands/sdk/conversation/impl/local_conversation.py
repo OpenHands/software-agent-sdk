@@ -8,6 +8,7 @@ import threading
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import replace
 from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
@@ -64,6 +65,7 @@ from openhands.sdk.event import (
     Event,
     EventID,
     InterruptEvent,
+    LLMFallbackEvent,
     MessageEvent,
     ObservationBaseEvent,
     ObservationEvent,
@@ -103,6 +105,7 @@ from openhands.sdk.llm import (
 from openhands.sdk.llm.auth.openai import create_subscription_llm_from_config
 from openhands.sdk.llm.call_context import LLMCallContext, llm_call_context_scope
 from openhands.sdk.llm.exceptions import LLMAuthenticationError
+from openhands.sdk.llm.fallback_strategy import FallbackSessionState
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.llm.llm_registry import LLMRegistry
 from openhands.sdk.logger import get_logger
@@ -722,8 +725,31 @@ class LocalConversation(BaseConversation):
 
         # Agent initialization is deferred to _ensure_agent_ready() for lazy loading
         # This ensures plugins are loaded before agent initialization
-        self._profile_store = LLMProfileStore(profile_store_dir, cipher=cipher)
+        effective_profile_store_dir = profile_store_dir
+        if (
+            effective_profile_store_dir is None
+            and _parent_llm_call_context is not None
+            and _parent_llm_call_context.profile_store is not None
+        ):
+            effective_profile_store_dir = (
+                _parent_llm_call_context.profile_store.base_dir
+            )
+        self._profile_store = LLMProfileStore(
+            effective_profile_store_dir, cipher=cipher
+        )
         self._cipher = cipher
+        self._fallback_state = FallbackSessionState(
+            pins=dict(self._state.fallback_pins)
+        )
+        # LLM calls in this conversation resolve configured fallback profiles
+        # from this conversation's store and record fallback observability in
+        # its event stream.
+        self._llm_call_context = replace(
+            self._llm_call_context,
+            profile_store=self._profile_store,
+            event_callback=self._on_llm_event_with_state_lock,
+            fallback_state=self._fallback_state,
+        )
 
         # Seed agent_context.secrets into the registry for every agent (regular
         # and ACP), covering callers that skip create_request() — canvas /
@@ -1191,6 +1217,7 @@ class LocalConversation(BaseConversation):
                 # Same cipher as the source, so the fork's base_state.json keeps
                 # secrets encrypted rather than redacted (#5465).
                 cipher=self._cipher,
+                profile_store_dir=self._profile_store.base_dir,
             )
 
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
@@ -2336,6 +2363,10 @@ class LocalConversation(BaseConversation):
             self.agent = self.agent.model_copy(update=update)
             self._register_agent_llms(self.agent)
             self._state.agent = self.agent
+            if getattr(self, "_fallback_state", None) is not None:
+                self._fallback_state.clear()
+            if self._state.fallback_pins:
+                self._state.fallback_pins = {}
             self.llm_registry.remove(ASK_AGENT_LLM_USAGE_ID)
 
     def _add_model_router_route_llm(
@@ -2894,6 +2925,22 @@ class LocalConversation(BaseConversation):
     def _on_event_with_state_lock(self, event: Event) -> None:
         """Emit an event while holding the conversation state lock."""
         with self._state:
+            self._on_event(event)
+
+    def _on_llm_event_with_state_lock(self, event: Event) -> None:
+        """Persist sticky fallback pins before emitting the fallback event."""
+        with self._state:
+            if (
+                isinstance(event, LLMFallbackEvent)
+                and event.pinned_for_session
+                and event.fallback_profile
+            ):
+                updated = {
+                    **self._state.fallback_pins,
+                    event.usage_id: event.fallback_profile,
+                }
+                if updated != self._state.fallback_pins:
+                    self._state.fallback_pins = updated
             self._on_event(event)
 
     @contextlib.asynccontextmanager

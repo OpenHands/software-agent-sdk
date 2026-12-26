@@ -6095,6 +6095,9 @@ export type Event =
       kind: 'openhands__sdk__event__llm_convertible__system__SystemPromptEvent-Output__1';
     } & SystemPromptEvent)
   | ({
+      kind: 'openhands__sdk__event__llm_fallback__LLMFallbackEvent-Output__1';
+    } & LlmFallbackEvent)
+  | ({
       kind: 'openhands__sdk__event__message_edit__MessageEditEvent-Output__1';
     } & MessageEditEvent)
   | ({
@@ -6222,21 +6225,30 @@ export type FailureKind =
  *
  * Encapsulates fallback behavior for LLM calls.
  *
- * When the primary LLM fails with a transient error (after retries),
+ * When the primary LLM fails with a retryable transient error (after retries),
  * this strategy tries alternate LLMs loaded from LLMProfileStore profiles.
- * Fallback is per-call: each new request starts with the primary model.
+ * By default fallback is per-call: each new request starts with the primary.
+ * With ``mode="sticky_session"`` the first successful fallback is pinned for
+ * the rest of the conversation/session owned by the caller's
+ * ``FallbackSessionState``.
  */
 export type FallbackStrategy = {
   /**
    * Fallback Llms
    *
-   * Ordered list of LLM profile names to try on transient failure.
+   * Ordered list of LLM profile names to try on retryable transient failure.
    */
   fallback_llms: Array<string>;
   /**
+   * Mode
+   *
+   * Fallback persistence policy. 'retry_primary' tries the primary on each call; 'sticky_session' pins the first successful fallback for the rest of the conversation/session.
+   */
+  mode?: 'retry_primary' | 'sticky_session';
+  /**
    * Profile Store Dir
    *
-   * Path to directory containing profiles. If not specified, defaults to `.openhands/profiles`.
+   * Path to directory containing profiles. If not specified, uses the profile store the LLM was loaded from, or `.openhands/profiles`.
    */
   profile_store_dir?: string | string | null;
 };
@@ -8493,7 +8505,7 @@ export type LlmInput = {
     [key: string]: string;
   } | null;
   /**
-   * Optional fallback strategy for trying alternate LLMs on transient failure. Construct with FallbackStrategy(fallback_llms=[...]).Excluded from serialization; must be reconfigured after load.
+   * Optional ordered fallback chain of LLM profile names for retryable transient provider failures after per-call retries. Construct with FallbackStrategy(fallback_llms=[...]).
    */
   fallback_strategy?: FallbackStrategy | null;
   /**
@@ -8833,6 +8845,10 @@ export type LlmOutput = {
     [key: string]: string;
   } | null;
   /**
+   * Optional ordered fallback chain of LLM profile names for retryable transient provider failures after per-call retries. Construct with FallbackStrategy(fallback_llms=[...]).
+   */
+  fallback_strategy?: FallbackStrategy | null;
+  /**
    * Force String Serializer
    *
    * Force using string content serializer when sending to LLM API. If None (default), auto-detect based on model. Useful for providers that do not support list content, like HuggingFace and Groq.
@@ -9084,6 +9100,119 @@ export type LlmCompletionLogEvent = {
    * Usage Id
    *
    * The LLM usage_id that produced this log
+   */
+  usage_id?: string;
+};
+
+/**
+ * LLMFallbackEvent
+ *
+ * Record an automatic model fallback attempt or final exhaustion.
+ *
+ * Emitted by the SDK LLM layer when a retryable transient provider failure
+ * triggers a configured fallback profile chain. Only model/provider
+ * identifiers and exception class names are recorded: provider response
+ * bodies, messages, and credentials are never included.
+ */
+export type LlmFallbackEvent = {
+  /**
+   * Attempt
+   *
+   * 1-based fallback attempt, or attempts made when exhausted
+   */
+  attempt?: number;
+  /**
+   * Error Type
+   *
+   * Fallback exception class name, or primary error on exhaustion
+   */
+  error_type?: string | null;
+  /**
+   * Fallback Model
+   *
+   * Fallback model name, when a fallback was tried
+   */
+  fallback_model?: string | null;
+  /**
+   * Fallback Profile
+   *
+   * Profile name backing the fallback model
+   */
+  fallback_profile?: string | null;
+  /**
+   * Fallback Provider
+   *
+   * Resolved provider of the fallback model
+   */
+  fallback_provider?: string | null;
+  /**
+   * Id
+   *
+   * Unique event id (ULID/UUID)
+   */
+  id?: string;
+  /**
+   * Kind
+   */
+  kind: 'LLMFallbackEvent';
+  /**
+   * Outcome
+   *
+   * Outcome of this fallback attempt or chain exhaustion
+   */
+  outcome: 'succeeded' | 'failed' | 'exhausted';
+  /**
+   * Parent Id
+   *
+   * Parent event id in the conversation tree. None for the root, or for legacy events predating the tree (see EventLog's effective-parent rule). Events sharing a parent_id are sibling branches.
+   */
+  parent_id?: string | null;
+  /**
+   * Pinned For Session
+   *
+   * True when this successful fallback is pinned as the active model for the rest of the conversation session.
+   */
+  pinned_for_session?: boolean;
+  /**
+   * Primary Error Type
+   *
+   * Primary provider exception class name
+   */
+  primary_error_type?: string | null;
+  /**
+   * Primary Model
+   *
+   * Primary model name
+   */
+  primary_model: string;
+  /**
+   * Primary Provider
+   *
+   * Resolved provider of the primary model
+   */
+  primary_provider?: string | null;
+  /**
+   * Source
+   *
+   * Source is 'environment' for SDK fallback recovery events
+   */
+  source?: 'agent' | 'user' | 'environment' | 'hook';
+  /**
+   * Timestamp
+   *
+   * Event timestamp
+   */
+  timestamp?: string;
+  /**
+   * Total Fallbacks
+   *
+   * Number of configured fallback profiles
+   */
+  total_fallbacks?: number;
+  /**
+   * Usage Id
+   *
+   * Usage ID of the primary LLM that triggered fallback
    */
   usage_id?: string;
 };
@@ -21110,6 +21239,9 @@ export type EventWritable =
       kind: 'openhands__sdk__event__llm_convertible__system__SystemPromptEvent-Output__1';
     } & SystemPromptEventWritable)
   | ({
+      kind: 'openhands__sdk__event__llm_fallback__LLMFallbackEvent-Output__1';
+    } & LlmFallbackEvent)
+  | ({
       kind: 'openhands__sdk__event__message_edit__MessageEditEvent-Output__1';
     } & MessageEditEvent)
   | ({
@@ -21800,7 +21932,7 @@ export type LlmInputWritable = {
     [key: string]: string;
   } | null;
   /**
-   * Optional fallback strategy for trying alternate LLMs on transient failure. Construct with FallbackStrategy(fallback_llms=[...]).Excluded from serialization; must be reconfigured after load.
+   * Optional ordered fallback chain of LLM profile names for retryable transient provider failures after per-call retries. Construct with FallbackStrategy(fallback_llms=[...]).
    */
   fallback_strategy?: FallbackStrategy | null;
   /**
@@ -22139,6 +22271,10 @@ export type LlmOutputWritable = {
   extra_headers?: {
     [key: string]: string;
   } | null;
+  /**
+   * Optional ordered fallback chain of LLM profile names for retryable transient provider failures after per-call retries. Construct with FallbackStrategy(fallback_llms=[...]).
+   */
+  fallback_strategy?: FallbackStrategy | null;
   /**
    * Force String Serializer
    *

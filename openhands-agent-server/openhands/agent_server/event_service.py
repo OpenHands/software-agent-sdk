@@ -304,6 +304,9 @@ class EventService:
     # Budget for a new conversation; base_state.json owns it from then on.
     initial_max_budget_per_run: float | None = field(default=None, kw_only=True)
     cipher: Cipher | None = None
+    # Directory holding the server's LLM profiles. Passed to the conversation
+    # so a configured LLM fallback chain resolves profiles from the same store.
+    profile_store_dir: str | Path | None = None
     mcp_tool_provider: MCPToolProvider | None = None
     credential_bindings: dict[str, VersionedCredentialBinding] = field(
         default_factory=dict
@@ -1624,6 +1627,7 @@ class EventService:
             visualizer=None,
             secrets=self.stored.secrets,
             cipher=self.cipher,
+            profile_store_dir=self.profile_store_dir,
             hook_config=self.stored.hook_config,
             tags=self.stored.tags,
             user_id=self.stored.user_id,

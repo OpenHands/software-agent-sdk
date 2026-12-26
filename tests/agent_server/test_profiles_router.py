@@ -13,7 +13,7 @@ from openhands.agent_server import profiles_router as profiles_router_module
 from openhands.agent_server.api import create_app
 from openhands.agent_server.config import Config
 from openhands.sdk.errors import Invalid, LockTimeout
-from openhands.sdk.llm import LLM, Message
+from openhands.sdk.llm import LLM, FallbackStrategy, Message
 from openhands.sdk.llm.auth.credentials import OAuthCredentials
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.llm.provider_connection_store import (
@@ -612,6 +612,82 @@ def test_custom_subscription_profile_round_trip(client):
     assert config["model"] == f"openai/{model}"
     assert config["auth_type"] == "subscription"
     assert config["api_key"] is None
+
+
+def test_profile_fallback_strategy_round_trips_and_activates(client, store):
+    """Fallback chains survive profile save/get and settings activation."""
+    backup = client.post(
+        "/api/profiles/backup",
+        json={"llm": {"model": "openai/gpt-4o-mini", "api_key": "sk-backup"}},
+    )
+    assert backup.status_code == 201
+
+    saved = client.post(
+        "/api/profiles/primary",
+        json={
+            "llm": {
+                "model": "openai/gpt-4o",
+                "api_key": "sk-primary",
+                "fallback_strategy": {"fallback_llms": ["backup"]},
+            }
+        },
+    )
+    assert saved.status_code == 201
+
+    detail = client.get("/api/profiles/primary")
+    assert detail.status_code == 200
+    fallback = detail.json()["config"]["fallback_strategy"]
+    assert fallback["fallback_llms"] == ["backup"]
+
+    activated = client.post("/api/profiles/primary/activate")
+    assert activated.status_code == 200
+    settings = client.get("/api/settings").json()
+    assert settings["agent_settings"]["llm"]["fallback_strategy"]["fallback_llms"] == [
+        "backup"
+    ]
+
+
+def test_validate_profile_does_not_strip_saved_fallback_chain(client, store):
+    """Pre-flight validates only the primary but leaves the saved chain intact."""
+    from unittest.mock import MagicMock
+
+    store.save("backup", LLM(model="openai/gpt-4o-mini", api_key="sk-backup"))
+    store.save(
+        "primary",
+        LLM(
+            model="openai/gpt-4o",
+            api_key="sk-primary",
+            fallback_strategy=FallbackStrategy(fallback_llms=["backup"]),
+        ),
+    )
+
+    async def fake_acompletion(self, messages, **kwargs):
+        seen["fallback_strategy"] = self.fallback_strategy
+        return MagicMock()
+
+    seen: dict[str, Any] = {}
+    with (
+        patch("openhands.sdk.llm.llm.LLM.uses_responses_api", return_value=False),
+        patch("openhands.sdk.llm.llm.LLM.acompletion", new=fake_acompletion),
+    ):
+        response = client.post(
+            "/api/profiles/primary/validate",
+            json={
+                "llm": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "sk-primary",
+                    "fallback_strategy": {"fallback_llms": ["backup"]},
+                }
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["valid"] is True
+    assert seen["fallback_strategy"] is None
+
+    loaded = store.load("primary")
+    assert loaded.fallback_strategy is not None
+    assert loaded.fallback_strategy.fallback_llms == ["backup"]
 
 
 def test_save_profile_overwrites_existing(client, store):
