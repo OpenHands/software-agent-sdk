@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import secrets
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
-from openhands.sdk.errors import NotFound, UpstreamFailed, UpstreamTimeout
+from openhands.agent_server.dependencies import (
+    get_cipher,
+    get_provider_connections_store,
+)
+from openhands.agent_server.persistence import ProviderConnectionStore
+from openhands.sdk.errors import (
+    DomainError,
+    NotFound,
+    UpstreamFailed,
+    UpstreamTimeout,
+)
 from openhands.sdk.llm.auth.openai import (
     DEVICE_CODE_TIMEOUT_SECONDS,
     OPENAI_CODEX_MODELS,
@@ -26,7 +38,15 @@ from openhands.sdk.llm.utils.unverified_models import (
     get_supported_llm_models,
 )
 from openhands.sdk.llm.utils.verified_models import VERIFIED_MODELS
+from openhands.sdk.logger import get_logger
+from openhands.sdk.utils.cipher import Cipher
 
+
+logger = get_logger(__name__)
+
+_OLLAMA_PROVIDERS: frozenset[str] = frozenset({"ollama", "ollama_chat"})
+_OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434"
+_OLLAMA_DISCOVERY_TIMEOUT = httpx.Timeout(2.0, connect=0.5)
 
 llm_router = APIRouter(prefix="/llm", tags=["LLM"])
 
@@ -136,21 +156,137 @@ async def list_providers() -> ProvidersResponse:
     return ProvidersResponse(providers=providers)
 
 
+def _normalize_ollama_tags_url(base_url: str | None) -> str | None:
+    """Resolve an Ollama base URL to its ``/api/tags`` endpoint."""
+    raw = (base_url or _OLLAMA_DEFAULT_BASE_URL).strip().rstrip("/")
+    parsed = urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    path = parsed.path.rstrip("/")
+    for suffix in ("/api/tags", "/v1", "/api"):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)]
+            break
+    return f"{parsed.scheme}://{parsed.netloc}{path}/api/tags"
+
+
+def _ollama_targets(
+    provider: str | None,
+    store: ProviderConnectionStore | None,
+    cipher: Cipher | None,
+) -> list[tuple[str, str]]:
+    """Collect unique ``(provider, tags_url)`` pairs to probe for Ollama models."""
+    env_base = os.environ.get("OLLAMA_API_BASE") or os.environ.get("OLLAMA_BASE_URL")
+    candidates: list[tuple[str, str | None]] = []
+
+    if store is not None:
+        try:
+            connections = store.list(cipher=cipher)
+        except (OSError, DomainError, ValueError) as exc:
+            logger.debug(
+                "Skipping provider connections during Ollama discovery: %s",
+                exc,
+            )
+            connections = []
+        for conn in connections:
+            if conn.provider in _OLLAMA_PROVIDERS and (
+                provider is None or conn.provider == provider
+            ):
+                candidates.append((conn.provider, conn.base_url or env_base))
+
+    if env_base and (provider is None or provider in _OLLAMA_PROVIDERS):
+        target_provider = provider if provider in _OLLAMA_PROVIDERS else "ollama"
+        candidates.append((target_provider, env_base))
+
+    if provider in _OLLAMA_PROVIDERS and not candidates:
+        candidates.append((provider, None))
+
+    seen: set[tuple[str, str]] = set()
+    targets: list[tuple[str, str]] = []
+    for conn_provider, base_url in candidates:
+        tags_url = _normalize_ollama_tags_url(base_url)
+        if tags_url is None:
+            continue
+        key = (conn_provider, tags_url)
+        if key not in seen:
+            seen.add(key)
+            targets.append(key)
+    return targets
+
+
+async def _fetch_ollama_tags(
+    http_client: httpx.AsyncClient,
+    conn_provider: str,
+    tags_url: str,
+) -> list[str]:
+    """Query one Ollama ``/api/tags`` endpoint and return prefixed model IDs."""
+    try:
+        response = await http_client.get(tags_url)
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        logger.debug("Ollama model discovery failed for %s: %s", tags_url, exc)
+        return []
+
+    raw_models = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(raw_models, list):
+        return []
+
+    prefix = f"{conn_provider}/"
+    discovered: list[str] = []
+    for entry in raw_models:
+        if not isinstance(entry, dict):
+            continue
+        raw_name = entry.get("name") or entry.get("model")
+        if not isinstance(raw_name, str):
+            continue
+        clean_name = raw_name.strip().removeprefix(prefix)
+        if clean_name:
+            discovered.append(f"{prefix}{clean_name}")
+    return discovered
+
+
+async def _discover_ollama_models(
+    provider: str | None,
+    store: ProviderConnectionStore | None,
+    cipher: Cipher | None,
+) -> list[str]:
+    """Discover locally served Ollama models when Ollama is configured or requested."""
+    targets = _ollama_targets(provider, store, cipher)
+    if not targets:
+        return []
+    async with httpx.AsyncClient(timeout=_OLLAMA_DISCOVERY_TIMEOUT) as http_client:
+        batches = await asyncio.gather(
+            *(
+                _fetch_ollama_tags(http_client, conn_provider, tags_url)
+                for conn_provider, tags_url in targets
+            )
+        )
+    return [model for batch in batches for model in batch]
+
+
 @llm_router.get("/models", response_model=ModelsResponse)
 async def list_models(
     provider: str | None = Query(
         default=None,
         description="Filter models by provider (e.g., 'openai', 'anthropic')",
     ),
+    store: ProviderConnectionStore = Depends(get_provider_connections_store),
+    cipher: Cipher | None = Depends(get_cipher),
 ) -> ModelsResponse:
-    """List all available LLM models supported by LiteLLM.
+    """List all available LLM models supported by LiteLLM and configured Ollama.
 
     Args:
         provider: Optional provider name to filter models by.
 
     Note: Bedrock models are excluded unless AWS credentials are configured.
     """
-    all_models = get_supported_llm_models()
+    discovered_ollama = await _discover_ollama_models(
+        provider,
+        store if isinstance(store, ProviderConnectionStore) else None,
+        cipher if isinstance(cipher, Cipher) else None,
+    )
+    all_models = [*get_supported_llm_models(), *discovered_ollama]
 
     if provider is None:
         models = sorted(set(all_models))
