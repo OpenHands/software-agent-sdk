@@ -2068,6 +2068,46 @@ class LocalConversation(BaseConversation):
             self._state.secret_registry.mask_secrets_in_output(text)
         )
 
+    def _auth_error_detail(self, error: LLMAuthenticationError) -> str:
+        """Return a safe, concise authentication error for the UI."""
+        raw_message = str(error).strip()
+
+        # Extract the provider's actual explanation from JSON responses.
+        provider_message = raw_message
+        try:
+            json_start = raw_message.find("{")
+            if json_start != -1:
+                payload = json.loads(raw_message[json_start:])
+                provider_message = (
+                    payload.get("error", {}).get("message")
+                    or payload.get("message")
+                    or raw_message
+                )
+        except (json.JSONDecodeError, AttributeError):
+            pass
+
+        safe_message = redact_text_secrets(
+            self._state.secret_registry.mask_secrets_in_output(str(provider_message))
+        )
+        safe_message = " ".join(safe_message.split())
+
+        if not safe_message:
+            return "LLM authentication failed. Check your provider configuration."
+
+        lower_message = safe_message.lower()
+        if any(
+            phrase in lower_message
+            for phrase in ("invalid api key", "invalid x-api-key", "incorrect api key")
+        ):
+            safe_message = (
+                "Your LLM API key appears to be invalid or has expired. " + safe_message
+            )
+
+        if len(safe_message) > 2000:
+            safe_message = safe_message[:2000] + " ... [truncated]"
+
+        return safe_message
+
     def _runtime_skill_tools_for_agent(self) -> list[ToolDefinition]:
         agent_context = self.agent.agent_context
         has_invocable_skills = bool(
@@ -3220,9 +3260,7 @@ class LocalConversation(BaseConversation):
                     ConversationErrorEvent(
                         source="environment",
                         code="LLMAuthenticationError",
-                        detail=(
-                            "Your LLM API key appears to be invalid or has expired."
-                        ),
+                        detail=(self._auth_error_detail(e)),
                     )
                 )
             raise ConversationRunError(
@@ -3805,9 +3843,7 @@ class LocalConversation(BaseConversation):
                     ConversationErrorEvent(
                         source="environment",
                         code="LLMAuthenticationError",
-                        detail=(
-                            "Your LLM API key appears to be invalid or has expired."
-                        ),
+                        detail=(self._auth_error_detail(e)),
                     )
                 )
             raise ConversationRunError(
