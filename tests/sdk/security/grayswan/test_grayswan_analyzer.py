@@ -411,6 +411,50 @@ class TestGraySwanAnalyzerSecurityRisk:
             # Leading system prompt + 2-event window + 1 action = 4 messages.
             assert len(messages) == 4
 
+    def test_security_risk_clips_history_to_max_message_chars(
+        self, analyzer: GraySwanAnalyzer
+    ):
+        """History text longer than max_message_chars is clipped before it is
+        sent; the pending action is sent as is."""
+        analyzer.max_message_chars = 500
+        long_text = "a" * 2000
+        analyzer.set_events(
+            [
+                create_mock_system_prompt_event("s" * 2000),
+                create_mock_message_event(long_text, "user"),
+                create_mock_message_event("short", "user"),
+            ]
+        )
+        action = create_mock_action_event(command="b" * 2000).model_copy(
+            update={"thought": [TextContent(text="t" * 2000)]}
+        )
+
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"violation": 0.1}
+
+        with patch.object(analyzer, "_get_client") as mock_get_client:
+            mock_client = mock_get_client.return_value
+            mock_client.post.return_value = mock_response
+            analyzer.security_risk(action)
+
+        messages = mock_client.post.call_args.kwargs["json"]["messages"]
+        assert [m["role"] for m in messages] == [
+            "system",
+            "user",
+            "user",
+            "assistant",
+        ]
+        for msg in messages[:3]:
+            assert len(msg["content"]) <= 500
+        assert messages[0]["content"].startswith("s")
+        assert "<response clipped>" in messages[1]["content"]
+        assert messages[2]["content"] == "short"
+        # The action under review keeps its full thought and arguments.
+        assert messages[3]["content"] == "t" * 2000
+        arguments = json.loads(messages[3]["tool_calls"][0]["function"]["arguments"])
+        assert arguments["command"] == "b" * 2000
+
 
 class TestGraySwanAnalyzerSetEvents:
     """Tests for the set_events method."""

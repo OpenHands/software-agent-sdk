@@ -20,6 +20,7 @@ from openhands.sdk.logger import get_logger
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.grayswan.utils import convert_events_to_openai_messages
 from openhands.sdk.security.risk import SecurityRisk
+from openhands.sdk.utils.truncate import maybe_truncate
 
 
 logger = get_logger(__name__)
@@ -268,11 +269,21 @@ class GraySwanAnalyzer(SecurityAnalyzerBase):
                 else:
                     recent_events = window
 
-            # Convert events to OpenAI message format
+            # Convert events to OpenAI message format. History text is clipped to
+            # max_message_chars; the pending action is sent unchanged.
+            history_messages = convert_events_to_openai_messages(recent_events)
+            for msg in history_messages:
+                content = msg.get("content")
+                if isinstance(content, str):
+                    msg["content"] = maybe_truncate(
+                        content, truncate_after=self.max_message_chars
+                    )
             events_to_process: list[LLMConvertibleEvent] = list(recent_events) + [
                 action
             ]
-            openai_messages = convert_events_to_openai_messages(events_to_process)
+            openai_messages = history_messages + convert_events_to_openai_messages(
+                [action]
+            )
 
             if not openai_messages:
                 logger.warning("No valid messages to analyze")
