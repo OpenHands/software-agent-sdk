@@ -895,12 +895,15 @@ Preconditions:
   jq -c . "$LOG" | tee "$ROLES/evidence/F02.write-log.txt"
   grep '"qa-writer"' "$LOG" | tail -n 1 | jq -e '.name == "QA Writer" and .subject == "qa-writer" and .route == "/api/profiles/{name}/activate"'
   if grep -q 'qa-f02-role-value\|qa-f02-account' "$LOG"; then false; fi
+  control-agent-server api POST /v1/responses --run "$ROLES" --jwt "$W" --json '{}' --expect 422 --save F02.write-log/openai-gateway
+  grep -q '"route":"/v1/responses"' "$LOG"
   control-agent-server api POST "/api/conversations/$RCID/events" --run "$ROLES" --jwt "$W" --json '{"role":"user","content":[{"type":"text","text":"qa-f02-idle-history"}],"run":false}' --expect 2xx
   control-agent-server restart --run "$ROLES"
   W=$(control-agent-server jwt token qa-roles --run "$ROLES" --scope api --print)
   R=$(control-agent-server jwt token qa-roles --run "$ROLES" --scope api:read --print)
   control-agent-server api GET "/api/conversations/$RCID/events/search?limit=50" --run "$ROLES" --jwt "$R" --expect 200 --save F02.role-idle/history \
     | jq -e 'any(.response.body.items[]; .kind == "MessageEvent")'
+  control-agent-server api GET "/api/conversations/$RCID/workspace/qa-f02.html" --run "$ROLES" --jwt "$R" --expect 200 --save F02.role-idle/workspace
   control-agent-server api GET "/api/conversations/$RCID/agent_final_response" --run "$ROLES" --jwt "$R" --expect 409 \
     --check detail eq 'This conversation is not running. Its history can still be read.' --save F02.role-idle/runtime
   control-agent-server ws listen "/sockets/session/$RCID" --run "$ROLES" --jwt "$R" --query after_seq=-1 --expect-close 1013 --duration 10 --save F02.role-idle/session-socket
@@ -922,8 +925,9 @@ Preconditions:
   (starting a conversation reads `/api/settings` with `X-Expose-Secrets`)
   are there too, with `"credential": "session_api_key"`. No secret value
   appears in the log.
-  After the restart the conversation is idle: the reader still reads its
-  history but its runtime read is 409 and its sockets close with 1013,
+  A writer's `/v1/responses` call is logged too, even when its body is
+  refused. After the restart the conversation is idle: the reader still
+  reads its history and its workspace file, but its runtime read is 409 and its sockets close with 1013,
   until the writer's read loads it and the reader's socket attaches.
 
 ## Gotchas
