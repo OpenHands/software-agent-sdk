@@ -46,10 +46,11 @@ async def _resolve_workspace_dir(
     conversation_id: UUID,
     conversation_service: ConversationService,
 ) -> Path:
-    event_service = await conversation_service.get_event_service(conversation_id)
-    if event_service is None:
+    # The saved record names the folder: serving a file never wakes anything.
+    conversation = await conversation_service.get_conversation(conversation_id)
+    if conversation is None:
         raise NotFound(f"Conversation not found: {conversation_id}")
-    workspace = event_service.stored.workspace
+    workspace = conversation.workspace
     if not isinstance(workspace, LocalWorkspace):
         raise NotFound("Conversation workspace is not local; cannot be served")
     workspace_dir = await asyncio.to_thread(Path(workspace.working_dir).resolve)
