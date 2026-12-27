@@ -293,7 +293,6 @@ def _without_agent_context_secret(
 
 
 @dataclass
-@dataclass
 class _PendingSubAgentConfirmation:
     sub_conversation_id: str
     task_id: str
@@ -306,6 +305,7 @@ class _PendingSubAgentConfirmation:
     )
 
 
+@dataclass
 class EventService:
     """
     Event service for a conversation running locally, analogous to a conversation
