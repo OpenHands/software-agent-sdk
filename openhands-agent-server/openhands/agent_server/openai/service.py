@@ -120,7 +120,7 @@ def _require_llm_profile(
     profile_name: str, stores: ServerStores, cipher: Cipher | None
 ) -> None:
     try:
-        stores.llm_profiles.load(profile_name, cipher=cipher)
+        stores.llm_profiles.with_cipher(cipher).load(profile_name)
     except FileNotFoundError:
         raise NotFound(f"Profile '{profile_name}' not found")
     except TimeoutError:
@@ -266,7 +266,7 @@ def _create_conversation_request(
     profile = active_agent_profile(stores, config.cipher)
     if profile is None:
         raise Conflict("No active Agent Profile; activate one to use the gateway")
-    settings = stores.settings.load() or PersistedSettings()
+    settings = stores.settings.load_existing() or PersistedSettings()
     try:
         additions = AgentLaunchAdditions(
             # An ACP server runs its own model.

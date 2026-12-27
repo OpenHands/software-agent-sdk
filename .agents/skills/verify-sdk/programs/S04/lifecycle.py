@@ -13,6 +13,7 @@ Usage: lifecycle.py MODE
   file-store   an injected FileStore instead of persistence_dir
   callbacks    order, delivery after persistence, a failed write
   run-error    an exception inside run()
+  full-disk    the state store fills up (ENOSPC) in the middle of a run
   close        terminal sessions, idempotence, atexit, delete_on_close, __del__
 """
 
@@ -593,6 +594,119 @@ elif mode == "run-error":
         RuntimeError("boom in the model call"), persist=True
     )
     out["llm_error"] = failing_run(LLMAuthenticationError("bad key"), persist=False)
+
+elif mode == "full-disk":
+    import asyncio
+    import errno
+
+    from openhands.sdk.conversation.exceptions import ConversationRunError
+    from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+    from openhands.sdk.event import ActionEvent
+    from openhands.sdk.io import LocalFileStore
+
+    class FullDiskStore(LocalFileStore):
+        """Writes fail with ENOSPC while `full` is set, like a full filesystem."""
+
+        full: bool = False
+
+        def write(self, path, contents):
+            if self.full:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return super().write(path, contents)
+
+    def persisted(store) -> dict:
+        return json.loads(store.read("base_state.json"))
+
+    def open_conversation(store, script, conversation_id=None):
+        def fill_on_action(event) -> None:
+            # The action is stored; every write after it hits a full disk.
+            if isinstance(event, ActionEvent):
+                store.full = True
+
+        return LocalConversation(
+            agent=terminal_agent(script),
+            workspace=WORKSPACE,
+            file_store=store,
+            conversation_id=conversation_id,
+            callbacks=[fill_on_action] if conversation_id is None else [],
+            visualizer=None,
+            stuck_detection=False,
+        )
+
+    def failing_run(run_mode: str):
+        store = FullDiskStore(str(BASE / run_mode))
+        conversation = open_conversation(store, ECHO_FINISH)
+        conversation.send_message("Run a command.")
+        row: dict = {}
+        try:
+            if run_mode == "sync":
+                conversation.run()
+            else:
+                asyncio.run(conversation.arun())
+            row["raised"] = None
+        except ConversationRunError as err:
+            cause = err.__cause__
+            row |= {
+                "raised": type(err).__name__,
+                "cause": type(cause).__name__,
+                "cause_errno": getattr(cause, "errno", None) == errno.ENOSPC
+                and "ENOSPC",
+                "conversation_error": err.conversation_error,
+            }
+        except Exception as err:  # report, do not judge
+            row["raised"] = f"{type(err).__name__}: {err}"[:300]
+        row["status"] = conversation.state.execution_status.value
+        row["persisted_status"] = persisted(store)["execution_status"]
+        return conversation, store, row
+
+    for run_mode in ("sync", "async"):
+        conversation, store, row = failing_run(run_mode)
+        out[run_mode] = row
+        if run_mode == "async":
+            store.full = False
+            conversation.close()
+            continue
+
+        # Still full: a read-only block, then a failing flush while raising,
+        # then a block with new changes.
+        def read_only():
+            with conversation.state:
+                pass
+
+        _, out["read_only_block_error"] = attempt(read_only)
+
+        def raising_with_change():
+            with conversation.state:
+                conversation.state.max_iterations = 7
+                raise ValueError("original error")
+
+        _, out["raising_block_error"] = attempt(raising_with_change)
+
+        def new_change():
+            with conversation.state:
+                conversation.state.max_iterations = 8
+
+        _, out["new_change_error"] = attempt(new_change)
+        _, out["read_only_after_change_error"] = attempt(read_only)
+
+        # Space returns: the next block saves the pending state.
+        store.full = False
+        read_only()
+        saved = persisted(store)
+        out["after_space_status"] = saved["execution_status"]
+        out["after_space_max_iterations"] = saved["max_iterations"]
+        cid = conversation.id
+        conversation.close()
+
+        reopened = open_conversation(
+            FullDiskStore(str(BASE / run_mode)), [{"finish": "done"}], cid
+        )
+        reopened.send_message("Go on.")
+        _, out["reopened_run_error"] = attempt(reopened.run)
+        ids = [e.id for e in reopened.state.events]
+        out["reopened_status"] = reopened.state.execution_status.value
+        out["reopened_duplicate_events"] = len(ids) - len(set(ids))
+        reopened.close()
 
 elif mode == "close":
 

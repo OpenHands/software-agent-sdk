@@ -1,9 +1,12 @@
+import ntpath
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
 from collections.abc import Mapping
+from pathlib import PureWindowsPath
 from typing import Final
 
 from openhands.sdk.logger import get_logger
@@ -30,6 +33,17 @@ _SENSITIVE_ENV_VARS = frozenset(
 # an added rotation key cannot silently re-expose the credential to subprocesses.
 _SENSITIVE_ENV_PREFIXES: tuple[str, ...] = ("OH_SESSION_API_KEYS_",)
 _AI_AGENT_ENV_VAR: Final[str] = "AI_AGENT"
+
+
+def which_on_windows_path(program: str, path: str) -> str | None:
+    """Resolve a bare Windows executable using absolute PATH entries only."""
+    for entry in path.split(ntpath.pathsep):
+        directory = PureWindowsPath(entry)
+        if directory.is_absolute():
+            executable = shutil.which(str(directory / program))
+            if executable is not None:
+                return executable
+    return None
 
 
 def sanitized_env(

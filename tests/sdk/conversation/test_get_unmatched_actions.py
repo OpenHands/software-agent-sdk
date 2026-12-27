@@ -184,12 +184,7 @@ def test_multiple_actions_with_mixed_responses():
     assert unmatched[0].tool_call_id == "call_4"
 
 
-def test_agent_error_event_matching_by_tool_call_id():
-    """Test that AgentErrorEvent matches action by tool_call_id, not action_id.
-
-    AgentErrorEvent does not have action_id field (unlike ObservationEvent),
-    so matching must use tool_call_id.
-    """
+def test_legacy_agent_error_matches_unique_tool_call_id():
     action = _create_action_event(call_id="specific_call_id")
 
     # AgentErrorEvent with same tool_call_id

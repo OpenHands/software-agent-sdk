@@ -876,6 +876,28 @@ class TestSyncPublicSkills:
             assert success is True
             mock_invalidate.assert_called_once()
 
+    def test_sync_public_skills_invalidates_plugin_catalog_cache(self, monkeypatch):
+        """The plugins catalog reads the same repository, so a sync drops its
+        cache too (OSS-10309 follow-up)."""
+        from openhands.agent_server import plugins_service
+
+        monkeypatch.setattr(plugins_service, "_plugin_catalog_cache", (0.0, []))
+        with (
+            patch(
+                "openhands.agent_server.skills_service.get_skills_cache_dir"
+            ) as mock_cache,
+            patch(
+                "openhands.agent_server.skills_service.update_skills_repository"
+            ) as mock_update,
+        ):
+            mock_cache.return_value = Path("/tmp/cache")
+            mock_update.return_value = Path("/tmp/cache/public-skills")
+
+            success, _ = sync_public_skills()
+
+        assert success is True
+        assert plugins_service._plugin_catalog_cache is None
+
     def test_sync_public_skills_failure_does_not_invalidate_cache(self):
         """A failed sync must not clobber the cache so the previous skills
         stay available until the next successful refresh."""

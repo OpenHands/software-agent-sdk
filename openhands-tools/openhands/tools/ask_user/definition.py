@@ -1,7 +1,7 @@
 """The ``ask_user`` tool: ask the user one question, with options."""
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 from pydantic import BaseModel, Field, model_validator
 from rich.text import Text
@@ -74,6 +74,18 @@ class AskUserAction(Action):
         return text
 
 
+class AskUserForConversationAction(AskUserAction):
+    """A coordinator's question, which may pass on a member's question."""
+
+    for_conversation: str | None = Field(
+        default=None,
+        description=(
+            "The id of the conversation in your project whose question you "
+            "pass on to the user. Leave it empty for a question of your own."
+        ),
+    )
+
+
 class AskUserObservation(Observation):
     """Confirms the question was shown; the answer comes as a later message."""
 
@@ -101,7 +113,19 @@ and one call per turn; do not repeat the question in a message.
 Calling this ends your turn, as finishing does: do the work that does not \
 depend on the answer first, then ask. Do not wait or ask again. The answer \
 arrives as the user's next message, starting with \
-"[Answer to your question" when they picked on the card."""
+"[Answer to your question" when they answered on the card. The user may \
+skip the question; then decide yourself and go on."""
+
+_FOR_CONVERSATION_DESCRIPTION = """
+
+A conversation in your project can ask the user a question too; you get it \
+in an update, and the user answers it here, in your conversation. Pass it on \
+with this tool: put that conversation's id in `for_conversation`, and keep \
+its meaning and its options (you may word them more clearly or add what the \
+user needs to know). However the user answers, by a tap on the card or in \
+their own words in the chat, the answer reaches that conversation as theirs \
+and it goes on by itself. You see the answer too: do not send it there again, and \
+never answer such a question yourself."""
 
 
 class AskUserExecutor(ToolExecutor[AskUserAction, AskUserObservation]):
@@ -131,20 +155,42 @@ class AskUserTool(ToolDefinition[AskUserAction, AskUserObservation]):
     user_selectable: ClassVar[bool] = False
     ends_turn: ClassVar[bool] = True
 
+    def action_from_arguments(self, arguments: dict[str, Any]) -> AskUserAction:
+        # Older saved actions can have duplicate labels. Only reject new calls.
+        action = super().action_from_arguments(arguments)
+        assert isinstance(action, AskUserAction)
+        labels = [option.label.strip().casefold() for option in action.options]
+        if len(set(labels)) != len(labels):
+            raise ValueError(
+                "Two options have the same label; give each option its own."
+            )
+        return action
+
     @classmethod
     def create(
         cls,
         conv_state: "ConversationState | None" = None,  # noqa: ARG003
+        for_conversations: bool = False,
         **params,
     ) -> Sequence[Self]:
+        """Make the tool.
+
+        Args:
+            for_conversations: Let the agent pass on other conversations'
+                questions (``for_conversation``). A project's coordinator gets
+                this, so the user answers its members' questions in one place.
+        """
         if params:
             raise ValueError(
                 f"AskUserTool does not accept parameters: {sorted(params)}"
             )
         return [
             cls(
-                description=_DESCRIPTION,
-                action_type=AskUserAction,
+                description=_DESCRIPTION
+                + (_FOR_CONVERSATION_DESCRIPTION if for_conversations else ""),
+                action_type=(
+                    AskUserForConversationAction if for_conversations else AskUserAction
+                ),
                 observation_type=AskUserObservation,
                 executor=AskUserExecutor(),
                 annotations=ToolAnnotations(

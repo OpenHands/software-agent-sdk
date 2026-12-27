@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import TypeAdapter, ValidationError
 
+from openhands.agent_server.auth import authenticate
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.conversation_service import ConversationService
@@ -55,26 +56,25 @@ def check_openai_api_key(
     session_api_key: str | None = Depends(_SESSION_API_KEY_HEADER),
     authorization: HTTPAuthorizationCredentials | None = Depends(_AUTHORIZATION_HEADER),
 ) -> None:
-    """Accept the same session key through OpenHands and OpenAI auth shapes.
+    """Accept the same credentials through OpenHands and OpenAI auth shapes.
 
     ``X-Session-API-Key`` preserves compatibility with existing agent-server
     clients, while ``Authorization: Bearer`` lets OpenAI-compatible clients use
-    their standard API-key header. Both forms validate against
-    ``config.session_api_keys``; this does not introduce a second credential
-    system. When no session keys are configured, the local server remains
-    unauthenticated like the existing agent-server API.
+    their standard API-key header. The bearer value is either a session key
+    from ``config.session_api_keys`` or a signed ``api``-scope JWT; the header
+    shape does not introduce a second credential system. When no credentials
+    are configured, the local server remains unauthenticated like the existing
+    agent-server API.
 
     Reads the config at request time so that keys delivered via
     ``POST /api/init`` take effect immediately.
     """
-    if not config.session_api_keys:
-        return
     bearer_token = authorization.credentials if authorization else None
-    if session_api_key in config.session_api_keys:
-        return
-    if bearer_token in config.session_api_keys:
-        return
-    raise Unauthenticated()
+    if (
+        authenticate(config, session_api_key, bearer_token, bearer_token=bearer_token)
+        is None
+    ):
+        raise Unauthenticated()
 
 
 def _get_docker_registry(
@@ -128,6 +128,7 @@ async def get_openai_models(
     "/v1/chat/completions",
     response_model=OpenAIChatCompletionResponse,
     response_model_exclude_none=True,
+    responses={409: {"description": "settings.json exists but cannot be read"}},
 )
 async def create_chat_completion(
     body: OpenAIChatCompletionRequest,
@@ -188,6 +189,7 @@ async def create_chat_completion(
     "/v1/responses",
     response_model=OpenAIResponse,
     response_model_exclude_none=True,
+    responses={409: {"description": "settings.json exists but cannot be read"}},
 )
 async def create_response(
     body: OpenAIResponseRequest,

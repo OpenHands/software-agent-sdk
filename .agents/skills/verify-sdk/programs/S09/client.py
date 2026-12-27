@@ -413,6 +413,17 @@ try:
                 "security_risk" in risky["properties"]
                 and "security_risk" not in openai["properties"]
             )
+            # Agent(include_action_summary=False) passes add_summary=False.
+            out["openai_props_no_summary"] = sorted(
+                nested.to_openai_tool(add_summary=False)["function"]["parameters"][
+                    "properties"
+                ]
+            )
+            out["responses_props_no_summary"] = sorted(
+                nested.to_responses_tool(add_summary=False)
+                .get("parameters", {})
+                .get("properties", {})
+            )
             out["responses_name"] = responses.get("name")
             out["responses_nested_type"] = (
                 responses.get("parameters", {})

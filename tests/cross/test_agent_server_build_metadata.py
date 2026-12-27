@@ -314,6 +314,19 @@ def test_agent_server_runtime_pins_cannot_drift_between_sites() -> None:
         f"tarball sites have {sorted(set(node_tarballs))}"
     )
 
+    # The editor's Node floor is templated, so the tarball regex above does
+    # not see it. Keep it from falling behind the runtime pin it tracks.
+    floor = re.search(
+        r"(?m)^ARG CODE_SERVER_NODE_MIN_VERSION=(\d+\.\d+\.\d+)$", dockerfile_text
+    )
+    assert floor
+    floor_version = tuple(int(part) for part in floor.group(1).split("."))
+    image_version = tuple(int(part) for part in node_image[0].split("."))
+    assert floor_version >= image_version, (
+        f"CODE_SERVER_NODE_MIN_VERSION {floor.group(1)} is below the "
+        f"node-runtime pin {node_image[0]}; raise it and its digests together"
+    )
+
     uv_tags = re.findall(r"ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)", dockerfile_text)
     assert len(uv_tags) >= 2 and len(set(uv_tags)) == 1, (
         f"uv pin drift across Dockerfile stages: {uv_tags}"
@@ -335,6 +348,8 @@ def test_agent_server_code_server_block_uses_floors_not_exact_pins() -> None:
         r"(?m)^ARG CODE_SERVER_AMD64_SHA256=[0-9a-f]{64}$",
         r"(?m)^ARG CODE_SERVER_ARM64_SHA256=[0-9a-f]{64}$",
         r"(?m)^ARG CODE_SERVER_NODE_MIN_VERSION=\d+\.\d+\.\d+$",
+        r"(?m)^ARG CODE_SERVER_NODE_AMD64_SHA256=[0-9a-f]{64}$",
+        r"(?m)^ARG CODE_SERVER_NODE_ARM64_SHA256=[0-9a-f]{64}$",
         r"(?m)^ARG CODE_SERVER_UNDICI_MIN_VERSION=\d+\.\d+\.\d+$",
         r"(?m)^ARG CODE_SERVER_UNDICI_SHA256=[0-9a-f]{64}$",
     ):

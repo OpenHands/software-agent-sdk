@@ -1,5 +1,7 @@
 """Integration tests for hooks blocking in Agent and Conversation."""
 
+from uuid import uuid4
+
 import pytest
 
 from openhands.sdk.conversation.state import ConversationState
@@ -524,13 +526,14 @@ class TestLocalConversationHookCallbackWiring:
             visualizer=None,
         )
 
-        conversation.send_message("Hello")
+        message_id = uuid4()
+        conversation.send_message("Hello", message_id=message_id)
 
         # Verify the MODIFIED event (with extended_content) was persisted
         events = list(conversation.state.events)
         message_events = [e for e in events if isinstance(e, MessageEvent)]
 
-        assert len(message_events) == 1
+        assert [e.id for e in message_events] == [str(message_id)]
         assert len(message_events[0].extended_content) > 0
         assert any(
             "HOOK_INJECTED_CONTEXT" in c.text

@@ -1,6 +1,6 @@
 import { createRuntimeHttpClients } from './runtime-transport';
 import type { RuntimeServiceClientOptions } from './runtime-transport';
-import type { HttpClient } from './http-client';
+import type { HttpClient, CallOptions } from './http-client';
 import type { GitProviderRepositoryPage } from '../models/api';
 import type {
   AgentServerGitCommitChangesResponse,
@@ -35,7 +35,10 @@ export class GitClient {
     this.runtimeClient = runtimeClient;
   }
 
-  async searchRepositories(options: SearchRepositoriesOptions): Promise<GitProviderRepositoryPage> {
+  async searchRepositories(
+    options: SearchRepositoriesOptions,
+    callOptions?: CallOptions
+  ): Promise<GitProviderRepositoryPage> {
     const response = await this.client.get<GitProviderRepositoryPage>(
       '/api/git/repositories/search',
       {
@@ -45,6 +48,7 @@ export class GitClient {
           limit: options.limit,
           page_id: options.pageId,
         },
+        ...callOptions,
       }
     );
     return response.data;
@@ -53,20 +57,25 @@ export class GitClient {
   /** List a repository's most recent commits, newest first. */
   async getCommits(
     path: string,
-    options: GitCommitsOptions = {}
+    options: GitCommitsOptions = {},
+    callOptions?: CallOptions
   ): Promise<AgentServerGitCommitsResponse> {
     const response = await this.runtimeClient.get<AgentServerGitCommitsResponse>(
       '/api/git/commits',
-      { params: { path, limit: options.limit } }
+      { params: { path, limit: options.limit }, ...callOptions }
     );
     return response.data;
   }
 
   /** List the files changed by one commit versus its first parent. */
-  async getCommitChanges(path: string, sha: string): Promise<AgentServerGitCommitChangesResponse> {
+  async getCommitChanges(
+    path: string,
+    sha: string,
+    callOptions?: CallOptions
+  ): Promise<AgentServerGitCommitChangesResponse> {
     const response = await this.runtimeClient.get<AgentServerGitCommitChangesResponse>(
       `/api/git/commits/${encodeURIComponent(sha)}/changes`,
-      { params: { path } }
+      { params: { path }, ...callOptions }
     );
     return response.data;
   }

@@ -5,7 +5,7 @@ Local Event router for OpenHands SDK.
 import asyncio
 import logging
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Any, cast
 from uuid import UUID
 
@@ -22,6 +22,7 @@ from openhands.agent_server.dependencies import (
     get_conversation_registry,
     get_conversation_service,
     get_event_service,
+    get_read_event_service,
     get_settings_store,
 )
 from openhands.agent_server.errors import GatewayTimeout, error_responses
@@ -31,7 +32,7 @@ from openhands.agent_server.experimental_features import (
     host_experimental_features,
     is_enabled,
 )
-from openhands.agent_server.message_sender import SenderError, sender_message_header
+from openhands.agent_server.message_sender import SenderError, sender_message_line
 from openhands.agent_server.models import (
     AskUserAnswerRequest,
     ConfirmationResponseRequest,
@@ -46,6 +47,7 @@ from openhands.agent_server.persistence import (
     SettingsStore,
     run_store,
 )
+from openhands.agent_server.project_wake import project_sender_line
 from openhands.agent_server.server_context import ServerContext, get_server_context
 from openhands.sdk import Message, TextContent
 from openhands.sdk.conversation.state import ConversationExecutionStatus
@@ -60,6 +62,12 @@ from openhands.sdk.errors import (
 )
 from openhands.sdk.event import Event, ReactionEvent
 from openhands.sdk.event.ask_user import AskUserAnswerEvent
+from openhands.sdk.event.user_input import (
+    ASK_USER_CHOICE,
+    ASK_USER_WORDS,
+    UserInputAnswerEvent,
+)
+from openhands.sdk.user_input import AnswerValue, UserInputAnswer
 
 
 event_read_router = APIRouter(
@@ -77,28 +85,19 @@ _GATEWAY_RUN_TIMEOUT_SECONDS = 120.0
 
 def normalize_datetime_to_server_timezone(dt: datetime) -> datetime:
     """
-    Normalize datetime to server timezone for consistent comparison with events.
+    Normalize a filter datetime to UTC for comparison with event timestamps.
 
-    Event timestamps are stored as naive datetimes in server local time.
-    This function ensures filter datetimes are also naive in server local time
-    so they can be compared correctly.
-
-    If the datetime has timezone info, convert to server native timezone and
-    strip the tzinfo to make it naive.
-    If it's naive (no timezone), assume it's already in server timezone.
+    Event timestamps are ISO strings in UTC with an explicit offset (older
+    naive ones are converted when read). A naive filter datetime is assumed to
+    be in server local time.
 
     Args:
         dt: Input datetime (may be timezone-aware or naive)
 
     Returns:
-        Naive datetime in server local time
+        Timezone-aware datetime in UTC
     """
-    if dt.tzinfo is not None:
-        # Timezone-aware: convert to server native timezone, then make naive
-        return dt.astimezone(None).replace(tzinfo=None)
-    else:
-        # Naive datetime: assume it's already in server timezone
-        return dt
+    return dt.astimezone(UTC)
 
 
 @event_read_router.get(
@@ -139,7 +138,7 @@ async def search_conversation_events(
         datetime | None,
         Query(title="Filter: event timestamp < this datetime"),
     ] = None,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> JSONResponse:
     """Search / List local events"""
 
@@ -201,7 +200,7 @@ async def count_conversation_events(
         datetime | None,
         Query(title="Filter: event timestamp < this datetime"),
     ] = None,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> int:
     """Count local events matching the given filters"""
     # Normalize timezone-aware datetimes to server timezone
@@ -226,7 +225,7 @@ async def count_conversation_events(
 )
 async def get_conversation_event(
     event_id: str,
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> Event:
     """Get a local event given an id"""
     event = await event_service.get_event(event_id)
@@ -238,7 +237,7 @@ async def get_conversation_event(
 @event_read_router.get("")
 async def batch_get_conversation_events(
     event_ids: list[str],
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> list[Event | None]:
     """Get a batch of local events given their ids, returning null for any
     missing item."""
@@ -249,7 +248,7 @@ async def batch_get_conversation_events(
 @event_read_router.post("/batch")
 async def batch_get_conversation_events_via_post(
     event_ids: list[str],
-    event_service: EventService = Depends(get_event_service),
+    event_service: EventService = Depends(get_read_event_service),
 ) -> list[Event | None]:
     """Browser-safe form of the batch get above.
 
@@ -286,8 +285,16 @@ async def send_message(
     With ``sender_conversation_id``, the saved message records
     ``sender: "conversation:<id hex>"`` and opens with a line telling the
     receiving agent which conversation sent it, so agents and UIs can tell it
-    from the user's words. The sender must be another existing conversation
-    (422 otherwise).
+    from the user's words. The sender must be another existing conversation,
+    and a sender in a project may only message its own project's
+    conversations (422 otherwise).
+
+    With ``message_id``, the request can be sent again after a lost or failed
+    response: the message is saved once, under that id. Sending it again with
+    ``run`` starts a run only while the conversation is idle and the message is
+    still the latest one the agent would read; otherwise it answers 200 without
+    starting one. If the message still waits for a run then, as in a paused
+    conversation or with a later message saved after it, call the /run endpoint.
     """
     content = list(request.content)
     sender: str | None = None
@@ -295,14 +302,22 @@ async def send_message(
         if context.conversation_service is None:
             raise Unavailable("Conversation service is not available")
         try:
-            header = await sender_message_header(
+            sender_line = await sender_message_line(
                 context.conversation_service,
                 request.sender_conversation_id,
                 conversation_id,
             )
+            sender_line = (
+                await project_sender_line(
+                    context.conversation_service,
+                    request.sender_conversation_id,
+                    event_service.stored.tags,
+                )
+                or sender_line
+            )
         except SenderError as e:
             raise Unprocessable(str(e))
-        content.insert(0, TextContent(text=header))
+        content.insert(0, TextContent(text=sender_line))
         sender = conversation_sender(request.sender_conversation_id)
     message = Message(role=request.role, content=content)
     # The inner gateway route holds the lock for its whole turn; refuse before
@@ -310,7 +325,9 @@ async def send_message(
     _refuse_during_gateway_run(event_service)
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
-        await event_service.send_message(message, request.run, sender=sender)
+        await event_service.send_message(
+            message, request.run, sender=sender, message_id=request.message_id
+        )
     return Success()
 
 
@@ -338,6 +355,8 @@ async def _gateway_run_endpoint(
 ) -> dict[str, Any]:
     if request.sender_conversation_id is not None:
         raise Unprocessable("A gateway turn is not sent by another conversation")
+    if request.message_id is not None:
+        raise Unprocessable("A gateway turn does not take a message_id")
     event_service, deadline = context
     return await run_gateway_message(request, event_service, deadline=deadline)
 
@@ -471,30 +490,20 @@ async def require_feature_enabled(
         {
             Invalid: "There is no such message to react to",
             NotFound: "Item not found",
-            Conflict: "Conversation reactions are turned off",
         }
     ),
 )
 async def react_to_message(
     request: ReactionRequest,
     event_service: EventService = Depends(get_event_service),
-    settings_store: FileSettingsStore = Depends(get_settings_store),
 ) -> ReactionEvent:
     """Add or remove the user's emoji reaction on a message.
 
     The reaction is saved as a `ReactionEvent` and streamed like other events;
     it does not run the agent. While tool calls wait for their results (a
     pending confirmation) it is held back and saved once they are answered.
-    Without `target_event_id` it goes on the agent's latest message. Needs
-    the `conversation_reactions` feature on;
-    unlike the agent's tools, which a conversation gets when it starts, this
-    check follows the switch at once.
+    Without `target_event_id` it goes on the agent's latest message.
     """
-    await require_feature_enabled(
-        settings_store,
-        "conversation_reactions",
-        "Conversation reactions are turned off",
-    )
     try:
         return await event_service.react(
             request.emoji, request.target_event_id, removed=request.removed
@@ -505,6 +514,63 @@ async def react_to_message(
         raise Invalid(str(exc))
 
 
+user_input_router = APIRouter(
+    prefix="/conversations/{conversation_id}/user_input", tags=["Events"]
+)
+
+
+@user_input_router.post(
+    "/{request_id}/answer",
+    responses=error_responses(
+        {
+            Invalid: "That request is not waiting, or the answer does not fit it",
+            NotFound: "Item not found",
+            Conflict: "Decision cards are turned off",
+            RateLimited: "Answer saved but server run capacity is full",
+        }
+    ),
+)
+async def answer_user_input(
+    request_id: str,
+    answer: UserInputAnswer,
+    event_service: EventService = Depends(get_event_service),
+    settings_store: FileSettingsStore = Depends(get_settings_store),
+) -> UserInputAnswerEvent:
+    """Answer the request waiting on the user, and run the agent.
+
+    The answer is MCP elicitation's: `accept` with the filled form, `decline`
+    (the user skips it) or `cancel`. It is saved as a `UserInputAnswerEvent`,
+    which clients use to show the card as answered, followed by a user message
+    the agent reads; then the agent runs. `request_id` must be the pending
+    request: one the user already answered, by the card or by writing in the
+    chat, is refused (400), and so is an answer that does not fit its form.
+    There is no field for another conversation to answer on the user's
+    behalf. Needs the `ask_user` feature on; this check follows the switch at
+    once.
+    """
+    return await _answer(event_service, settings_store, request_id, answer)
+
+
+async def _answer(
+    event_service: EventService,
+    settings_store: FileSettingsStore,
+    request_id: str,
+    answer: UserInputAnswer,
+) -> UserInputAnswerEvent:
+    await require_feature_enabled(
+        settings_store, "ask_user", "Decision cards are turned off"
+    )
+    _refuse_during_gateway_run(event_service)
+    async with event_service._gateway_run_lock:
+        _refuse_during_gateway_run(event_service)
+        try:
+            return await event_service.answer_user_input(request_id, answer)
+        except ServiceInactive:
+            raise
+        except ValueError as exc:
+            raise Invalid(str(exc))
+
+
 ask_user_router = APIRouter(
     prefix="/conversations/{conversation_id}/ask_user", tags=["Events"]
 )
@@ -512,6 +578,7 @@ ask_user_router = APIRouter(
 
 @ask_user_router.post(
     "/answer",
+    deprecated=True,
     responses=error_responses(
         {
             Invalid: "That question is not waiting for an answer",
@@ -526,34 +593,56 @@ async def answer_ask_user(
     event_service: EventService = Depends(get_event_service),
     settings_store: FileSettingsStore = Depends(get_settings_store),
 ) -> AskUserAnswerEvent:
-    """Answer the agent's pending `ask_user` question, and run the agent.
+    """Answer the agent's pending `ask_user` question by option index.
 
-    Pick an option (`option_index`), give words (`text`), or both. The answer
-    is saved as an `AskUserAnswerEvent`, which clients use to show the card as
-    answered, followed by a user message the agent reads; then the agent runs.
-    `ask_id` must be the pending question: one the user already answered,
-    by a tap or by writing in the chat, is refused (400). There is no field
-    for another conversation to answer on the user's behalf. Needs the
-    `ask_user` feature on; this check follows the switch at once.
+    Saves the same `UserInputAnswerEvent` as the `user_input` route and
+    returns it in this route's older shape.
+
+    Deprecated since v1.74.0 and scheduled for removal in v1.79.0.
+    Use ``POST /conversations/{conversation_id}/user_input/{request_id}/answer``
+    instead.
     """
-    await require_feature_enabled(
-        settings_store, "ask_user", "Decision cards are turned off"
-    )
-    _refuse_during_gateway_run(event_service)
-    async with event_service._gateway_run_lock:
-        _refuse_during_gateway_run(event_service)
-        try:
-            return await event_service.answer_ask(
-                request.ask_id, request.option_index, request.text
+    content: dict[str, AnswerValue] = {}
+    label: str | None = None
+    if request.option_index is not None:
+        pending = event_service.pending_user_input()
+        choice = (
+            pending.choice
+            if pending is not None and pending.request_id == request.ask_id
+            else None
+        )
+        if choice is None:
+            raise Invalid("That question is not waiting for an answer.")
+        if request.option_index >= len(choice.options):
+            raise Invalid(
+                f"The question has {len(choice.options)} options; "
+                f"there is no option {request.option_index}."
             )
-        except ServiceInactive:
-            raise
-        except ValueError as exc:
-            raise Invalid(str(exc))
+        label = choice.options[request.option_index].const
+        content[ASK_USER_CHOICE] = label
+    words = (request.text or "").strip()
+    if words:
+        content[ASK_USER_WORDS] = words
+    event = await _answer(
+        event_service,
+        settings_store,
+        request.ask_id,
+        UserInputAnswer(action="accept", content=content or None),
+    )
+    return AskUserAnswerEvent(
+        id=event.id,
+        timestamp=event.timestamp,
+        parent_id=event.parent_id,
+        ask_id=request.ask_id,
+        option_index=request.option_index,
+        option_label=label,
+        text=words or None,
+    )
 
 
 event_router = APIRouter()
 event_router.include_router(event_read_router)
 event_router.include_router(event_write_router)
 event_router.include_router(reaction_router)
+event_router.include_router(user_input_router)
 event_router.include_router(ask_user_router)

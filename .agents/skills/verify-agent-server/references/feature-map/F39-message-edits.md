@@ -34,7 +34,7 @@ Routes: none of its own (the flag's routes are F18's).
 - `F39.tool`: a real model that asked the user a question, then got the answer, edits the question: one agent `MessageEditEvent` targets its earlier message, its `text` strikes the question with `~~` and carries an `[Edit:` note, and the stored message is unchanged.
 - `F39.agent-sees`: with an `llm-stub` recorder, the requests after an edit carry the message as first written plus the `edit_message` call and its `Edited.` result, and nothing else for the edit.
 - `F39.miss`: an `old_str` the agent never wrote answers an error observation (`old_str is not in any of your messages`) and records no `MessageEditEvent`.
-- `F39.reaction-quotes-edit`: with `conversation_reactions` also on, a user's reaction on the edited message keeps the edited text in `target_text_ending`.
+- `F39.reaction-quotes-edit`: a user's reaction on the edited message keeps the edited text in `target_text_ending`.
 
 ## How to get to it (agent POV)
 
@@ -59,7 +59,7 @@ Preconditions:
 - **The feature flag (`F39.flag-gates`).**
   ```sh
   control-agent-server api GET /api/settings/experimental \
-    --check 3.key eq message_edits --check 3.enabled eq false --save F39.flag-gates/list
+    --check 1.key eq message_edits --check 1.enabled eq false --save F39.flag-gates/list
   OFF=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
   control-agent-server api PATCH /api/settings/experimental/message_edits --json '{"enabled": true}' \
     --expect 200 --check enabled eq true
@@ -76,21 +76,27 @@ Preconditions:
   control-agent-server llm preset deepseek
   EC=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
   control-agent-server conversation send "$EC" --wait --timeout 300 --text 'QA_F39_TOOL I need a port for the demo server. Ask me which port to use, in one short question, and wait for my answer.'
+  TEXT=llm_message.content.0.text
   ASK=$(control-agent-server api GET "/api/conversations/$EC/events/search" --query kind=MessageEvent \
-    --query source=agent --query sort_order=TIMESTAMP_DESC --query limit=1 --field items.0.id)
-  ASKED=$(control-agent-server api GET "/api/conversations/$EC/events/$ASK" --field llm_message.content.0.text)
+    --query source=agent --query sort_order=TIMESTAMP_DESC --query limit=1 --field items.0.id 2>/dev/null) || {
+    TEXT=action.message
+    ASK=$(control-agent-server api GET "/api/conversations/$EC/events/search" --query kind=ActionEvent \
+      --query source=agent --query sort_order=TIMESTAMP_DESC --query limit=1 --field items.0.id)
+    control-agent-server api GET "/api/conversations/$EC/events/$ASK" --check action.kind eq FinishAction
+  }
+  ASKED=$(control-agent-server api GET "/api/conversations/$EC/events/$ASK" --field "$TEXT")
   control-agent-server conversation send "$EC" --wait --timeout 300 --text 'Use 8080. Your question is answered now, so edit it the way the edit_message tool describes, then reply ok.'
   control-agent-server api GET "/api/conversations/$EC/events/search" --query kind=MessageEditEvent \
     --check items len-eq 1 --check items.0.source eq agent --check items.0.target_event_id eq "$ASK" \
     --check items.0.text contains '~~' --check items.0.text contains '[Edit:' --save F39.tool/edit
   control-agent-server api GET "/api/conversations/$EC/events/$ASK" \
-    --check llm_message.content.0.text eq "$ASKED" --save F39.tool/message-unchanged
+    --check "$TEXT" eq "$ASKED" --save F39.tool/message-unchanged
   ```
   The edit targets the agent's question, captured before the answer, and the
   question's stored text is exactly what it was: the edit lives only in the
-  new event. deepseek asks with a plain message; if a model asks through its
-  `finish` instead, `ASK` is that `finish` `ActionEvent` (read `kind=ActionEvent`
-  and compare `action.message`).
+  new event. A model may ask with a plain message or through its `finish`;
+  when no agent `MessageEvent` exists, `ASK` is that `finish` `ActionEvent`
+  and the recipe compares `action.message`.
 - **What the model sees (`F39.agent-sees`, `F39.miss`).** The prompt is
   observable only at the provider, so an `llm-stub` records it: the stub asks
   a question, then on the next turn edits a sentence it never wrote (a miss),
@@ -124,13 +130,12 @@ Preconditions:
 - **A reaction quotes the edited text (`F39.reaction-quotes-edit`).**
   Requires: `F39.agent-sees`
   ```sh
-  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' --expect 200
   ASK=$(control-agent-server api GET "/api/conversations/$SC/events/search" --query kind=MessageEditEvent --field items.0.target_event_id)
   control-agent-server api POST "/api/conversations/$SC/reactions" --json "{\"emoji\": \"+1\", \"target_event_id\": \"$ASK\"}" \
     --expect 200 --check target_text_ending eq 'QA_F39_ASK ~~Should I use port 8080?~~ [Edit: Using 8080.]' \
     --save F39.reaction-quotes-edit/reaction
   ```
-  The reactions route follows its own flag; the edit decides the text.
+  The reactions route needs no switch; the edit decides the text.
 
 ## Gotchas
 

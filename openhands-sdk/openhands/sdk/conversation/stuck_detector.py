@@ -11,6 +11,7 @@ from openhands.sdk.event import (
     MessageEvent,
     ObservationBaseEvent,
     ObservationEvent,
+    UserRejectObservation,
 )
 from openhands.sdk.logger import get_logger
 
@@ -234,7 +235,7 @@ class StuckDetector:
                 events, len(events)
             )
             widths = Counter(
-                action.llm_response_id
+                action.llm_batch_id
                 for action in last_actions
                 if isinstance(action, ActionEvent)
             )
@@ -268,6 +269,14 @@ class StuckDetector:
                     for i, obs in enumerate(remaining)
                     if isinstance(obs, ObservationBaseEvent)
                     and obs.tool_call_id == action.tool_call_id
+                    and (
+                        not isinstance(
+                            obs,
+                            (AgentErrorEvent, ObservationEvent, UserRejectObservation),
+                        )
+                        or obs.action_id is None
+                        or obs.action_id == action.id
+                    )
                 ),
                 None,
             )
@@ -283,8 +292,8 @@ class StuckDetector:
             ):
                 break
             # Parallel calls are one attempt: the model sees their errors together.
-            if action.llm_response_id != counted_response:
-                counted_response = action.llm_response_id
+            if action.llm_batch_id != counted_response:
+                counted_response = action.llm_batch_id
                 streak += 1
         return streak
 
@@ -322,7 +331,7 @@ class StuckDetector:
         can look like a loop before the model has seen any of their errors.
         """
         response_ids = [
-            action.llm_response_id
+            action.llm_batch_id
             for action in actions
             if isinstance(action, ActionEvent) and action.action is None
         ]
@@ -383,6 +392,7 @@ class StuckDetector:
             for observation in last_observations
             if isinstance(observation, AgentErrorEvent)
             and observation.tool_call_id == action.tool_call_id
+            and observation.action_id in (None, action.id)
         )
         assert isinstance(error, AgentErrorEvent)
 

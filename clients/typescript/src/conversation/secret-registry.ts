@@ -101,8 +101,11 @@ export class SecretRegistry {
   /** Map of secret key to secret source */
   private secretSources: Map<string, SecretSource> = new Map();
 
-  /** Cache of successfully exported values for masking */
-  private exportedValues: Map<string, string> = new Map();
+  /**
+   * Every value exported for each key, for masking. A shell keeps a value it
+   * was given after the secret rotates, so earlier values stay masked.
+   */
+  private exportedValues: Map<string, Set<string>> = new Map();
 
   /**
    * Add or update secrets in the registry.
@@ -174,33 +177,31 @@ export class SecretRegistry {
    * @returns Dictionary of environment variables to export (key -> value)
    */
   getSecretsAsEnvVars(command: string): Record<string, string> {
-    const foundSecrets = this.findSecretsInText(command);
+    const entries: Array<[string, string]> = [];
 
-    if (foundSecrets.size === 0) {
-      return {};
-    }
-
-    const envVars: Record<string, string> = {};
-
-    for (const key of foundSecrets) {
-      const source = this.secretSources.get(key);
-      if (!source) continue;
-
+    const found = this.findSecretsInText(command);
+    for (const [key, source] of this.secretSources) {
+      if (!found.has(key)) continue;
       const value = source.getValue();
       if (value) {
-        envVars[key] = value;
-        this.exportedValues.set(key, value);
+        entries.push([key, value]);
+        let values = this.exportedValues.get(key);
+        if (!values) this.exportedValues.set(key, (values = new Set()));
+        values.add(value);
       }
     }
 
-    return envVars;
+    // fromEntries makes every key an own property, `__proto__` included.
+    return Object.fromEntries(entries);
   }
 
   /**
    * Mask secret values in the given text.
    *
-   * This method uses the currently exported values to ensure comprehensive masking.
-   * It replaces all known secret values with '<secret-hidden>'.
+   * Masks the current value of every registered secret, and every value
+   * already exported for it. Every character inside an occurrence of one of
+   * those values is hidden, overlapping occurrences included; each maximal run
+   * of overlapping occurrences becomes one '<secret-hidden>'.
    *
    * @param text - The text to mask secrets in
    * @returns Text with secret values replaced by <secret-hidden>
@@ -210,29 +211,36 @@ export class SecretRegistry {
       return text;
     }
 
-    let maskedText = text;
-
-    // Mask using currently exported values
-    for (const value of this.exportedValues.values()) {
-      if (value) {
-        // Use a global replace
-        maskedText = maskedText.split(value).join('<secret-hidden>');
-      }
-    }
-
-    // Also try to get fresh values from sources (in case they weren't exported yet)
+    const known = new Set<string>();
     for (const [key, source] of this.secretSources) {
-      try {
-        const value = source.getValue();
-        if (value && !this.exportedValues.has(key)) {
-          maskedText = maskedText.split(value).join('<secret-hidden>');
-        }
-      } catch {
-        // Ignore errors when trying to mask - we'll use cached values
-      }
+      const value = source.getValue();
+      if (value) known.add(value);
+      for (const exported of this.exportedValues.get(key) ?? []) known.add(exported);
     }
 
-    return maskedText;
+    // Occurrences as [start, end) intervals, then overlapping ones merged.
+    const intervals: Array<[number, number]> = [];
+    for (const value of known) {
+      for (let at = text.indexOf(value); at !== -1; at = text.indexOf(value, at + 1)) {
+        intervals.push([at, at + value.length]);
+      }
+    }
+    if (intervals.length === 0) return text;
+    intervals.sort((a, b) => a[0] - b[0]);
+
+    let masked = '';
+    let kept = 0;
+    let [runStart, runEnd] = intervals[0];
+    for (const [start, end] of intervals.slice(1)) {
+      if (start < runEnd) {
+        runEnd = Math.max(runEnd, end);
+        continue;
+      }
+      masked += text.slice(kept, runStart) + '<secret-hidden>';
+      kept = runEnd;
+      [runStart, runEnd] = [start, end];
+    }
+    return masked + text.slice(kept, runStart) + '<secret-hidden>' + text.slice(runEnd);
   }
 
   /**
@@ -254,20 +262,13 @@ export class SecretRegistry {
    * @returns Serialized registry state
    */
   serialize(exposeSecrets: boolean = false): Record<string, string | null> {
-    const result: Record<string, string | null> = {};
-
-    for (const [key, source] of this.secretSources) {
-      if (source.kind === 'callable') {
-        // Callable secrets can't be serialized
-        result[key] = null;
-      } else if (exposeSecrets) {
-        result[key] = source.getValue();
-      } else {
-        result[key] = '**********';
-      }
-    }
-
-    return result;
+    const entries = Array.from(this.secretSources, ([key, source]): [string, string | null] => {
+      // Callable secrets can't be serialized
+      if (source.kind === 'callable') return [key, null];
+      return [key, exposeSecrets ? source.getValue() : '**********'];
+    });
+    // fromEntries makes every key an own property, `__proto__` included.
+    return Object.fromEntries(entries);
   }
 
   /**

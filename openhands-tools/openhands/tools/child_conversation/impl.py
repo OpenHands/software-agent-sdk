@@ -14,6 +14,7 @@ from openhands.sdk.conversation.request import (
 )
 from openhands.sdk.logger import get_logger
 from openhands.sdk.tool.tool import ToolExecutor
+from openhands.sdk.utils.internal_credential import internal_credential_headers
 from openhands.tools.child_conversation.definition import (
     StartChildConversationAction,
     StartChildConversationObservation,
@@ -50,7 +51,7 @@ def default_launch_url(parent_conversation_id: UUID) -> str:
 
 
 def session_api_key_headers() -> dict[str, str]:
-    """Auth header for the launcher, taken from the agent-server's own env.
+    """Auth header for a launcher other than this server, from the env.
 
     The key identifies this server to its launcher, as it does for the
     server's webhook subscribers. ``launch_url`` is chosen by whoever assembles
@@ -63,6 +64,18 @@ def session_api_key_headers() -> dict[str, str]:
         if value:
             return {SESSION_API_KEY_HEADER: value}
     return {}
+
+
+def server_auth_headers(url: str) -> dict[str, str]:
+    """Auth header for a request to ``url``.
+
+    The in-memory internal credential is only ever sent to this server, never
+    to a custom launcher or server URL.
+    """
+    base = internal_server_url()
+    if url == base or url.startswith(f"{base}/"):
+        return internal_credential_headers()
+    return session_api_key_headers()
 
 
 def response_detail(response: httpx.Response) -> str:
@@ -86,7 +99,7 @@ class StartChildConversationExecutor(
     contract (``StartChildConversationRequest`` in,
     ``StartChildConversationResponse`` out) and where to send it. By default it
     targets the agent-server that runs this tool, authenticated with that
-    server's own session API key from the environment.
+    server's in-memory internal credential.
     """
 
     def __init__(
@@ -119,7 +132,7 @@ class StartChildConversationExecutor(
                 timeout=self.timeout, transport=self._transport
             ) as client:
                 response = client.post(
-                    url, json=payload, headers=session_api_key_headers()
+                    url, json=payload, headers=server_auth_headers(url)
                 )
             response.raise_for_status()
             result = StartChildConversationResponse.model_validate(response.json())

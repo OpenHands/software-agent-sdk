@@ -8,11 +8,13 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-from pydantic import PrivateAttr
+from pydantic import PrivateAttr, SecretStr
 
+from openhands.sdk import LLM, Agent
 from openhands.sdk.event import ActionEvent
 from openhands.sdk.llm import LLMResponse, Message, MessageToolCall, TextContent
 from openhands.sdk.llm.streaming import TokenCallbackType
+from openhands.sdk.security import toolshield_helpers as th
 from openhands.sdk.security.risk import SecurityRisk
 from openhands.sdk.security.toolshield_llm_analyzer import (
     ToolShieldLLMSecurityAnalyzer,
@@ -944,6 +946,19 @@ class TestToolShieldHelpers:
         result = th.safety_experiences_for_mcp_config(config)
         assert "terminal" in result.lower()
         assert "no-such-tool" not in result.lower()
+
+
+def test_mcp_tools_from_config_reads_agent_mcp_config():
+    agent = Agent.model_validate(
+        {
+            "llm": LLM(usage_id="test-llm", model="test-model", api_key=SecretStr("k")),
+            "mcp_config": {"filesystem": {"command": "npx", "args": ["fs-mcp"]}},
+        }
+    )
+    assert th.mcp_tools_from_config(agent.mcp_config) == [
+        "terminal-mcp",
+        "filesystem-mcp",
+    ]
 
 
 # ---------------------------------------------------------------------------

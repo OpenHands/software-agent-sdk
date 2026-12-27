@@ -1,6 +1,6 @@
 {
   "__expected__": {
-    "schema_version": 10,
+    "schema_version": 11,
     "agent_kind": "acp",
     "acp_server": "claude-code",
     "acp_model": "fixture-v6-acp-model"

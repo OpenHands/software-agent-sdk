@@ -44,7 +44,7 @@ Routes: `GET /api/conversations/{runtime_conversation_id}/git/changes`,
 - `F15.changes-subdir-paths`: `changes` for a subdirectory of a repository lists only the changes under it, tracked and untracked alike, as paths relative to the requested directory.
 - `F15.non-repo`: on a plain directory, a missing directory and a non-repository file every operation answers 200 with an empty result (`[]`, `{"original": null, "modified": null}`, `{"commits": [], "has_more": false}`); a repository without commits lists its files as `ADDED` and has no commits.
 - `F15.diff`: `diff` for a modified file returns the base text as `original` and the disk text as `modified` (final newline dropped on both sides), an untracked file has `original` `""`, and an explicit `ref` moves the base.
-- `F15.diff-commit`: `commit=<sha>` returns the file as that commit changed it, read from git objects: `original` from the first parent (empty for the root commit or an added file), `modified` from the commit (empty for a file it deleted), also for files no longer on disk and for abbreviated SHAs.
+- `F15.diff-commit`: `commit=<sha>` returns the file as that commit changed it, read from git objects: `original` from the first parent (empty for the root commit or an added file), `modified` from the commit (empty for a file it deleted), also for files no longer on disk and for abbreviated SHAs; a directory at the path on either side counts as empty (known bug #7322: the side holds a `git show` tree listing).
 - `F15.diff-errors`: `ref` together with `commit` is 400, a non-hex `commit` 422, an unknown commit or ref 400, a missing file 400, a file over 1 MiB 400, and no `path` 422.
 - `F15.diff-whitespace`: an unchanged file with leading indentation or trailing blank lines diffs to identical `original` and `modified`, so a file that `changes` does not list shows no diff.
 - `F15.diff-deleted-file`: the working-tree diff of a file that `changes` lists as `DELETED` returns its base text as `original` and `""` as `modified`; a path missing both on disk and at the base is still 400 `File does not exist`.
@@ -404,6 +404,37 @@ Preconditions:
   an 8-character prefix, added `README.md`; the delete commit renders the
   deleted file's old text although it is gone from disk; the rename's new
   path is all `modified`.
+- **A file replaced by a directory (`F15.diff-commit`), known bug #7322.**
+  On a copy, one commit replaces the file `src/util.py` with a directory
+  holding `src/util.py/intro`, and the next turns it back into a file.
+  ```sh
+  cp -r "$REPO" "$F/swap"
+  git -C "$F/swap" rm -q src/util.py
+  mkdir "$F/swap/src/util.py"
+  printf 'QA intro\n' > "$F/swap/src/util.py/intro"
+  git -C "$F/swap" add src/util.py/intro
+  git -C "$F/swap" commit -qm 'QA file to directory'
+  CD=$(git -C "$F/swap" rev-parse HEAD)
+  git -C "$F/swap" rm -rq src/util.py
+  printf 'QA file again\n' > "$F/swap/src/util.py"
+  git -C "$F/swap" add src/util.py
+  git -C "$F/swap" commit -qm 'QA directory to file'
+  CF=$(git -C "$F/swap" rev-parse HEAD)
+  control-agent-server api GET /api/git/diff --query path="$F/swap/src/util.py/intro" --query commit="$CD" --expect 200 \
+    --check original eq '' --check modified eq 'QA intro'
+  control-agent-server api GET /api/git/diff --query path="$F/swap/src/util.py" --query commit="$CD" --expect 200 \
+    --check original eq "$(git -C "$REPO" show HEAD:src/util.py)" --check modified eq '' --save F15.diff-commit/file-to-dir # bug: status eq 200 && response.body.modified matches '^tree [0-9a-f]+:src/util.py'
+  control-agent-server api GET /api/git/diff --query path="$F/swap/src/util.py" --query commit="$CF" --expect 200 \
+    --check original eq '' --check modified eq 'QA file again' --save F15.diff-commit/dir-to-file # bug: status eq 200 && response.body.original matches '^tree [0-9a-f]+:src/util.py'
+  ```
+  The change list marks the replaced file `DELETED` (and later `ADDED`), so
+  its diff has the file's text on the file side and `""` on the directory
+  side, like any deleted or added file; the child `intro` renders as an
+  added file (both directory sides are marked; the first one stops the
+  bullet today). Today the directory side holds `tree <sha>:src/util.py`, a
+  blank line and `intro`: `_show_file_at_rev` sizes the path with
+  `git cat-file -s`, which also succeeds for a tree, and `git show` then
+  prints the listing. Fix proposed in #7335.
 - **Diff errors (`F15.diff-errors`).**
   ```sh
   control-agent-server api GET /api/git/diff --query path="$REPO/README.md" --query ref=HEAD --query commit="$C2" \

@@ -47,7 +47,7 @@ class TestAppendLLMConvertibleEvent:
 
     def test_append_observation_event(self) -> None:
         view = View()
-        obs = create_observation_event(tool_call_id="tc_1")
+        obs = create_observation_event("tc_1")
         view.append_event(obs)
 
         assert len(view) == 1

@@ -9,8 +9,9 @@ Unversioned "current" aliases (for example ``deepseek-chat``, ``kimi-for-coding`
 stay. When a new version lands, drop the oldest one in the same line.
 """
 
-# GPT: gpt-6.2, gpt-6.1, gpt-6 and gpt-5.6. Codex: gpt-5.3-codex and gpt-5.2-codex.
+# GPT: 6.3, 6.2, 6.1, 6 and 5.6. Codex: 5.3 and 5.2.
 VERIFIED_OPENAI_MODELS = [
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-sol",
@@ -46,12 +47,13 @@ VERIFIED_MISTRAL_MODELS = [
     "devstral-medium-2512",
 ]
 
-# Gemini 4: Argon, Carbon and Hydrogen. Pro: 3.1. Flash: 3.8 and 3.7.
+# Gemini 4: Argon, Carbon, Hydrogen and Neon. Pro: 3.1. Flash: 3.8 and 3.7.
 # Flash-lite: 3.5 and 3.1.
 VERIFIED_GEMINI_MODELS = [
     "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
+    "gemini-4-neon",
     "gemini-3.1-pro",
     "gemini-3.1-pro-preview",
     "gemini-3.8-flash",
@@ -86,8 +88,9 @@ VERIFIED_MINIMAX_MODELS = [
     "minimax-m2.7",
 ]
 
-# GLM 5.3 and 5.2.
+# GLM 5.4, 5.3 and 5.2.
 VERIFIED_GLM_MODELS = [
+    "glm-5.4",
     "glm-5.3",
     "glm-5.3-flash",
     "glm-5.3-flashx",
@@ -98,6 +101,7 @@ VERIFIED_GLM_MODELS = [
 VERIFIED_NVIDIA_MODELS = [
     "nemotron-3.5-lightning-30b-a3b",
     "nemotron-3.5-super-vl-120b-a12b",
+    "nemotron-3.5-bolt-e4b",
     "nemotron-3-nano",
     "nemotron-3-nano-omni-30b-a3b-reasoning",
     "nemotron-3-super-120b-a12b",
@@ -146,6 +150,7 @@ VERIFIED_OPENROUTER_MODELS = [
     "google/gemini-4-argon",
     "google/gemini-4-carbon",
     "google/gemini-4-hydrogen",
+    "google/gemini-4-neon",
     "google/gemini-3.1-pro-preview",
     "google/gemini-3.8-flash",
     "google/gemini-3.7-flash",
@@ -154,6 +159,7 @@ VERIFIED_OPENROUTER_MODELS = [
     "moonshotai/kimi-k3",
     "moonshotai/kimi-k2.7-code",
     "mistralai/devstral-2512",
+    "qwen/qwen3.8-2.4t-a95b",
     "z-ai/glm-5.3",
     "z-ai/glm-5.3-flash",
     "z-ai/glm-5.3-flashx",
@@ -218,9 +224,9 @@ VERIFIED_OPENHANDS_MODELS = [
     "kimi-k2.7-code",
     "devstral-2512",
     "devstral-medium-2512",
-    "glm-5.3",
+    # The proxy does not serve ``glm-5.3`` or ``glm-5.3-flashx``; they stay in
+    # the GLM, OpenRouter and DigitalOcean lists.
     "glm-5.3-flash",
-    "glm-5.3-flashx",
     "glm-5.2",
     "nemotron-3.5-lightning-30b-a3b",
     "nemotron-3-nano",

@@ -137,6 +137,9 @@ def test_openrouter_reasoning_effort_follows_supported_params(model):
         ("anthropic/claude-sonnet-4-5", True),
         ("anthropic/claude-sonnet-4-6", True),
         ("anthropic/claude-haiku-4-5", True),
+        # Claude Sonnet 5.5 uses adaptive thinking, not manual extended thinking.
+        ("claude-sonnet-5-5", False),
+        ("anthropic/claude-sonnet-5-5", False),
         # Models that don't support extended thinking
         ("claude-3-7-sonnet", False),
         ("claude-sonnet-4", False),
@@ -151,6 +154,22 @@ def test_extended_thinking_support(model, expected_extended_thinking):
     """Test that extended thinking models are correctly identified."""
     features = get_features(model)
     assert features.supports_extended_thinking == expected_extended_thinking
+
+
+@pytest.mark.parametrize(
+    "model,thinking_mode,prompt_cache",
+    [
+        ("openrouter/anthropic/claude-sonnet-4.6", "manual", True),
+        ("openrouter/anthropic/claude-haiku-4.5", "manual", True),
+        ("openrouter/anthropic/claude-sonnet-5.5", "adaptive", True),
+        ("openrouter/anthropic/claude-haiku-5.5", "none", True),
+    ],
+)
+def test_openrouter_dotted_claude_versions(model, thinking_mode, prompt_cache):
+    """OpenRouter ids spell Claude versions with dots; match the hyphenated rules."""
+    features = get_features(model)
+    assert features.thinking_mode == thinking_mode
+    assert features.supports_prompt_cache == prompt_cache
 
 
 @pytest.mark.parametrize(
@@ -191,6 +210,11 @@ def test_extended_thinking_support(model, expected_extended_thinking):
         ("claude-sonnet-5", True),
         ("anthropic/claude-sonnet-5", True),
         ("litellm_proxy/anthropic/claude-sonnet-5", True),
+        # Claude Sonnet 5.5 supports prompt caching across raw, direct-provider,
+        # and proxy-prefixed forms.
+        ("claude-sonnet-5-5", True),
+        ("anthropic/claude-sonnet-5-5", True),
+        ("litellm_proxy/anthropic/claude-sonnet-5-5", True),
         # User-facing model names (no provider prefix)
         ("anthropic.claude-3-5-sonnet-20241022", True),
         ("anthropic.claude-3-haiku-20240307", True),
@@ -333,6 +357,23 @@ def test_metadata_drives_adaptive_thinking_and_sampling():
     assert features.supports_extended_thinking is False
     assert features.supports_sampling_params is False
     assert features.supports_prompt_cache is True
+
+
+def test_claude_sonnet_5_5_uses_adaptive_thinking():
+    """Claude Sonnet 5.5 runs adaptive thinking by default and must not be
+    forced onto the manual extended-thinking path used by Sonnet 4.5/4.6."""
+    for model in (
+        "claude-sonnet-5-5",
+        "anthropic/claude-sonnet-5-5",
+        "claude-sonnet-5-5-20250929",
+        "vertex_ai/claude-sonnet-5-5",
+        "bedrock/anthropic.claude-sonnet-5-5",
+    ):
+        features = get_features(model)
+        assert features.thinking_mode == "adaptive", model
+        assert features.supports_extended_thinking is False, model
+        assert features.supports_prompt_cache is True, model
+        assert features.sources["thinking_mode"] == "sdk", model
 
 
 def test_gemini_metadata_does_not_enable_explicit_prompt_cache():
@@ -839,6 +880,37 @@ def test_owned_vision_capability_survives_stale_registry(model):
     )
     assert features.supports_vision
     assert features.sources["supports_vision"] == "sdk"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "deepseek-v4-1-flash",
+        "deepseek-v4-1-flash-1017",
+        "deepseek-v4-1-flash-1017-uncensored",
+        "deepseek-v4-1-flash-uncensored",
+        "openai/deepseek-v4-1-flash",
+        "openai/deepseek-v4-1-flash-1017",
+        "openai/deepseek-v4-1-flash-1017-uncensored",
+        "litellm_proxy/deepseek-v4-1-flash-1017",
+    ],
+)
+def test_hyphenated_deepseek_v4_1_flash_ids_are_vision_capable(model):
+    features = get_features(model)
+    assert features.supports_vision
+    assert features.sources["supports_vision"] == "sdk"
+    assert features.send_reasoning_content
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "e2ee-deepseek-v4-1-flash-1017",
+        "openai/e2ee-deepseek-v4-1-flash-1017-uncensored",
+    ],
+)
+def test_e2ee_deepseek_v4_1_flash_variants_stay_text_only(model):
+    assert not get_features(model).supports_vision
 
 
 @pytest.mark.parametrize("value", [True, False])

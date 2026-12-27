@@ -1,9 +1,14 @@
-import { HttpClient } from './http-client';
+import { HttpClient, type FetchLike, type CallOptions } from './http-client';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
 import type { SubAgentsRequest, SubAgentsResponse } from '../models/api';
 
 export interface SubAgentsClientOptions {
   host: string;
   apiKey?: string;
+  apiKeyProvider?: ApiKeyProvider;
+  authScheme?: AuthScheme;
+  /** Sends every HTTP request. Defaults to the global `fetch`. */
+  fetch?: FetchLike;
   timeout?: number;
 }
 
@@ -25,6 +30,9 @@ export class SubAgentsClient {
     this.client = new HttpClient({
       baseUrl: this.host,
       apiKey: this.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
+      fetch: options.fetch,
       timeout: options.timeout || 60000,
     });
   }
@@ -34,8 +42,15 @@ export class SubAgentsClient {
    *
    * Merged first-wins by name with precedence project > user > builtin.
    */
-  async getSubAgents(request: SubAgentsRequest = {}): Promise<SubAgentsResponse> {
-    const response = await this.client.post<SubAgentsResponse>('/api/sub-agents', request);
+  async getSubAgents(
+    request: SubAgentsRequest = {},
+    callOptions?: CallOptions
+  ): Promise<SubAgentsResponse> {
+    const response = await this.client.post<SubAgentsResponse>(
+      '/api/sub-agents',
+      request,
+      callOptions
+    );
     return response.data;
   }
 

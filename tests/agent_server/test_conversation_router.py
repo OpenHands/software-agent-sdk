@@ -32,6 +32,7 @@ from openhands.agent_server.models import (
     SendMessageRequest,
     StartConversationRequest,
 )
+from openhands.agent_server.project_service import ProjectService
 from openhands.agent_server.utils import utc_now
 from openhands.sdk import LLM, Agent, TextContent, Tool
 from openhands.sdk.agent.acp_agent import ACPAgent
@@ -100,6 +101,8 @@ def sample_conversation_info():
 def mock_conversation_service():
     """Create a mock ConversationService for testing."""
     service = AsyncMock(spec=ConversationService)
+    service.projects = AsyncMock(spec=ProjectService)
+    service.projects.member_of.return_value = None
     return service
 
 
@@ -135,6 +138,48 @@ def sample_start_conversation_request():
     )
 
 
+@pytest.mark.parametrize(
+    ("action", "archived"), (("archive", True), ("unarchive", False))
+)
+def test_set_conversation_archive_state(
+    client, mock_conversation_service, sample_conversation_info, action, archived
+):
+    mock_conversation_service.set_conversation_archived.return_value = (
+        sample_conversation_info.model_copy(
+            update={"archived_at": utc_now() if archived else None}
+        )
+    )
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_info.id}/{action}"
+        )
+        assert response.status_code == 200
+        assert (response.json()["archived_at"] is not None) == archived
+        mock_conversation_service.set_conversation_archived.assert_awaited_once_with(
+            sample_conversation_info.id, archived=archived
+        )
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_archive_conversation_not_found(client, mock_conversation_service):
+    conversation_id = uuid4()
+    mock_conversation_service.set_conversation_archived.return_value = None
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.post(f"/api/conversations/{conversation_id}/archive")
+        assert response.status_code == 404
+    finally:
+        client.app.dependency_overrides.clear()
+
+
 def test_search_conversations_default_params(
     client, mock_conversation_service, sample_conversation_info
 ):
@@ -161,7 +206,7 @@ def test_search_conversations_default_params(
 
         # Verify service was called with default parameters
         mock_conversation_service.search_conversations.assert_called_once_with(
-            None, 100, None, ConversationSortOrder.CREATED_AT_DESC
+            None, 100, None, ConversationSortOrder.CREATED_AT_DESC, False
         )
     finally:
         client.app.dependency_overrides.clear()
@@ -227,6 +272,7 @@ def test_search_conversations_with_all_params(
                 "limit": 50,
                 "status": ConversationExecutionStatus.IDLE.value,
                 "sort_order": ConversationSortOrder.UPDATED_AT_DESC.value,
+                "archived": True,
             },
         )
 
@@ -241,6 +287,7 @@ def test_search_conversations_with_all_params(
             50,
             ConversationExecutionStatus.IDLE,
             ConversationSortOrder.UPDATED_AT_DESC,
+            True,
         )
     finally:
         client.app.dependency_overrides.clear()
@@ -311,7 +358,27 @@ def test_count_conversations_no_filter(client, mock_conversation_service):
         assert response.json() == 5
 
         # Verify service was called with no status filter
-        mock_conversation_service.count_conversations.assert_called_once_with(None)
+        mock_conversation_service.count_conversations.assert_called_once_with(
+            None, False
+        )
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_count_conversations_with_archived_filter(client, mock_conversation_service):
+    mock_conversation_service.count_conversations.return_value = 2
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.get("/api/conversations/count", params={"archived": "true"})
+
+        assert response.status_code == 200
+        assert response.json() == 2
+        mock_conversation_service.count_conversations.assert_called_once_with(
+            None, True
+        )
     finally:
         client.app.dependency_overrides.clear()
 
@@ -337,7 +404,7 @@ def test_count_conversations_with_status_filter(client, mock_conversation_servic
 
         # Verify service was called with status filter
         mock_conversation_service.count_conversations.assert_called_once_with(
-            ConversationExecutionStatus.RUNNING
+            ConversationExecutionStatus.RUNNING, False
         )
     finally:
         client.app.dependency_overrides.clear()
@@ -2000,7 +2067,9 @@ def test_update_conversation_success(
     """Test update_conversation endpoint with successful update."""
 
     # Mock the service response - update successful
-    mock_conversation_service.update_conversation.return_value = True
+    mock_conversation_service.projects.update_conversation_from_client.return_value = (
+        True
+    )
 
     client.app.dependency_overrides[get_conversation_service] = lambda: (
         mock_conversation_service
@@ -2018,8 +2087,10 @@ def test_update_conversation_success(
         assert data["success"] is True
 
         # Verify service was called with correct parameters
-        mock_conversation_service.update_conversation.assert_called_once()
-        call_args = mock_conversation_service.update_conversation.call_args
+        mock_conversation_service.projects.update_conversation_from_client.assert_called_once()
+        call_args = (
+            mock_conversation_service.projects.update_conversation_from_client.call_args
+        )
         assert call_args[0][0] == sample_conversation_id
         assert call_args[0][1].title == "Updated Conversation Title"
     finally:
@@ -2031,7 +2102,9 @@ def test_update_conversation_not_found(
 ):
     """An unknown conversation is 404, not 200 with success=false."""
 
-    mock_conversation_service.update_conversation.return_value = False
+    mock_conversation_service.projects.update_conversation_from_client.return_value = (
+        False
+    )
 
     client.app.dependency_overrides[get_conversation_service] = lambda: (
         mock_conversation_service
@@ -2047,7 +2120,7 @@ def test_update_conversation_not_found(
         assert response.status_code == 404
 
         # Verify service was called
-        mock_conversation_service.update_conversation.assert_called_once()
+        mock_conversation_service.projects.update_conversation_from_client.assert_called_once()
     finally:
         client.app.dependency_overrides.clear()
 
@@ -2937,6 +3010,88 @@ def test_switch_conversation_llm_not_found(
         client.app.dependency_overrides.clear()
 
 
+def test_switch_conversation_reasoning_effort_success(
+    client, mock_conversation_service, mock_event_service, sample_conversation_id
+):
+    mock_conversation_service.get_event_service.return_value = mock_event_service
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/switch_reasoning_effort",
+            json={"effort": "low"},
+        )
+
+        assert response.status_code == 200
+        mock_event_service.switch_reasoning_effort.assert_awaited_once_with("low")
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_switch_conversation_reasoning_effort_allows_null_default(
+    client, mock_conversation_service, mock_event_service, sample_conversation_id
+):
+    mock_conversation_service.get_event_service.return_value = mock_event_service
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/switch_reasoning_effort",
+            json={"effort": None},
+        )
+
+        assert response.status_code == 200
+        mock_event_service.switch_reasoning_effort.assert_awaited_once_with(None)
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_switch_conversation_reasoning_effort_invalid_returns_400(
+    client, mock_conversation_service, mock_event_service, sample_conversation_id
+):
+    mock_event_service.switch_reasoning_effort.side_effect = ValueError(
+        "The current model does not support configurable reasoning effort."
+    )
+    mock_conversation_service.get_event_service.return_value = mock_event_service
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/switch_reasoning_effort",
+            json={"effort": "low"},
+        )
+
+        assert response.status_code == 400
+        assert "does not support" in response.json()["detail"]
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_switch_conversation_reasoning_effort_not_found(
+    client, mock_conversation_service, sample_conversation_id
+):
+    mock_conversation_service.get_event_service.return_value = None
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/switch_reasoning_effort",
+            json={"effort": "low"},
+        )
+
+        assert response.status_code == 404
+    finally:
+        client.app.dependency_overrides.clear()
+
+
 def test_switch_conversation_llm_resolves_provider_connection(
     client, mock_conversation_service, mock_event_service, sample_conversation_id
 ):
@@ -3623,6 +3778,46 @@ def test_runtime_requires_existing_conversation(
     assert response.status_code == 404
 
 
+def test_start_conversation_on_archived_id_returns_conflict(
+    client, mock_conversation_service
+):
+    """Archived start/resume is a 409, matching the Docker runtime.
+
+    Previously the archived record was re-composed into a 200 response for a
+    conversation that was never started.
+    """
+    from openhands.agent_server.conversation_service import ConversationArchivedError
+
+    mock_conversation_service.start_conversation.side_effect = (
+        ConversationArchivedError(
+            "Conversation is archived; unarchive it before using its runtime"
+        )
+    )
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    request = StartConversationRequest(
+        agent=Agent(
+            llm=LLM(model="gpt-4o", api_key=SecretStr("test-key"), usage_id="t"),
+            tools=[],
+        ),
+        workspace=LocalWorkspace(working_dir="/tmp/test"),
+        conversation_id=uuid4(),
+    )
+
+    try:
+        response = client.post(
+            "/api/conversations",
+            json=request.model_dump(mode="json"),
+        )
+
+        assert response.status_code == 409
+        assert "archived" in response.json()["detail"]
+    finally:
+        client.app.dependency_overrides.clear()
+
+
 def test_condense_conversation_without_condenser_returns_409(
     client, mock_conversation_service, sample_conversation_id
 ):
@@ -3640,6 +3835,26 @@ def test_condense_conversation_without_condenser_returns_409(
         assert response.status_code == 409
         assert response.json()["detail"] == (
             "Cannot condense conversation: No condenser configured"
+        )
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_unload_conversations(client, mock_conversation_service):
+    mock_conversation_service.unload_conversations.return_value = (2, 1)
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+    try:
+        response = client.post("/api/conversations/unload", json={"timeout_seconds": 7})
+        assert response.status_code == 200
+        assert response.json() == {"unloaded": 2, "trajectories_pending": 1}
+        mock_conversation_service.unload_conversations.assert_awaited_once_with(7.0)
+        assert (
+            client.post(
+                "/api/conversations/unload", json={"timeout_seconds": 0}
+            ).status_code
+            == 422
         )
     finally:
         client.app.dependency_overrides.clear()
