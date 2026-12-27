@@ -785,7 +785,7 @@ Preconditions:
   done
   control-agent-server api GET /api/settings/experimental --expect 200 --check . not-contains '"enabled": true' \
     --save F18.experimental-switch/all-off
-  jq -e '[.experimental_features[]] == [false, false, false, false, false, false]' "$S"
+  jq -e '.experimental_features | length == 7 and all(.[]; . == false)' "$S"
   control-agent-server api GET /api/projects --expect 404
   ```
   `factories` and `factory_dashboards` add no tool to a new conversation. Each switch is
@@ -1192,6 +1192,12 @@ Preconditions:
   turning it on changes nothing under Customize until
   [OpenHands/OpenHands#20198](https://github.com/OpenHands/OpenHands/pull/20198)
   (issue [#20050](https://github.com/OpenHands/OpenHands/issues/20050)) lands.
+- Agent Canvas main reads `message_queue` (merged
+  [OpenHands/OpenHands#20755](https://github.com/OpenHands/OpenHands/pull/20755)):
+  with the switch on, its composer offers **Send when it finishes** while a
+  turn runs and holds the message in the browser until the turn ends. Canvas
+  pins Agent Server 1.73.1, which does not list the switch, so Canvas users
+  get it only once Canvas moves its pin to a release that lists it.
 - Settings and secrets live in `OH_PERSISTENCE_DIR` (launched runs:
   `<run>/home/.openhands/settings.json` and `secrets.json`), not next to the
   conversations. The stores re-read the files on every request, so a heredoc

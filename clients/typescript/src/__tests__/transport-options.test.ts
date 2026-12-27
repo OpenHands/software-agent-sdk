@@ -218,4 +218,59 @@ describe('per-call signal on a GET request with a body', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('rejects with the abort reason when the signal aborts while the request is being set up', async () => {
+    let requests = 0;
+    const server = http.createServer((_req, res) => {
+      requests += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[null]');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    try {
+      const bash = new BashClient({ host: `http://127.0.0.1:${port}` });
+      const controller = new AbortController();
+      const reason = new Error('stop during setup');
+
+      const pending = bash.batchGetEvents(['e1'], { signal: controller.signal });
+      controller.abort(reason);
+
+      await expect(pending).rejects.toBe(reason);
+      expect(requests).toBe(0);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('rejects with the abort reason when the signal aborts while credentials resolve', async () => {
+    let requests = 0;
+    const server = http.createServer((_req, res) => {
+      requests += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[null]');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const controller = new AbortController();
+    const reason = new Error('stop while authenticating');
+    try {
+      const bash = new BashClient({
+        host: `http://127.0.0.1:${port}`,
+        apiKeyProvider: async () => {
+          controller.abort(reason);
+          return 'key';
+        },
+      });
+
+      const pending = bash.batchGetEvents(['e1'], { signal: controller.signal });
+
+      await expect(pending).rejects.toBe(reason);
+      expect(requests).toBe(0);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
