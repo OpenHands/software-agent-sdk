@@ -88,7 +88,7 @@ def test_handler_emits_request_and_accepts_matching_answer(tmp_path):
 
     def run_handler() -> None:
         result["decision"] = service._handle_subagent_confirmation(
-            "task_1", sub_conversation, pending
+            "task_1", sub_conversation, pending, "bash-runner"
         )
 
     thread = threading.Thread(target=run_handler, daemon=True)
@@ -98,6 +98,7 @@ def test_handler_emits_request_and_accepts_matching_answer(tmp_path):
     request_event = parent.events[0]
     assert isinstance(request_event, SubAgentConfirmationRequest)
     assert request_event.sub_conversation_id == str(sub_id)
+    assert request_event.subagent_type == "bash-runner"
     assert request_event.actions[0].tool_name == "terminal"
     assert request_event.actions[0].arguments == {"command": "echo a1"}
 
@@ -127,7 +128,7 @@ def test_handler_rejects_stale_action_ids_and_keeps_waiting(tmp_path):
 
     def run_handler() -> None:
         result["decision"] = service._handle_subagent_confirmation(
-            "task_1", sub_conversation, pending
+            "task_1", sub_conversation, pending, "bash-runner"
         )
 
     thread = threading.Thread(target=run_handler, daemon=True)
@@ -174,7 +175,7 @@ def test_interrupt_resolves_pending_request_and_stops_waiting(tmp_path):
 
     def run_handler() -> None:
         result["decision"] = service._handle_subagent_confirmation(
-            "task_1", sub_conversation, pending
+            "task_1", sub_conversation, pending, "bash-runner"
         )
 
     thread = threading.Thread(target=run_handler, daemon=True)

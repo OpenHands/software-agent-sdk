@@ -2551,6 +2551,7 @@ class EventService:
         task_id: str,
         sub_conversation: Any,
         pending: list[ActionEvent],
+        subagent_type: str = "",
     ) -> bool | None:
         conversation = self._conversation
         if conversation is None:
@@ -2585,6 +2586,7 @@ class EventService:
                 SubAgentConfirmationRequest(
                     sub_conversation_id=sub_id,
                     task_id=task_id,
+                    subagent_type=subagent_type,
                     actions=actions,
                 )
             )
