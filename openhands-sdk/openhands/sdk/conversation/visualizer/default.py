@@ -22,6 +22,7 @@ from openhands.sdk.event import (
     MessageEditEvent,
     MessageEvent,
     ObservationEvent,
+    ObservationPrunedEvent,
     PauseEvent,
     ReactionEvent,
     SystemPromptEvent,
@@ -251,6 +252,10 @@ EVENT_VISUALIZATION_CONFIG: dict[type[Event], EventVisualizationConfig] = {
     ),
     MessageEditEvent: EventVisualizationConfig(
         title="Message Edit",
+        color=_SYSTEM_COLOR,
+    ),
+    ObservationPrunedEvent: EventVisualizationConfig(
+        title="Observation Pruned",
         color=_SYSTEM_COLOR,
     ),
     ReactionEvent: EventVisualizationConfig(

@@ -24,6 +24,12 @@ from openhands.sdk.tool.builtins.invoke_skill import (
     InvokeSkillObservation,
     InvokeSkillTool,
 )
+from openhands.sdk.tool.builtins.prune_last_result import (
+    PruneLastResultAction,
+    PruneLastResultExecutor,
+    PruneLastResultObservation,
+    PruneLastResultTool,
+)
 from openhands.sdk.tool.builtins.switch_llm import (
     SwitchLLMAction,
     SwitchLLMExecutor,
@@ -61,6 +67,7 @@ BUILT_IN_TOOL_CLASSES = {
     **{tool.__name__: tool for tool in BUILT_IN_TOOLS},
     ThinkTool.__name__: ThinkTool,
     InvokeSkillTool.__name__: InvokeSkillTool,
+    PruneLastResultTool.__name__: PruneLastResultTool,
     SwitchLLMTool.__name__: SwitchLLMTool,
     VisionInspectTool.__name__: VisionInspectTool,
     ClassifyAndSwitchLLMTool.__name__: ClassifyAndSwitchLLMTool,
@@ -95,6 +102,10 @@ __all__ = [
     "InvokeSkillAction",
     "InvokeSkillObservation",
     "InvokeSkillExecutor",
+    "PruneLastResultTool",
+    "PruneLastResultAction",
+    "PruneLastResultObservation",
+    "PruneLastResultExecutor",
     "SwitchLLMTool",
     "SwitchLLMAction",
     "SwitchLLMObservation",
