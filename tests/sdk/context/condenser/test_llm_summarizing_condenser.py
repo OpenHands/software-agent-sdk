@@ -21,7 +21,11 @@ from openhands.sdk.context.condenser.llm_summarizing_condenser import (
 )
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import Event, LLMConvertibleEvent
-from openhands.sdk.event.condenser import Condensation, CondensationRequest
+from openhands.sdk.event.condenser import (
+    Condensation,
+    CondensationRequest,
+    CondensationSummaryEvent,
+)
 from openhands.sdk.event.llm_convertible import MessageEvent, SystemPromptEvent
 from openhands.sdk.llm import (
     LLM,
@@ -1284,17 +1288,24 @@ async def test_token_pressure_preserves_unanswered_message(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("with_summary", [False, True])
 async def test_hard_reset_cannot_forget_only_request(
-    mock_llm: LLM, asynchronous: bool
+    mock_llm: LLM, asynchronous: bool, with_summary: bool
 ) -> None:
     condenser = default_condenser(mock_llm)
     cast(Any, mock_llm).set_mock_response_content("Summary")
     agent_llm = MagicMock(spec=LLM)
     agent_llm.effective_max_input_tokens = 100
     agent_llm.get_token_count.return_value = 200
-    view = View.from_events([_system_prompt_event(), message_event("x" * 800)])
+    history: list[Event] = [_system_prompt_event()]
+    if with_summary:
+        history.append(CondensationSummaryEvent(summary="Previous summary"))
+    history.append(message_event("x" * 800))
+    view = View.from_events(history)
     with pytest.raises(NoCondensationAvailableException):
         if asynchronous:
             await condenser.acondense(view, agent_llm)
         else:
             condenser.condense(view, agent_llm)
+    cast(MagicMock, mock_llm).generate.assert_not_called()
+    cast(AsyncMock, mock_llm.agenerate).assert_not_called()

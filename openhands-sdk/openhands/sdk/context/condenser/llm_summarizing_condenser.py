@@ -386,20 +386,18 @@ class LLMSummarizingCondenser(RollingCondenser):
         """Keep the system prompt first and any pending request last."""
         system_idx = _leading_system_prompt_index(view.events)
         start = system_idx + 1 if system_idx is not None else 0
-        end = len(view)
-        # Manual condensation can pass a prefix cut before a pending tool
-        # call. Its last user message has already received a response.
-        if _ends_with_user_message(
-            view
-        ) and Reason.TOKENS in self.get_condensation_reasons(view, agent_llm):
-            end -= 1
-        events = view.events[start:end]
-        # Replacing a summary cannot make an oversized request fit.
-        if end < len(view) and all(
-            isinstance(e, CondensationSummaryEvent) for e in events
-        ):
-            return [], start
-        return events, start
+        # A manual reset can see a prefix cut before a pending tool call,
+        # so a trailing user message alone does not imply token pressure.
+        if _ends_with_user_message(view):
+            reasons = self.get_condensation_reasons(view, agent_llm)
+            if Reason.TOKENS in reasons:
+                history = view.events[start:-1]
+                if all(isinstance(e, CondensationSummaryEvent) for e in history):
+                    raise NoCondensationAvailableException(
+                        "No history left to condense before the pending user message."
+                    )
+                return history, start
+        return view.events[start:], start
 
     @observe(ignore_inputs=["view", "agent_llm"])
     def hard_context_reset(
@@ -414,8 +412,6 @@ class LLMSummarizingCondenser(RollingCondenser):
         trimming down the contents until a summary can be generated.
         """
         forgotten_events, summary_offset = self._hard_reset_range(view, agent_llm)
-        if not forgotten_events:
-            return None
 
         max_event_str_length: int | None = None
         attempts_remaining: int = self.hard_context_reset_max_retries
@@ -564,8 +560,6 @@ class LLMSummarizingCondenser(RollingCondenser):
     ) -> Condensation | None:
         """Async variant of :meth:`hard_context_reset`."""
         forgotten_events, summary_offset = self._hard_reset_range(view, agent_llm)
-        if not forgotten_events:
-            return None
 
         max_event_str_length: int | None = None
         attempts_remaining: int = self.hard_context_reset_max_retries
