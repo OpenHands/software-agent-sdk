@@ -1558,3 +1558,54 @@ def test_materialize_is_invalid_when_a_selected_tool_cannot_run(
 
     assert response.status_code == 200
     assert response.json()["valid"] is valid
+
+
+def test_save_agent_profile_openapi_exposes_typed_discriminated_union(client):
+    """POST /api/agent-profiles/{name} publishes the typed AgentProfile union
+    (not an opaque additionalProperties: true object) while keeping the
+    runtime 422 error shape unchanged.
+    """
+    schema = client.app.openapi()
+    post_op = schema["paths"]["/api/agent-profiles/{name}"]["post"]
+    req_schema = post_op["requestBody"]["content"]["application/json"]["schema"]
+
+    assert req_schema.get("additionalProperties") is not True
+    one_of = req_schema.get("oneOf")
+    assert one_of is not None and len(one_of) == 2
+
+    components = schema["components"]["schemas"]
+    variants = {
+        components[entry["$ref"].rsplit("/", 1)[-1]]["properties"]["agent_kind"][
+            "const"
+        ]: components[entry["$ref"].rsplit("/", 1)[-1]]
+        for entry in one_of
+    }
+    assert set(variants) == {"openhands", "acp"}
+
+    oh_schema = variants["openhands"]
+    acp_schema = variants["acp"]
+
+    assert "llm_profile_ref" in oh_schema.get("required", [])
+    assert "llm_profile_ref" not in acp_schema.get("properties", {})
+    assert oh_schema.get("additionalProperties") is False
+    assert acp_schema.get("additionalProperties") is False
+
+    # Runtime validation still preserves the variant-prefixed 422 error detail
+    # and allows omitting `name` (the path parameter is authoritative).
+    invalid = client.post(
+        "/api/agent-profiles/x",
+        json={
+            "agent_kind": "openhands",
+            "llm_profile_ref": "Default",
+            "scope": "personal",
+        },
+    )
+    assert invalid.status_code == 422
+    assert invalid.json()["detail"][0]["loc"] == ["openhands", "scope"]
+    assert invalid.json()["detail"][0]["type"] == "extra_forbidden"
+
+    valid = client.post(
+        "/api/agent-profiles/x",
+        json={"agent_kind": "openhands", "llm_profile_ref": "Default"},
+    )
+    assert valid.status_code == 201

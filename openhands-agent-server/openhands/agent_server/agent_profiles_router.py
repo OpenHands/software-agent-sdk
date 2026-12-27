@@ -6,16 +6,23 @@ reference-bearing :class:`~openhands.sdk.profiles.AgentProfile` union and keeps 
 pointer-only — unlike the LLM ``/activate`` it must **not** write
 ``agent_settings`` (the creation-time-only contract).
 
-``POST /{name}/materialize`` performs a dry-run resolve of a stored profile, or
-of a draft body, and returns
+Create/save is name-in-path via ``POST /api/agent-profiles/{name}`` (returning
+``201 Created``); ``POST`` on the ``/api/agent-profiles`` collection is not
+offered (returns ``405``). The path ``name`` is authoritative and overrides any
+``name`` in the request body. ``DELETE /{name}`` is idempotent (returns ``200``
+even when the profile does not exist).
+
+``POST /{name}/materialize`` performs a dry-run resolve of a stored profile (or
+of a draft body), returning
 :class:`~openhands.sdk.profiles.AgentProfileDiagnostics` (never raises on
-dangling refs — those appear in the body).
+dangling refs — those appear in the body; returns ``404`` when the named stored
+profile does not exist).
 """
 
 import asyncio
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Path, status
+from fastapi import APIRouter, Body, Depends, Path, status
 from pydantic import BaseModel, ConfigDict, Field, PlainValidator, ValidationError
 
 from openhands.agent_server.config import Config
@@ -104,6 +111,30 @@ def _raw_profile_payload(value: Any) -> dict[str, Any] | None:
     if value is not None and not isinstance(value, dict):
         raise ValueError("profile must be an object")
     return value
+
+
+def _raw_save_profile_payload(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError("profile must be an object")
+    return value
+
+
+# Kept raw at runtime so incoming payloads go through the same migrations and
+# safe_validation_error_detail formatting as before, while OpenAPI advertises
+# the typed ``agent_kind``-discriminated ``AgentProfile`` union schema.
+SaveAgentProfileBody = Annotated[
+    dict[str, Any],
+    Body(
+        description=(
+            "Agent profile payload to create or overwrite under the path `name`. "
+            "Discriminated by `agent_kind`: the `'openhands'` variant requires "
+            "`llm_profile_ref`, the `'acp'` variant carries no `llm_profile_ref`, "
+            "and unknown fields are rejected. The path `name` is authoritative and "
+            "overrides any `name` in the body (which may be omitted)."
+        ),
+    ),
+    PlainValidator(_raw_save_profile_payload, json_schema_input_type=AgentProfile),
+]
 
 
 class MaterializeAgentProfileRequest(BaseModel):
@@ -345,6 +376,10 @@ def list_agent_profiles(
 ) -> AgentProfileListResponse:
     """List all stored agent profiles and the active pointer.
 
+    Only ``GET`` is offered on the ``/api/agent-profiles`` collection (``POST``
+    on the collection is not offered and returns ``405``); create or overwrite a
+    profile via ``POST /api/agent-profiles/{name}``.
+
     Some profile is always active: with no valid pointer, ``default`` is
     activated, and seeded from the current ``agent_settings`` when absent.
     """
@@ -404,15 +439,29 @@ def _validate_profile_payload(
     "/{name}",
     response_model=AgentProfileMutationResponse,
     status_code=status.HTTP_201_CREATED,
+    responses={
+        409: {
+            "description": (
+                "Profile limit reached or case-only name collision with an "
+                "existing profile"
+            )
+        }
+    },
 )
 def save_agent_profile(
     name: ProfileName,
-    body: dict[str, Any],
+    body: SaveAgentProfileBody,
     store: AgentProfileStore = Depends(get_agent_profile_store),
 ) -> AgentProfileMutationResponse:
-    """Save an ``AgentProfile`` under ``name`` (overwriting a namesake).
+    """Create or overwrite an ``AgentProfile`` under ``name`` (returns 201).
 
-    The path ``name`` is authoritative — it overrides any ``name`` in the body.
+    Create/save is name-in-path via ``POST /api/agent-profiles/{name}``
+    (``POST`` on the ``/api/agent-profiles`` collection is not offered). The
+    path ``name`` is authoritative — it overrides any ``name`` in the body (and
+    ``name`` may be omitted from the request body). The payload is discriminated
+    by ``agent_kind`` (``'openhands'`` requires ``llm_profile_ref``; ``'acp'``
+    carries no ``llm_profile_ref``), and unknown fields are rejected with 422.
+
     The profile is secret-free at rest (#4017), so no cipher/encryption is
     involved. Returns 409 if creating a new profile would exceed
     ``MAX_AGENT_PROFILES``, or if ``name`` differs only in case from a stored
@@ -453,7 +502,7 @@ def delete_agent_profile(
     stores: ServerStores = Depends(get_stores),
     cipher: Cipher | None = Depends(get_cipher),
 ) -> AgentProfileMutationResponse:
-    """Delete a stored profile (idempotent).
+    """Delete a stored profile (idempotent — returns 200 even on a missing name).
 
     If the deleted profile was the active one, ``default`` becomes active,
     reseeded from the settings when it was the one deleted. If
@@ -594,11 +643,13 @@ async def materialize_agent_profile(
     """Preview the launch of a profile; return a diagnostics report.
 
     Previews the stored profile ``name``, or ``body.profile`` when given (so an
-    editor can preview before saving), with the same resolve and finalize as a
-    launch, against the runtime this server launches into. Dangling references
-    are reported in the body (valid=False) rather than raising — the only error
-    statuses are 404 (unknown stored profile), 409 (settings.json exists but
-    cannot be read) and 422 (invalid draft).
+    editor can preview a draft body before saving), with the same resolve and
+    finalize as a launch, against the runtime this server launches into.
+    Returns ``404`` when no draft body is supplied and the named stored profile
+    does not exist. Dangling references are reported in the body (``valid=False``)
+    rather than raising — the only error statuses are 404 (unknown stored
+    profile), 409 (settings.json exists but cannot be read) and 422 (invalid
+    draft).
     resolved_settings is redacted (no raw secrets).
     """
     if body is not None and body.profile is not None:

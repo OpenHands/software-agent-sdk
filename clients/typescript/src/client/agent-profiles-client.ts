@@ -54,15 +54,21 @@ export interface ActivateAgentProfileResponse {
 /**
  * Client for the agent-server `/api/agent-profiles` endpoints.
  *
- * Mirrors `agent_profiles_router.py` in the OpenHands agent-server.
- * Error status codes surfaced via `HttpError.status`:
- * - 404: profile not found (get/rename/materialize)
- * - 409: profile limit exceeded (save) or new_name already exists (rename)
- * - 422: validation error (save)
+ * Mirrors `agent_profiles_router.py` in the OpenHands agent-server:
+ * - Create/save is `POST /api/agent-profiles/{name}` (returns 201), with the
+ *   path `name` authoritative over any `name` in the body. `POST` on the
+ *   `/api/agent-profiles` collection is not offered (returns 405).
+ * - `delete` is idempotent — a missing name resolves 200, not 404.
+ * - `materialize` returns 404 when the named profile does not exist (unless a
+ *   draft body is supplied to preview), and never raises on dangling LLM/MCP
+ *   refs; they are reported in the response body (`valid: false`,
+ *   `dangling_mcp_server_refs`), not as a 4xx.
  *
- * `delete` is idempotent — a missing name resolves 200, not 404. `materialize`
- * never raises on dangling LLM/MCP refs; they are reported in the response body
- * (`valid: false`, `dangling_mcp_server_refs`), not as a 4xx.
+ * Error status codes surfaced via `HttpError.status`:
+ * - 404: profile not found (get/rename/activate/materialize without draft)
+ * - 409: profile limit exceeded or case-only name collision (save), or
+ *   `new_name` already exists (rename)
+ * - 422: validation error (save/materialize)
  */
 export class AgentProfilesClient {
   public readonly host: string;
@@ -106,6 +112,13 @@ export class AgentProfilesClient {
     return response.data;
   }
 
+  /**
+   * Create or overwrite an agent profile via `POST /api/agent-profiles/{name}`
+   * (returns 201). `POST` on `/api/agent-profiles` (the collection) is not
+   * offered. The path `name` is authoritative and overrides any `name` in
+   * `profile`. Returns 409 on the profile limit or a case-only name collision,
+   * and 422 on schema validation errors.
+   */
   async saveAgentProfile(
     name: string,
     profile: AgentProfileSaveInput,
@@ -119,6 +132,10 @@ export class AgentProfilesClient {
     return response.data;
   }
 
+  /**
+   * Delete a stored profile via `DELETE /api/agent-profiles/{name}`.
+   * Idempotent: returns 200 even when the named profile does not exist.
+   */
   async deleteAgentProfile(
     name: string,
     callOptions?: CallOptions
@@ -162,7 +179,11 @@ export class AgentProfilesClient {
   }
 
   /**
-   * Dry-run resolve a profile's LLM/MCP references.
+   * Dry-run resolve a profile's LLM/MCP references via
+   * `POST /api/agent-profiles/{name}/materialize`.
+   *
+   * Evaluates the stored profile `name` — returning 404 when the named profile
+   * does not exist — or previews an unsaved `draft` body when supplied.
    * Returns an {@link AgentProfileDiagnostics} report; never raises on
    * dangling refs — those appear in the body with `valid: false`.
    *

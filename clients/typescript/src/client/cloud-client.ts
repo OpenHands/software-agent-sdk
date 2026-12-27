@@ -548,6 +548,16 @@ export class CloudClient extends OpenHandsClient {
     return this.get<Array<CloudAppConversation | null>>(`/api/v1/app-conversations?${params}`);
   }
 
+  /**
+   * Start a new cloud conversation via `POST /api/v1/app-conversations`.
+   *
+   * Returns a start-task ({@link CloudConversationStartTask}) whose `id` is the
+   * start-task id, **not** the conversation id. `app_conversation_id` starts as
+   * `null` while the task is `WORKING` and is populated only once the start
+   * task completes (`READY`); poll {@link getConversationStartTask} until then
+   * before calling conversation-scoped endpoints such as
+   * {@link downloadConversation}.
+   */
   createConversation(request: CloudConversationStartRequest): Promise<CloudConversationStartTask> {
     return this.post<CloudConversationStartTask>('/api/v1/app-conversations', request);
   }
@@ -613,6 +623,13 @@ export class CloudClient extends OpenHandsClient {
     });
   }
 
+  /**
+   * Fetch a conversation start-task via `GET /api/v1/app-conversations/start-tasks`.
+   *
+   * The endpoint requires `ids` as repeated query parameters, one per id
+   * (e.g. `?ids=<id1>&ids=<id2>`); comma-separated values (`?ids=<id1>,<id2>`)
+   * are rejected with HTTP 422 (`uuid_parsing`).
+   */
   async getConversationStartTask(taskId: string): Promise<CloudConversationStartTask | null> {
     const params = new URLSearchParams();
     params.append('ids', taskId);
