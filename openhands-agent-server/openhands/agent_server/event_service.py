@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 from uuid import UUID, uuid4
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.conversation_lease import (
@@ -166,6 +166,37 @@ def _without_skill_bodies(
         return event
     if agent.get("agent_context"):
         agent["agent_context"]["skills"] = []
+    return event
+
+
+def without_llm_headers(data: Any) -> Any:
+    """JSON without ``extra_headers`` on its LLMs (``model`` and
+    ``usage_id`` mark a serialized LLM)."""
+    if isinstance(data, dict):
+        is_llm = "model" in data and "usage_id" in data
+        return {
+            k: without_llm_headers(v)
+            for k, v in data.items()
+            if not (is_llm and k == "extra_headers")
+        }
+    if isinstance(data, list):
+        return [without_llm_headers(v) for v in data]
+    return data
+
+
+def hide_llm_headers[E: Event | dict](event: E) -> E:
+    """``event`` (a model or its JSON) for a reader: a state update with no
+    ``extra_headers`` on its LLMs, which can hold account ids (e.g.
+    ``chatgpt-account-id``). A copy; other events are returned as is."""
+    if isinstance(event, ConversationStateUpdateEvent):
+        value = event.value
+        if isinstance(value, BaseModel):
+            value = value.model_dump(mode="json")
+        return event.model_copy(update={"value": without_llm_headers(value)})
+    if isinstance(event, dict) and event.get("kind") == "ConversationStateUpdateEvent":
+        # A search leaves out null fields, so a cleared value has no "value".
+        if "value" in event:
+            return cast(E, {**event, "value": without_llm_headers(event["value"])})
     return event
 
 

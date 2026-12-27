@@ -23,7 +23,8 @@ from fastapi.security import (
 from pydantic import TypeAdapter, ValidationError
 from starlette.requests import HTTPConnection
 
-from openhands.agent_server.auth import Principal, authenticate
+from openhands.agent_server.access import authorize
+from openhands.agent_server.auth import Principal, Role, authenticate
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
@@ -146,17 +147,23 @@ def check_session_api_key(
 
 
 def check_api_credential(
+    request: Request,
     config: Annotated[Config, Depends(get_config)],
     session_api_key: Annotated[str | None, Depends(_SESSION_API_KEY_HEADER)],
     bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_TOKEN)],
 ) -> Principal:
     """Auth gate for the regular ``/api/*`` routes: a session API key in
-    ``X-Session-API-Key``, or a signed JWT with the ``api`` scope in
-    ``Authorization: Bearer``. Returns who the caller was authenticated as."""
+    ``X-Session-API-Key``, or a signed JWT with the ``api`` or ``api:read``
+    scope in ``Authorization: Bearer``. A reader reaches only the routes that
+    read, and every write is logged (``access.py``). Returns who the caller
+    was authenticated as."""
     token = bearer.credentials if bearer else None
-    principal = authenticate(config, session_api_key, bearer_token=token)
+    principal = authenticate(
+        config, session_api_key, bearer_token=token, allow_read=True
+    )
     if principal is None:
         raise Unauthenticated()
+    authorize(config, principal, request)
     return principal
 
 
@@ -165,6 +172,7 @@ def get_workspace_session_store(context: _Context) -> WorkspaceSessionStore:
 
 
 def check_workspace_session(
+    request: Request,
     config: Annotated[Config, Depends(get_config)],
     header_key: Annotated[str | None, Depends(_SESSION_API_KEY_HEADER)],
     bearer: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_TOKEN)],
@@ -173,8 +181,8 @@ def check_workspace_session(
 ) -> None:
     """Auth dependency for the workspace static-file routes.
 
-    Accepts the regular credentials (``X-Session-API-Key`` or an ``api``-scope
-    bearer JWT) OR the ``oh_workspace_session_key`` cookie minted by
+    Accepts the regular credentials (``X-Session-API-Key`` or an ``api`` or
+    ``api:read`` bearer JWT) OR the ``oh_workspace_session_key`` cookie minted by
     ``POST /api/auth/workspace-session``.
     The cookie is required because browsers cannot attach custom headers to
     ``<iframe src>`` or ``<img src>`` requests, which is how the canvas
@@ -185,10 +193,12 @@ def check_workspace_session(
     sessions minted the cookie that way, and such cookies outlive an upgrade.
     """
     token = bearer.credentials if bearer else None
-    if authenticate(config, header_key, cookie_token, bearer_token=token) is not None:
-        return
-    if not sessions.is_valid(cookie_token):
+    principal = authenticate(
+        config, header_key, cookie_token, bearer_token=token, allow_read=True
+    ) or sessions.lookup(cookie_token)
+    if principal is None:
         raise Unauthenticated()
+    authorize(config, principal, request)
 
 
 def get_conversation_service(
@@ -250,8 +260,12 @@ async def get_event_service(
         ConversationService, Depends(get_conversation_service)
     ],
     registry: Annotated[ConversationRegistry, Depends(get_conversation_registry)],
+    principal: Annotated[Principal, Depends(check_api_credential)],
 ) -> EventService:
-    if registry.serves_persisted_event_reads(conversation_id):
+    # A reader reads the saved log and never wakes the conversation.
+    if principal.role is Role.READ or registry.serves_persisted_event_reads(
+        conversation_id
+    ):
         event_service = await conversation_service.get_persisted_event_service(
             conversation_id
         )
@@ -267,6 +281,7 @@ async def get_read_event_service(
     _request: Request,
     conversation_service: ConversationService = Depends(get_conversation_service),
     conversation_registry: ConversationRegistry = Depends(get_conversation_registry),
+    principal: Principal = Depends(check_api_credential),
 ) -> EventService:
     """Resolve a conversation's readable event history.
 
@@ -276,9 +291,11 @@ async def get_read_event_service(
     ``serves_persisted_event_reads`` behaviour: archived conversations are read
     from the shared persisted event log rather than 404ing.
     """
-    if isinstance(
-        conversation_registry, ConversationRegistry
-    ) and conversation_registry.serves_persisted_event_reads(conversation_id):
+    # A reader reads the saved log and never wakes the conversation.
+    if principal.role is Role.READ or (
+        isinstance(conversation_registry, ConversationRegistry)
+        and conversation_registry.serves_persisted_event_reads(conversation_id)
+    ):
         event_service = await conversation_service.get_persisted_event_service(
             conversation_id
         )

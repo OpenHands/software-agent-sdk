@@ -11,7 +11,6 @@ from fastapi.testclient import TestClient
 from openhands.agent_server.api import add_domain_error_handler
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_conversation_service
-from openhands.agent_server.event_service import EventService
 from openhands.agent_server.workspace_router import (
     conversation_workspace_url_path,
     workspace_router,
@@ -27,25 +26,23 @@ def client_factory(tmp_path):
         *,
         conversation_id: UUID,
         workspace_dir=None,
+        workspace=None,
     ) -> TestClient:
         app = FastAPI()
         add_domain_error_handler(app)
         app.include_router(workspace_router, prefix="/api")
 
         ws = workspace_dir if workspace_dir is not None else tmp_path
-        event_service = AsyncMock(spec=EventService)
-        event_service.stored = SimpleNamespace(
-            workspace=LocalWorkspace(working_dir=str(ws))
+        conversation = SimpleNamespace(
+            workspace=workspace or LocalWorkspace(working_dir=str(ws))
         )
 
         conversation_service = AsyncMock(spec=ConversationService)
 
-        async def _get_event_service(cid: UUID):
-            if cid == conversation_id:
-                return event_service
-            return None
+        async def _get_conversation(cid: UUID):
+            return conversation if cid == conversation_id else None
 
-        conversation_service.get_event_service.side_effect = _get_event_service
+        conversation_service.get_conversation.side_effect = _get_conversation
         app.dependency_overrides[get_conversation_service] = lambda: (
             conversation_service
         )
@@ -202,29 +199,17 @@ def test_symlink_pointing_inside_workspace_is_served(client_factory, tmp_path):
     assert resp.text == "hello via symlink"
 
 
-def test_non_local_workspace_returns_404(tmp_path):
+def test_non_local_workspace_returns_404(client_factory):
     """A conversation backed by a non-local workspace cannot be served."""
     from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
     cid = uuid4()
-    app = FastAPI()
-    add_domain_error_handler(app)
-    app.include_router(workspace_router, prefix="/api")
-
-    event_service = AsyncMock(spec=EventService)
-    event_service.stored = SimpleNamespace(
+    client = client_factory(
+        conversation_id=cid,
         workspace=RemoteWorkspace(
             host="https://example.invalid", working_dir="/workspace"
-        )
+        ),
     )
-    conversation_service = AsyncMock(spec=ConversationService)
-
-    async def _get_event_service(found_cid: UUID):
-        return event_service if found_cid == cid else None
-
-    conversation_service.get_event_service.side_effect = _get_event_service
-    app.dependency_overrides[get_conversation_service] = lambda: conversation_service
-    client = TestClient(app, raise_server_exceptions=False)
 
     resp = client.get(f"/api/conversations/{cid}/workspace/anything.txt")
 
@@ -254,3 +239,18 @@ def test_symlinked_index_html_outside_workspace_is_rejected(
     )
     assert resp.status_code == 400
     assert "secret data" not in resp.text
+
+
+def test_serving_a_file_never_wakes_the_conversation(client_factory, tmp_path):
+    """The saved record names the folder, so a reader can't wake an idle run."""
+    cid = uuid4()
+    (tmp_path / "page.html").write_text("<p>hi</p>")
+    client = client_factory(conversation_id=cid)
+    conversation_service = client.app.dependency_overrides[  # type: ignore[attr-defined]
+        get_conversation_service
+    ]()
+
+    resp = client.get(f"/api/conversations/{cid}/workspace/page.html")
+
+    assert resp.status_code == 200
+    conversation_service.get_event_service.assert_not_awaited()

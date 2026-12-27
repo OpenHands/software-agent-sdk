@@ -24,6 +24,7 @@ from pydantic import (
     model_validator,
 )
 
+from openhands.agent_server.access import reads
 from openhands.agent_server.dependencies import (
     get_cipher,
     get_provider_connections_store,
@@ -157,6 +158,7 @@ def _raise_if_connection_is_referenced(
 
 
 @provider_connections_router.get("", response_model=list[ProviderConnectionResponse])
+@reads
 def list_provider_connections(
     store: ProviderConnectionStore = Depends(get_provider_connections_store),
     cipher: Cipher | None = Depends(get_cipher),

@@ -12,6 +12,7 @@ from fastapi import (
     Query,
 )
 
+from openhands.agent_server.access import reads
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.dependencies import get_bash_event_service
 from openhands.agent_server.errors import error_responses
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 # bash event routes
 @bash_router.get("/bash_events/search")
+@reads
 async def search_bash_events(
     kind__eq: Literal["BashCommand", "BashOutput"] | None = None,
     command_id__eq: UUID | None = None,
@@ -75,6 +77,7 @@ async def search_bash_events(
 @bash_router.get(
     "/bash_events/{event_id}", responses=error_responses({NotFound: "Item not found"})
 )
+@reads
 async def get_bash_event(
     event_id: str,
     bash_event_service: BashEventService = Depends(get_bash_event_service),
@@ -87,6 +90,7 @@ async def get_bash_event(
 
 
 @bash_router.get("/bash_events/")
+@reads
 async def batch_get_bash_events(
     event_ids: list[str],
     bash_event_service: BashEventService = Depends(get_bash_event_service),

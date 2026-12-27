@@ -14,13 +14,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from openhands.agent_server.api import create_app
+from openhands.agent_server.auth import CredentialKind, Principal
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import (
     WORKSPACE_SESSION_COOKIE_NAME,
     get_conversation_service,
 )
-from openhands.agent_server.event_service import EventService
 from openhands.agent_server.session_key_hash import hash_session_api_key
 from openhands.agent_server.workspace_session import (
     MAX_WORKSPACE_SESSIONS,
@@ -49,18 +49,13 @@ def client_factory(tmp_path):
     ) -> TestClient:
         ws = workspace_dir if workspace_dir is not None else tmp_path
 
-        event_service = AsyncMock(spec=EventService)
-        event_service.stored = SimpleNamespace(
-            workspace=LocalWorkspace(working_dir=str(ws))
-        )
+        conversation = SimpleNamespace(workspace=LocalWorkspace(working_dir=str(ws)))
         conversation_service = AsyncMock(spec=ConversationService)
 
-        async def _get_event_service(cid: UUID):
-            if cid == conversation_id:
-                return event_service
-            return None
+        async def _get_conversation(cid: UUID):
+            return conversation if cid == conversation_id else None
 
-        conversation_service.get_event_service.side_effect = _get_event_service
+        conversation_service.get_conversation.side_effect = _get_conversation
 
         app = create_app(
             Config(
@@ -544,11 +539,12 @@ def test_jwt_within_clock_leeway_of_expiry_cannot_mint_a_cookie(client_factory, 
 def test_session_store_evicts_the_oldest_non_expiring_session():
     store = WorkspaceSessionStore()
 
-    tokens = [store.create(None) for _ in range(MAX_WORKSPACE_SESSIONS + 1)]
+    principal = Principal(CredentialKind.SESSION_API_KEY)
+    tokens = [store.create(None, principal) for _ in range(MAX_WORKSPACE_SESSIONS + 1)]
 
-    assert not store.is_valid(tokens[0])
-    assert store.is_valid(tokens[1])
-    assert store.is_valid(tokens[-1])
+    assert store.lookup(tokens[0]) is None
+    assert store.lookup(tokens[1]) == principal
+    assert store.lookup(tokens[-1]) == principal
 
 
 def test_hashed_session_key_mints_a_random_cookie_that_opens_workspace_files(

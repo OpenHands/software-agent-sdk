@@ -13,6 +13,7 @@ import httpx
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 
+from openhands.agent_server.access import reads
 from openhands.sdk.errors import NotFound, UpstreamFailed, UpstreamTimeout
 from openhands.sdk.llm.auth.openai import (
     DEVICE_CODE_TIMEOUT_SECONDS,
@@ -130,6 +131,7 @@ def _drop_expired_device_logins() -> None:
 
 
 @llm_router.get("/providers", response_model=ProvidersResponse)
+@reads
 async def list_providers() -> ProvidersResponse:
     """List all available LLM providers supported by LiteLLM."""
     providers = sorted(_get_litellm_provider_names())
@@ -137,6 +139,7 @@ async def list_providers() -> ProvidersResponse:
 
 
 @llm_router.get("/models", response_model=ModelsResponse)
+@reads
 async def list_models(
     provider: str | None = Query(
         default=None,
@@ -176,6 +179,7 @@ async def list_models(
 
 
 @llm_router.get("/models/verified", response_model=VerifiedModelsResponse)
+@reads
 async def list_verified_models() -> VerifiedModelsResponse:
     """List all verified LLM models organized by provider.
 
@@ -188,11 +192,13 @@ async def list_verified_models() -> VerifiedModelsResponse:
 @llm_router.get(
     "/subscription/openai/models", response_model=SubscriptionModelsResponse
 )
+@reads
 async def list_openai_subscription_models() -> SubscriptionModelsResponse:
     """List models available through ChatGPT subscription authentication."""
     return SubscriptionModelsResponse(models=sorted(OPENAI_CODEX_MODELS))
 
 
+# Not @reads: refreshes the stored ChatGPT login.
 @llm_router.get(
     "/subscription/openai/status", response_model=SubscriptionStatusResponse
 )

@@ -19,6 +19,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends
 from fastapi.responses import FileResponse
 
+from openhands.agent_server.access import reads
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_conversation_service
 from openhands.agent_server.errors import error_responses
@@ -45,10 +46,11 @@ async def _resolve_workspace_dir(
     conversation_id: UUID,
     conversation_service: ConversationService,
 ) -> Path:
-    event_service = await conversation_service.get_event_service(conversation_id)
-    if event_service is None:
+    # The saved record names the folder: serving a file never wakes anything.
+    conversation = await conversation_service.get_conversation(conversation_id)
+    if conversation is None:
         raise NotFound(f"Conversation not found: {conversation_id}")
-    workspace = event_service.stored.workspace
+    workspace = conversation.workspace
     if not isinstance(workspace, LocalWorkspace):
         raise NotFound("Conversation workspace is not local; cannot be served")
     workspace_dir = await asyncio.to_thread(Path(workspace.working_dir).resolve)
@@ -89,6 +91,7 @@ def _serve_path(workspace_dir: Path, file_path: str) -> FileResponse:
     "/{conversation_id}/workspace",
     responses=error_responses({NotFound: "File or conversation not found"}),
 )
+@reads
 async def serve_workspace_root(
     conversation_id: UUID,
     conversation_service: ConversationService = Depends(get_conversation_service),
@@ -102,6 +105,7 @@ async def serve_workspace_root(
     "/{conversation_id}/workspace/{file_path:path}",
     responses=error_responses({NotFound: "File or conversation not found"}),
 )
+@reads
 async def serve_workspace_file(
     conversation_id: UUID,
     file_path: str,
