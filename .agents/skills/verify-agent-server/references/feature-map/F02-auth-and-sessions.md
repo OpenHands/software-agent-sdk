@@ -63,8 +63,8 @@ Routes: `POST /api/auth/workspace-session`, `DELETE /api/auth/workspace-session`
 - `F02.role-read-routes`: an `api:read` token reads every endpoint marked `@reads` (most `GET`s): listings, secret names (`GET /api/settings/secrets`), a `POST` that only queries (`POST .../events/batch`), workspace files with the bearer, a workspace cookie it mints (the cookie keeps the reader's role), and Git data (`git/changes`, `diff`, `commits`, `commits/{sha}/changes`) and folder listings (`file/search_subdirs`) for paths inside the server's `workspace_root`; outside the root, or under the server's protected state, those are 403 `This file is outside the workspace folder, so it can't be read here` (or the private-path detail) for a reader but not for a writer. Listing agent profiles as a reader changes nothing: no `default` profile is seeded and the active pointer is returned as stored. A reader never gets an LLM's `extra_headers` (they can carry account ids such as `chatgpt-account-id`): `GET /api/settings` and `GET /api/profiles/{name}` leave them out, a conversation's `GET`, search and batch return every LLM with `extra_headers: null`, and state updates (event reads, `/sockets/events/{id}`, `/sockets/session/{id}`) have none; a writer gets them.
 - `F02.role-write-refused`: an `api:read` token gets 403 `{"detail": "This needs write access"}` on every write, before the handler runs, including the `GET`s that return a secret value, a whole file or host folder names (`file/download`, `file/archive`, `file/home`) or act with a stored token, and any request with `X-Expose-Secrets`; the `/v1/*` gateway does not take read tokens at all (401). The role comes from the endpoint FastAPI serves, not from its path: an unmarked endpoint writes, whatever its method.
 - `F02.role-sockets`: an `api:read` token opens `/sockets/events/{id}`, `/sockets/session/{id}` and `/sockets/bash-events` and receives, but each frame it sends is answered with an error frame (`ServerErrorEvent`, `error`, `BashError`) with code `Forbidden`, the socket stays open, and no message is sent and no command runs. A token's socket is closed with 4001 `Token expired` when the token lapses, idle or not, so a removed or demoted member must reconnect with a fresh token.
-- `F02.role-idle`: a reader never wakes a conversation that is not running. Its event reads come from the saved history; `agent_final_response`, `model_router`, the runtime routes and a project transcript get 409 `This conversation is not running. Its history can still be read.`, and `/sockets/events/{id}` and `/sockets/session/{id}` close with 1013 `conversation_not_running`. Once a writer wakes the conversation, the reader's next socket attaches.
-- `F02.write-log`: once issuer keys are trusted (`OH_AUTH_PUBLIC_KEYS_*`), each write that passes the role check (HTTP, or a socket frame as method `WS`) appends one line to `auth_log.jsonl` in the state folder (`OH_PERSISTENCE_DIR`): time, credential kind, token subject, the token's `name` claim (`null` without one), method, route template and path parameters, never bodies, queries or secret values; reads add nothing. When the line cannot be saved the write is refused with 503. There is no setting for its location, and a server without issuer keys keeps no such log.
+- `F02.role-idle`: a reader never wakes a conversation that is not running. Its event reads come from the saved history, and workspace pages (`/api/conversations/{id}/workspace/...`) are served from the saved record; `agent_final_response`, `model_router`, the runtime routes and a project transcript get 409 `This conversation is not running. Its history can still be read.`, and `/sockets/events/{id}` and `/sockets/session/{id}` close with 1013 `conversation_not_running`. Once a writer wakes the conversation, the reader's next socket attaches.
+- `F02.write-log`: once issuer keys are trusted (`OH_AUTH_PUBLIC_KEYS_*`), each write that passes the role check (HTTP, including `/v1/chat/completions` and `/v1/responses`, or a socket frame as method `WS`) appends one line to `auth_log.jsonl` in the state folder (`OH_PERSISTENCE_DIR`): time, credential kind, token subject, the token's `name` claim (`null` without one), method, route template and path parameters, never bodies, queries or secret values; reads add nothing. When the line cannot be saved the write is refused with 503. There is no setting for its location, and a server without issuer keys keeps no such log.
 - `F02.hashed-keys-config`: a hash-only server counts as authenticated (without `--host` it binds `0.0.0.0`, and `--host 0.0.0.0` starts without `OH_AUTH_DISABLED`), while a malformed `OH_SESSION_API_KEY_HASHES_N` entry is a configuration error that stops startup.
 
 ## How to get to it (agent POV)
@@ -907,12 +907,15 @@ Preconditions:
   jq -c . "$LOG" | tee "$ROLES/evidence/F02.write-log.txt"
   grep '"qa-writer"' "$LOG" | tail -n 1 | jq -e '.name == "QA Writer" and .subject == "qa-writer" and .route == "/api/profiles/{name}/activate"'
   if grep -q 'qa-f02-role-value\|qa-f02-account' "$LOG"; then false; fi
+  control-agent-server api POST /v1/responses --run "$ROLES" --jwt "$W" --json '{}' --expect 422 --save F02.write-log/openai-gateway
+  grep -q '"route":"/v1/responses"' "$LOG"
   control-agent-server api POST "/api/conversations/$RCID/events" --run "$ROLES" --jwt "$W" --json '{"role":"user","content":[{"type":"text","text":"qa-f02-idle-history"}],"run":false}' --expect 2xx
   control-agent-server restart --run "$ROLES"
   W=$(control-agent-server jwt token qa-roles --run "$ROLES" --scope api --print)
   R=$(control-agent-server jwt token qa-roles --run "$ROLES" --scope api:read --print)
   control-agent-server api GET "/api/conversations/$RCID/events/search?limit=50" --run "$ROLES" --jwt "$R" --expect 200 --save F02.role-idle/history \
     | jq -e 'any(.response.body.items[]; .kind == "MessageEvent")'
+  control-agent-server api GET "/api/conversations/$RCID/workspace/qa-f02.html" --run "$ROLES" --jwt "$R" --expect 200 --save F02.role-idle/workspace
   control-agent-server api GET "/api/conversations/$RCID/agent_final_response" --run "$ROLES" --jwt "$R" --expect 409 \
     --check detail eq 'This conversation is not running. Its history can still be read.' --save F02.role-idle/runtime
   control-agent-server ws listen "/sockets/session/$RCID" --run "$ROLES" --jwt "$R" --query after_seq=-1 --expect-close 1013 --duration 10 --save F02.role-idle/session-socket
@@ -934,8 +937,9 @@ Preconditions:
   (starting a conversation reads `/api/settings` with `X-Expose-Secrets`)
   are there too, with `"credential": "session_api_key"`. No secret value
   appears in the log.
-  After the restart the conversation is idle: the reader still reads its
-  history but its runtime read is 409 and its sockets close with 1013,
+  A writer's `/v1/responses` call is logged too, even when its body is
+  refused. After the restart the conversation is idle: the reader still
+  reads its history and its workspace file, but its runtime read is 409 and its sockets close with 1013,
   until the writer's read loads it and the reader's socket attaches.
 
 ## Gotchas

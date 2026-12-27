@@ -337,6 +337,16 @@ def test_openai_routes_stay_write_only(make_client, reader):
     assert make_client().get("/v1/models", headers=reader).status_code == 401
 
 
+def test_openai_writes_are_logged(make_client, writer):
+    client = make_client()
+
+    client.get("/v1/models", headers=writer)
+    client.post("/v1/responses", headers=writer, json={})
+
+    lines = access.auth_log_path().read_text().splitlines()
+    assert [json.loads(line)["route"] for line in lines] == ["/v1/responses"]
+
+
 def test_write_is_logged_without_its_body(make_client, writer):
     log = access.auth_log_path()
     client = make_client()

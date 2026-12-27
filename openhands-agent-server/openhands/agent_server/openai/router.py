@@ -4,11 +4,12 @@ import json
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Response
+from fastapi import APIRouter, Depends, Header, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import TypeAdapter, ValidationError
 
+from openhands.agent_server.access import authorize, reads
 from openhands.agent_server.auth import authenticate
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
@@ -52,6 +53,7 @@ _OBSERVABILITY_METADATA_ADAPTER = TypeAdapter(ConversationObservabilityMetadata)
 
 
 def check_openai_api_key(
+    request: Request,
     config: Config = Depends(get_config),
     session_api_key: str | None = Depends(_SESSION_API_KEY_HEADER),
     authorization: HTTPAuthorizationCredentials | None = Depends(_AUTHORIZATION_HEADER),
@@ -67,14 +69,16 @@ def check_openai_api_key(
     agent-server API.
 
     Reads the config at request time so that keys delivered via
-    ``POST /api/init`` take effect immediately.
+    ``POST /api/init`` take effect immediately. Read tokens are refused here;
+    writes land in the write log like every other route's.
     """
     bearer_token = authorization.credentials if authorization else None
-    if (
-        authenticate(config, session_api_key, bearer_token, bearer_token=bearer_token)
-        is None
-    ):
+    principal = authenticate(
+        config, session_api_key, bearer_token, bearer_token=bearer_token
+    )
+    if principal is None:
         raise Unauthenticated()
+    authorize(config, principal, request)
 
 
 def _get_docker_registry(
@@ -118,6 +122,7 @@ def _parse_observability_overrides(
 
 
 @openai_router.get("/v1/models", response_model=OpenAIModelListResponse)
+@reads
 async def get_openai_models(
     stores: ServerStores = Depends(get_stores),
 ) -> OpenAIModelListResponse:

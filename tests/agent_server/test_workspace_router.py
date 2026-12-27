@@ -291,3 +291,18 @@ def test_server_state_inside_the_root_is_refused(client_factory, tmp_path):
 
     assert resp.status_code == 403
     assert "private to the server" in resp.json()["detail"]
+
+
+def test_serving_a_file_never_wakes_the_conversation(client_factory, tmp_path):
+    """The saved record names the folder, so a reader can't wake an idle run."""
+    cid = uuid4()
+    (tmp_path / "page.html").write_text("<p>hi</p>")
+    client = client_factory(conversation_id=cid)
+    conversation_service = client.app.dependency_overrides[  # type: ignore[attr-defined]
+        get_conversation_service
+    ]()
+
+    resp = client.get(f"/api/conversations/{cid}/workspace/page.html")
+
+    assert resp.status_code == 200
+    conversation_service.get_event_service.assert_not_awaited()
