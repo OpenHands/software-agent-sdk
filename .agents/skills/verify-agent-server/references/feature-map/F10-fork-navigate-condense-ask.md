@@ -11,7 +11,7 @@ summary and records a `Condensation` event. `ask_agent` asks the agent's model
 a side question about the conversation and returns the answer without
 recording it or changing the status.
 
-Source: `openhands-agent-server/openhands/agent_server/conversation_router.py`, `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/event_service.py`, `openhands-agent-server/openhands/agent_server/models.py`, `openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py`, `openhands-sdk/openhands/sdk/conversation/state.py`, `openhands-sdk/openhands/sdk/context/condenser/`
+Source: `openhands-agent-server/openhands/agent_server/conversation_router.py`, `openhands-agent-server/openhands/agent_server/conversation_service.py`, `openhands-agent-server/openhands/agent_server/event_service.py`, `openhands-agent-server/openhands/agent_server/models.py`, `openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py`, `openhands-sdk/openhands/sdk/conversation/state.py`, `openhands-sdk/openhands/sdk/context/condenser/`, `openhands-sdk/openhands/sdk/conversation/condensation.py`, `openhands-sdk/openhands/sdk/agent/utils.py` (`prepare_llm_messages`, which builds `ask_agent`'s messages)
 
 Needs: `llm`
 
@@ -43,6 +43,7 @@ Routes: `POST /api/conversations/{conversation_id}/ask_agent`,
 - `F10.condense-llm-failure`: when the condenser's model is unreachable, condense answers 500 with an `error_id`, leaves the `CondensationRequest` pending and records no `Condensation`.
 - `F10.condense-pending-action`: on a conversation waiting for confirmation (`AlwaysConfirm`, one terminal action pending), condense never runs the pending action: the command has not run, no observation is recorded, the status stays `waiting_for_confirmation`, and condense either records a `Condensation` or is refused (409); accepting the action afterwards runs it exactly once.
 - `F10.condense-errors`: an unknown id is 404 `Conversation not found`, a malformed id 422, a missing key 401 (and records nothing).
+- `F10.condense-auto`: when the agent's model answers a run step with a context-window error (400 `context_length_exceeded`), the run records a `CondensationRequest`, condenses with the summarizing condenser (one `Condensation` carrying the summary) and steps the agent again, ending `finished`; with the condenser disabled the same error ends the run in `error` with one `ConversationErrorEvent` whose `code` is `LLMContextWindowExceedError`, and no `CondensationRequest`. Same promise: `S06.context-overflow-request`.
 - `F10.ask-agent`: `POST /ask_agent` answers a question about the conversation with DeepSeek (200 `{"response": ...}`), records no message or action and pushes none on the socket, and leaves the status unchanged; the only event it adds is one `stats` `ConversationStateUpdateEvent` that reports the call's usage under `ask-agent-llm`, in the event log and on the socket.
 - `F10.ask-agent-errors`: a missing `question` is 422, a missing key 401, and an unreachable model 500 with an `error_id`.
 - `F10.ask-agent-running`: while a run waits on its model, `ask_agent` answers at once (it does not wait for the step), records nothing but its `stats` update (usage under `ask-agent-llm`) and leaves the status `running`.
@@ -472,8 +473,8 @@ SIDE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key
   ```
   500 with an `error_id` (the `exception` reads `Unable to compute forgotten
   events`: the summary call and the hard-reset retries all failed). The
-  `CondensationRequest` stays in the log unhandled, so the next agent step
-  will try to condense first; no `Condensation` exists and the status is
+  `CondensationRequest` stays in the log unhandled, so the next run
+  condenses before its first agent step; no `Condensation` exists and the status is
   still `idle`.
 - **Condense while an action awaits confirmation (`F10.condense-pending-action`).**
   A conversation of its own under `AlwaysConfirm`, with the default
@@ -515,6 +516,39 @@ SIDE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key
   ```
   404 `Conversation not found`, 422, 401; `A` still has exactly one
   `CondensationRequest`.
+- **Automatic condensation on a context-window error (`F10.condense-auto`).**
+  Conversations of their own on an `llm-stub` whose third answer is a 400
+  `context_length_exceeded`: one with the default summarizing condenser, one
+  with the condenser disabled.
+  ```sh
+  CERR=openhands.sdk.event.conversation_error.ConversationErrorEvent
+  CW='status:400:{"error":{"message":"This model'"'"'s maximum context length is 8192 tokens. However, your messages resulted in 9000 tokens.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}'
+  CSTUB=$(control-agent-server fixture llm-stub --name qa-f10-cw --step reply:QA_F10_R1 --step reply:QA_F10_R2 --step "$CW" --step reply:QA_F10_SUMMARY --step reply:QA_F10_AFTER --print-path)
+  CLLM="{\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$CSTUB/v1\", \"num_retries\": 0}"
+  CW_C=$(control-agent-server conversation start --body-json "{\"agent_settings\": {\"agent_kind\": \"openhands\", \"llm\": $CLLM, \"tools\": []}}" --no-autotitle --prompt QA_F10_ONE --wait --until finished,error --timeout 120 --print-id)
+  control-agent-server conversation send "$CW_C" --text QA_F10_TWO --wait --until finished,error --timeout 120 >/dev/null
+  control-agent-server conversation send "$CW_C" --text QA_F10_THREE --wait --until finished,error --timeout 120 >/dev/null
+  control-agent-server api GET "/api/conversations/$CW_C" --quiet --check execution_status eq finished --check agent.condenser.kind eq LLMSummarizingCondenser
+  control-agent-server api GET "/api/conversations/$CW_C/events/count" --query kind=$CREQ --check . eq 1
+  control-agent-server api GET "/api/conversations/$CW_C/events/search" --query kind=$COND --check items len-eq 1 --check items.0.summary eq QA_F10_SUMMARY --check items.0.forgotten_event_ids len-ge 1 --save F10.condense-auto/condensation
+  control-agent-server api GET "/api/conversations/$CW_C/events/search" --query kind=openhands.sdk.event.llm_convertible.message.MessageEvent --query body=QA_F10_AFTER --check items len-eq 1
+  # no condenser: the same error ends the run
+  NSTUB=$(control-agent-server fixture llm-stub --name qa-f10-cw-off --step reply:QA_F10_R1 --step "$CW" --print-path)
+  NLLM="{\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$NSTUB/v1\", \"num_retries\": 0}"
+  CW_N=$(control-agent-server conversation start --body-json "{\"agent_settings\": {\"agent_kind\": \"openhands\", \"llm\": $NLLM, \"tools\": [], \"condenser\": {\"enabled\": false}}}" --no-autotitle --prompt QA_F10_ONE --wait --until finished,error --timeout 120 --print-id)
+  control-agent-server conversation send "$CW_N" --text QA_F10_TWO --wait --until finished,error --timeout 120 >/dev/null
+  control-agent-server api GET "/api/conversations/$CW_N" --quiet --check execution_status eq error
+  control-agent-server api GET "/api/conversations/$CW_N/events/search" --query kind=$CERR --check items len-eq 1 --check items.0.code eq LLMContextWindowExceedError --save F10.condense-auto/no-condenser-error
+  control-agent-server api GET "/api/conversations/$CW_N/events/count" --query kind=$CREQ --check . eq 0
+  ```
+  With the condenser, the error becomes one `CondensationRequest`, the next
+  step is a `Condensation` with the stub's summary (`QA_F10_SUMMARY`), and the
+  agent then answers `QA_F10_AFTER`; the run ends `finished`. Without one, the
+  run ends `error` with a single `ConversationErrorEvent`
+  (`LLMContextWindowExceedError`) and records no `CondensationRequest`. The
+  stub stands in because a real model cannot produce a context-window error
+  on demand. The conversation's run loop, not the agent step, turns the error
+  into the request and runs the condenser between agent steps.
 - **Ask a side question (`F10.ask-agent`).** Ask `A` about its own history
   while its socket is open.
   ```sh
