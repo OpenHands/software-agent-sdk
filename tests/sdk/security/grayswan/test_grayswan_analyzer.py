@@ -7,11 +7,16 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from openhands.sdk.event import ActionEvent, MessageEvent, SystemPromptEvent
+from openhands.sdk.event import (
+    ActionEvent,
+    MessageEvent,
+    ObservationEvent,
+    SystemPromptEvent,
+)
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.security.grayswan import GraySwanAnalyzer
 from openhands.sdk.security.risk import SecurityRisk
-from openhands.sdk.tool import Action
+from openhands.sdk.tool import Action, Observation
 
 
 class GraySwanTestAction(Action):
@@ -24,21 +29,42 @@ def create_mock_action_event(
     tool_name: str = "test_tool",
     command: str = "test",
     security_risk: SecurityRisk = SecurityRisk.UNKNOWN,
+    tool_call_id: str = "test_call_id",
 ) -> ActionEvent:
     """Helper to create ActionEvent for testing."""
     return ActionEvent(
         thought=[TextContent(text="test thought")],
         action=GraySwanTestAction(command=command),
         tool_name=tool_name,
-        tool_call_id="test_call_id",
+        tool_call_id=tool_call_id,
         tool_call=MessageToolCall(
-            id="test_call_id",
+            id=tool_call_id,
             name=tool_name,
             arguments=json.dumps({"command": command}),
             origin="completion",
         ),
         llm_response_id="test_response_id",
         security_risk=security_risk,
+    )
+
+
+class GraySwanTestObservation(Observation):
+    """Mock observation for GraySwan analyzer testing."""
+
+    output: str = "test_output"
+
+    @property
+    def to_llm_content(self) -> list[TextContent]:
+        return [TextContent(text=self.output)]
+
+
+def create_mock_observation_event(tool_call_id: str) -> ObservationEvent:
+    """Helper to create ObservationEvent for testing."""
+    return ObservationEvent(
+        observation=GraySwanTestObservation(),
+        action_id="test_action_id",
+        tool_name="test_tool",
+        tool_call_id=tool_call_id,
     )
 
 
@@ -410,6 +436,39 @@ class TestGraySwanAnalyzerSecurityRisk:
             assert messages[0]["content"] == "You are a safe assistant."
             # Leading system prompt + 2-event window + 1 action = 4 messages.
             assert len(messages) == 4
+
+    def test_security_risk_window_drops_tool_results_without_their_call(
+        self, analyzer: GraySwanAnalyzer
+    ):
+        """When the window cuts an action from its observation, the orphan tool
+        result is left out, so no tool message is sent without its call."""
+        analyzer.history_limit = 3
+        analyzer.set_events(
+            [
+                create_mock_system_prompt_event(),
+                create_mock_action_event(tool_call_id="call_1"),
+                create_mock_observation_event(tool_call_id="call_1"),
+                create_mock_action_event(tool_call_id="call_2"),
+                create_mock_observation_event(tool_call_id="call_2"),
+            ]
+        )
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"violation": 0.1}
+
+        with patch.object(analyzer, "_get_client") as mock_get_client:
+            mock_client = mock_get_client.return_value
+            mock_client.post.return_value = mock_response
+            analyzer.security_risk(create_mock_action_event(tool_call_id="call_3"))
+
+        messages = mock_client.post.call_args.kwargs["json"]["messages"]
+        assert [m["role"] for m in messages] == [
+            "system",
+            "assistant",
+            "tool",
+            "assistant",
+        ]
+        assert messages[2]["tool_call_id"] == "call_2"
 
 
 class TestGraySwanAnalyzerSetEvents:
