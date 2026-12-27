@@ -497,12 +497,24 @@ class TaskManager:
                 break
 
             if self._confirmation_handler is None:
-                fail_closed += len(pending)
-                conversation.reject_pending_actions(
-                    "Action requires interactive confirmation, which is "
-                    "unavailable during sub-agent delegation."
+                server_handler = (
+                    self.parent_conversation.get_subagent_confirmation_handler()
                 )
-                conversation.run()
+                if server_handler is None:
+                    fail_closed += len(pending)
+                    conversation.reject_pending_actions(
+                        "Action requires interactive confirmation, which is "
+                        "unavailable during sub-agent delegation."
+                    )
+                    conversation.run()
+                elif server_handler(task_id, conversation, pending):
+                    conversation.decide_pending_actions(True)
+                    conversation.run()
+                else:
+                    conversation.decide_pending_actions(
+                        False, "User rejected the actions"
+                    )
+                    conversation.run()
             elif self._confirmation_handler(task_id, pending):
                 conversation.run()
             else:

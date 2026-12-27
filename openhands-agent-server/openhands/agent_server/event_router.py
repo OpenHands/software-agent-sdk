@@ -39,6 +39,7 @@ from openhands.agent_server.models import (
     EventSortOrder,
     ReactionRequest,
     SendMessageRequest,
+    SubAgentConfirmationResponseRequest,
     Success,
 )
 from openhands.agent_server.openai.usage import token_usage_delta
@@ -75,6 +76,10 @@ event_read_router = APIRouter(
 )
 event_write_router = APIRouter(
     prefix="/conversations/{conversation_id}/events", tags=["Events"]
+)
+subagent_confirmation_router = APIRouter(
+    prefix="/conversations/{conversation_id}/subagent_confirmations",
+    tags=["Events"],
 )
 logger = logging.getLogger(__name__)
 _GATEWAY_RUN_TIMEOUT_SECONDS = 120.0
@@ -461,6 +466,24 @@ async def respond_to_confirmation(
     return Success()
 
 
+@subagent_confirmation_router.post(
+    "/{sub_conversation_id}",
+    responses=error_responses(
+        {
+            NotFound: "No pending sub-agent confirmation",
+            Invalid: "The answer does not match the pending actions",
+        }
+    ),
+)
+async def respond_to_subagent_confirmation(
+    sub_conversation_id: str,
+    request: SubAgentConfirmationResponseRequest,
+    event_service: EventService = Depends(get_event_service),
+) -> Success:
+    await event_service.respond_to_subagent_confirmation(sub_conversation_id, request)
+    return Success()
+
+
 reaction_router = APIRouter(
     prefix="/conversations/{conversation_id}/reactions", tags=["Events"]
 )
@@ -644,5 +667,6 @@ event_router = APIRouter()
 event_router.include_router(event_read_router)
 event_router.include_router(event_write_router)
 event_router.include_router(reaction_router)
+event_router.include_router(subagent_confirmation_router)
 event_router.include_router(user_input_router)
 event_router.include_router(ask_user_router)

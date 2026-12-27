@@ -528,6 +528,14 @@ class ConfirmationResponseRequest(BaseModel):
     reason: str = "User rejected the action."
 
 
+class SubAgentConfirmationResponseRequest(BaseModel):
+    action_ids: list[EventID] = Field(
+        description="Action ids the user saw and is deciding on."
+    )
+    accept: bool
+    reason: str = "User rejected the action."
+
+
 class Success(BaseModel):
     success: bool = True
 
