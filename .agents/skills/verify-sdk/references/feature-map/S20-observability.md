@@ -289,6 +289,7 @@ Preconditions:
 
 - Enablement is decided from env vars at import and at each decorated call, and `maybe_init_laminar()` runs when `openhands.sdk.agent` is imported: set `LMNR_PROJECT_API_KEY` / `OTEL_*` before importing the SDK, or call `Laminar.initialize()` yourself first.
 - Once enabled, the process stays enabled (cached); tests that toggle it reset the module global.
+- The condenser runs in `LocalConversation.run()`/`arun()` between agent steps, outside `agent.step`/`agent.astep`: a condenser's spans (an `LLMSummarizingCondenser`'s summary `llm.<model>` span included) are children of `conversation.run` (`conversation.arun` under `arun()`), and a step that only condenses records its `Condensation` without an `agent.step` span. No recipe asserts this placement yet.
 - `27_observability_laminar.py` is in `_EXCLUDED_EXAMPLES`; it never runs in CI and does not print `EXAMPLE_COST`. Without a key it still runs the conversation, just without traces.
 - `LOG_*` and `DEBUG_LLM` are read once at import. `DEBUG_LLM=true` calls `input()` at import to confirm, which blocks or raises `EOFError` in a non-interactive run.
 - `setup_logging` never removes handlers and skips adding a stream handler if one exists (Uvicorn or a test runner may already have one), so `LOG_JSON` can appear to do nothing.
