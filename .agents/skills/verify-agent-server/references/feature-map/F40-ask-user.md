@@ -47,10 +47,11 @@ Routes: `POST /api/conversations/{conversation_id}/user_input/{request_id}/answe
 
 - `F40.flag-gates`: `GET /api/settings/experimental` lists `ask_user` ("Decision cards") off on a fresh server; with it off the answer route is 409 `Decision cards are turned off` and a new conversation has no `ask_user` tool; `PATCH .../ask_user` `{"enabled": true}` turns it on and a new conversation started without naming the tool has exactly `ask_user`.
 - `F40.question-event`: on DeepSeek flash, an agent asked to let the user pick calls `ask_user`: the log and the socket carry an `ActionEvent` (`tool_name: ask_user`, an `AskUserAction` with the question and two options) and its `AskUserObservation` (`is_error: false`, `Your turn ends here`), and the conversation is `finished` with no `finish` call.
-- `F40.answer-errors`: a `request_id` that is not the pending question, a choice that is not one of the labels, an accept with only blank words, an unknown field, and (on the deprecated `ask_user/answer` route) an option past the last one are 400; an unknown `action` or content on a decline is 422; an unknown conversation is 404 and a missing key 401; switching the flag off refuses a valid answer at once (409) while the conversation keeps its tool; none of these saves anything and the question stays pending.
+- `F40.answer-errors`: a `request_id` that is not the pending question, a choice that is not one of the labels, an accept with only blank words, an unknown field, and (on the deprecated `ask_user/answer` route) an option past the last one are 400; an unknown `action` or content on a decline is 422; an unknown conversation is 404 and a missing key 401; switching the flag off refuses a valid answer at once (409) while the conversation keeps its tool; none of these saves anything and the question stays pending. Same promise: `S16.user-input-schema`.
 - `F40.answer`: `POST .../user_input/{request_id}/answer` `{"action": "accept", "content": {"choice", "words"}}` returns the saved `UserInputAnswerEvent` (`source: user`, `request_id`, the answer, `parent_id` the question's observation); the user message `[Answer to your question: "<question>"]` / `Option 2: <label>` / words follows it, the agent runs to `finished` and answers after it, the socket pushes both events, and a second answer to the same question is 400.
 - `F40.chat-reply`: a chat message answers a pending question in words: after `POST .../events` with the user's reply the agent runs, and the card can no longer be answered (400), with no `UserInputAnswerEvent`.
 - `F40.skip`: `{"action": "decline"}` skips the question: the message the agent reads says `The user skipped this question: decide yourself and go on.`, and the agent runs and decides without asking again.
+- `F40.cancel`: `{"action": "cancel"}` closes the card without an answer: the saved `UserInputAnswerEvent` has `answer.action: cancel` and no content, the message the agent reads says `The user closed the question without answering.`, the agent runs to `finished`, and the card can no longer be answered (400).
 - `F40.stop-hook-waits`: with a Stop hook that denies the first completion, a turn that ends on `ask_user` stays `finished` with no hook run and no second model turn, while an ordinary turn on the same hook is denied once and continues.
 - `F40.goal-asked`: a `/goal` round that ends on the agent's question records goal status `interrupted` (`verdict: null`, iteration 0) without judging or sending a follow-up; the objective message carries `sender: goal`; `/goal` and `/goal/resume` are 400 `pending_ask` while the question waits and add no goal status; after the user answers on the card, `/goal/resume` runs and the judge records `complete`.
 - `F40.goal-abandoned-branch`: after navigating back to a user message before an unanswered question, a new `/goal` runs its round and is judged (`complete` or `capped`, with a verdict) rather than stopping on the abandoned question.
@@ -224,6 +225,27 @@ Preconditions:
   ```
   The agent reads that the user skipped and goes on by itself; it does not ask
   the same question again.
+- **Close the card (`F40.cancel`).**
+  Requires: `F40.flag-gates`
+  ```sh
+  XC=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  control-agent-server conversation send "$XC" --wait --timeout 300 \
+    --text 'QA_F40_CANCEL I want a demo file. Ask me whether to name it qa-a.txt or qa-b.txt, then stop until I answer.'
+  XASK=$(control-agent-server api GET "/api/conversations/$XC/events/search" --query kind=ActionEvent --check items.0.tool_name eq ask_user \
+    --field items.0.id)
+  control-agent-server api POST "/api/conversations/$XC/user_input/$XASK/answer" --json '{"action": "cancel"}' --expect 200 \
+    --check kind eq UserInputAnswerEvent --check request_id eq "$XASK" --check answer.action eq cancel --check answer.content eq null \
+    --save F40.cancel/answer
+  control-agent-server conversation wait "$XC" --until finished --timeout 300
+  control-agent-server api GET "/api/conversations/$XC/events/search" --query kind=MessageEvent --query source=user \
+    --query sort_order=TIMESTAMP_DESC --check items.0.llm_message.content.0.text contains 'The user closed the question without answering.' \
+    --save F40.cancel/message
+  control-agent-server api POST "/api/conversations/$XC/user_input/$XASK/answer" --json '{"action": "decline"}' \
+    --expect 400 --check detail eq 'That request is not waiting for an answer.' --save F40.cancel/again
+  ```
+  The cancel is saved like any answer and closes the question; what the
+  agent does next (ask again, pick, or stop) is the model's call, so the
+  recipe does not assert it.
 - **A Stop hook does not run over a question (`F40.stop-hook-waits`).** Both
   conversations carry a Stop hook that denies completion the first time it
   runs (it leaves a marker file per conversation); the control conversation
@@ -279,7 +301,7 @@ Preconditions:
   The round ends on the question; the loop stops `interrupted` without a
   verdict and without a follow-up message. Starting or resuming is refused
   until the user answers; then the resumed loop is judged `complete`.
-- **A question left on an abandoned branch (`F40.goal-abandoned-branch`), known bug #6907.**
+- **A question left on an abandoned branch (`F40.goal-abandoned-branch`).**
   The agent answers a first message, then asks a question; the conversation
   navigates back to the first message (no question on the active branch) and
   starts a goal with a new objective.
@@ -297,16 +319,12 @@ Preconditions:
     --expect 200 --save F40.goal-abandoned-branch/start
   control-agent-server ws read f40-nb --contains '"key": "goal", "value": {"active": false' --wait 400
   control-agent-server ws stop f40-nb
-  control-agent-server conversation events "$NB" --key goal --show 1 --save F40.goal-abandoned-branch/goal | control-agent-server assert --check events.0.value matches '"status": "(complete|capped)"' # bug: value.events.0.value contains interrupted
+  control-agent-server conversation events "$NB" --key goal --show 1 --save F40.goal-abandoned-branch/goal | control-agent-server assert --check events.0.value matches '"status": "(complete|capped)"'
   ```
-  Expected: the start guard sees no question on the active branch, the round
-  runs, and the judge records `complete` or `capped` with a verdict. Instead
-  the loop stops `interrupted` with `verdict: null` right after its first
-  round: its post-round check reads the whole event log, abandoned branch
-  included, and the goal message has `sender: goal`, so the old question
-  still looks unanswered
-  ([#6907](https://github.com/OpenHands/software-agent-sdk/issues/6907), the
-  server side of the same defect in the SDK's `run_goal`).
+  The start guard sees no question on the active branch, the round runs,
+  and the judge records `complete` or `capped` with a verdict: the loop's
+  post-round check and the judge read only the active branch, so the
+  abandoned question does not stop it.
 - **TypeScript client (`F40.ts-client`).** A program answers a fresh
   question with `ConversationClient.answerUserInput`, then tries again.
   Needs: `node`
@@ -384,14 +402,14 @@ Preconditions:
 - The goal loop's own messages carry `sender: goal` and never answer a
   question; after a goal stops on a question, the user answers and then calls
   `/goal/resume` (the server does not resume by itself).
-- `/goal` and `/goal/resume` check only the active branch before starting,
-  but the loop's check after each round reads the whole log, so a question
-  left on an abandoned branch stops the loop after its first round (#6907,
-  `F40.goal-abandoned-branch`).
+- `/goal`, `/goal/resume` and the loop's check after each round read only
+  the active branch: a question left on an abandoned branch neither blocks a
+  goal nor stops it after a round, and the judge never sees it
+  (`F40.goal-abandoned-branch`).
 - The answer route needs the feature on even for a conversation started under
   it; a conversation started before the flag was on has no `ask_user` and so
   never asks.
 - Models answer in prose when the prompt does not leave the choice to the
   user; the recipes ask explicitly ("Ask me whether ... then stop until I
   answer") and assert on the tool call, not on the question's wording.
-- Agent Canvas has no decision-card UI yet and never calls the answer route (follow-up [OpenHands/OpenHands#19773](https://github.com/OpenHands/OpenHands/issues/19773), open PR [#19789](https://github.com/OpenHands/OpenHands/pull/19789)).
+- Agent Canvas (main) answers decision cards through the deprecated `ask_user/answer` route and recognises only `AskUserAnswerEvent`: with this server the answer is saved as a `UserInputAnswerEvent`, so the card loses the check on the chosen option and reads `Answered in chat` after a reload (Canvas `F06.decision-card`). Canvas adopts `user_input/{request_id}/answer` and `UserInputAnswerEvent` in open PR [OpenHands/OpenHands#20753](https://github.com/OpenHands/OpenHands/pull/20753).

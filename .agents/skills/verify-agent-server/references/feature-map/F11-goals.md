@@ -33,6 +33,7 @@ Routes: `POST /api/conversations/{conversation_id}/goal`,
 - `F11.goal-auth`: all three routes return 401 without a session key or with a wrong one, while the right key is accepted.
 - `F11.goal-stop-noop`: `/goal/stop` with no active loop returns 200 and records nothing.
 - `F11.goal-resume-none`: `/goal/resume` on a conversation that never had a goal returns 400 `no_resumable_goal` and records nothing.
+- `F11.goal-confirmation-on`: `/goal` on a conversation whose confirmation policy is not `NeverConfirm` (`AlwaysConfirm`, `ConfirmRisky`) returns 400 `Turn off confirmation to run a goal.` and records nothing; once the policy is `NeverConfirm` again the conversation is still `idle` and accepts a goal. Same promise: `S04.goal-guards`.
 - `F11.goal-complete`: on DeepSeek flash a small objective runs to a goal status `complete` (`active: false`, a verdict with `complete: true`), the agent's file is in the workspace and the conversation is `finished`.
 - `F11.goal-ws`: the events socket pushes the goal status as `ConversationStateUpdateEvent` frames with `key: "goal"`: `running` at the start, then the terminal status.
 - `F11.goal-in-place`: the loop creates no conversation; the objective is a user message and the agent's tool work is in the same conversation's event log.
@@ -44,6 +45,7 @@ Routes: `POST /api/conversations/{conversation_id}/goal`,
 - `F11.goal-superseded`: a user message posted through `POST /events` while a loop is active cancels the loop (`interrupted`) and is recorded.
 - `F11.goal-superseded-socket`: a user message sent over the events socket cancels an active loop the same way.
 - `F11.goal-interrupt-run`: interrupting the conversation during a goal round leaves it `paused` and the goal `interrupted`.
+- `F11.goal-pause-run`: `/pause` during a goal round records the goal `interrupted` (`active: false`, same objective and iteration) within seconds, while the round's model call is still in flight.
 - `F11.goal-busy-run`: `/goal` and `/goal/resume` while an ordinary run is active return 409 and add no goal status.
 - `F11.goal-resume`: `/goal/resume` after a stop continues from the persisted objective, cap and iteration with a resume prompt (not the objective again) and runs to `complete`.
 - `F11.goal-restart-resume`: an interrupted goal's status survives a restart and `/goal/resume` continues it afterwards.
@@ -232,6 +234,22 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   control-agent-server api GET "/api/conversations/$X" --check execution_status eq idle
   ```
   400 `no_resumable_goal`, no new event, still `idle`.
+- **Confirmation must be off (`F11.goal-confirmation-on`).** `X` is
+  switched to `AlwaysConfirm`, then `ConfirmRisky`, and back.
+  ```sh
+  control-agent-server api POST "/api/conversations/$X/confirmation_policy" --json '{"policy": {"kind": "AlwaysConfirm"}}' --expect 200
+  control-agent-server api POST "/api/conversations/$X/goal" --json '{"objective": "QA_F11 confirm objective", "max_iterations": 1}' --expect 400 --check detail eq 'Turn off confirmation to run a goal.' --save F11.goal-confirmation-on/always
+  control-agent-server api POST "/api/conversations/$X/confirmation_policy" --json '{"policy": {"kind": "ConfirmRisky", "threshold": "HIGH"}}' --expect 200
+  control-agent-server api POST "/api/conversations/$X/goal" --json '{"objective": "QA_F11 confirm objective", "max_iterations": 1}' --expect 400 --check detail eq 'Turn off confirmation to run a goal.' --save F11.goal-confirmation-on/risky
+  control-agent-server api POST "/api/conversations/$X/confirmation_policy" --json '{"policy": {"kind": "NeverConfirm"}}' --expect 200
+  control-agent-server api GET "/api/conversations/$X/events/count" --query source=user --query body='QA_F11 confirm objective' --check . eq 0
+  control-agent-server conversation events "$X" --key goal --expect-count 0 --save F11.goal-confirmation-on/goal-events
+  control-agent-server api GET "/api/conversations/$X" --check execution_status eq idle --check confirmation_policy.kind eq NeverConfirm
+  control-agent-server sink read --name qa-f11-no --expect-max 0
+  ```
+  Both refusals are 400 with the same detail: no objective message, no goal
+  status, no model call, and `X` is `idle` under `NeverConfirm` for
+  `F11.goal-followup`.
 - **A goal on a real model (`F11.goal-complete`).** DeepSeek flash with the
   `terminal` tool; the socket listens from before the start.
   ```sh
@@ -372,6 +390,24 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   ```
   The round ends `paused` and the loop, seeing a paused run, records
   `interrupted` instead of judging it.
+- **Pause the round (`F11.goal-pause-run`).** `V`'s stub still hangs, so
+  the pause waits for a step that does not end.
+  ```sh
+  control-agent-server ws start "/sockets/events/$V" --name f11-v2 --duration 120
+  control-agent-server api POST "/api/conversations/$V/goal" --json '{"objective": "QA_F11 pause objective", "max_iterations": 3}' --expect 200
+  control-agent-server conversation wait "$V" --until running --timeout 30
+  control-agent-server api POST "/api/conversations/$V/pause" --expect 200 --save F11.goal-pause-run/pause
+  control-agent-server ws read f11-v2 --contains '"key": "goal", "value": {"active": false, "status": "interrupted", "iteration": 0, "max_iterations": 3, "objective": "QA_F11 pause objective"' --wait 10
+  control-agent-server conversation events "$V" --key goal --contains '"objective": "QA_F11 pause objective"' --expect-count 2 --save F11.goal-pause-run/goal-events
+  control-agent-server api GET "/api/conversations/$V" --check execution_status eq paused --save F11.goal-pause-run/paused
+  control-agent-server api POST "/api/conversations/$V/interrupt" --expect 200
+  control-agent-server conversation wait "$V" --until paused --timeout 30
+  control-agent-server ws stop f11-v2
+  ```
+  `V` is `paused` while its model call still hangs, and the loop is
+  already `interrupted` within seconds (`running` then `interrupted` for
+  this objective) instead of waiting for the round to end. `/interrupt`
+  then ends the hung call.
 - **Busy with an ordinary run (`F11.goal-busy-run`).** `I` now has a
   resumable goal; an ordinary run is started on it.
   ```sh

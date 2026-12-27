@@ -22,8 +22,9 @@ Examples: `examples/01_standalone_sdk/01_hello_world.py`, `examples/01_standalon
 - `S01.stuck-recover`: `run()` on a STUCK conversation and `send_message` after STUCK both resume the loop. Unit: `tests/sdk/conversation/local/test_agent_status_transition.py::test_run_recovers_from_stuck`, `::test_send_message_resets_stuck_to_idle`. Example: none. Real-LLM: none.
 - `S01.parallel-tools`: `Agent(tool_concurrency_limit=N)` (default 1, must be >= 1) runs up to N tool calls of one step concurrently, is faster than sequential, keeps results in call order, and keeps the other results when one call errors. Unit: `tests/sdk/agent/test_parallel_execution_integration.py`, `tests/sdk/agent/test_parallel_executor.py`. Example: `examples/01_standalone_sdk/45_parallel_tool_execution.py`. Real-LLM: none.
 - `S01.parallel-resource-locks`: concurrent tools that declare the same resource keys serialize, tools that declare no keys share a per-tool mutex, and an empty key list skips locking. Unit: `tests/sdk/agent/test_parallel_executor_locking.py`. Example: none. Real-LLM: none.
-- `S01.finish-truncates-batch`: tool calls after a `finish` call in the same batch are dropped, and a call blocked by a hook produces a rejection in place. Unit: `tests/sdk/agent/test_action_batch.py`, `tests/sdk/agent/test_parallel_execution_integration.py::test_finish_tool_truncates_subsequent_tools`. Example: none. Real-LLM: none.
+- `S01.finish-truncates-batch`: tool calls after a `finish` call in the same batch are not run: each gets an `AgentErrorEvent` (`Tool call not executed: it came after the finish tool call in the same response.`), so no call of the batch is left without a result; a call blocked by a hook produces a rejection in place. Unit: `tests/sdk/agent/test_action_batch.py`, `tests/sdk/agent/test_parallel_execution_integration.py::test_finish_tool_truncates_subsequent_tools`. Example: none. Real-LLM: none.
 - `S01.message-while-running`: `send_message` from another thread while `run()` or `arun()` is mid-step is absorbed by the next step instead of being lost or ending the run; a message during a confirmation wait supersedes the pending action. Unit: `tests/sdk/agent/test_message_during_streaming_arun.py`, `tests/sdk/agent/test_message_while_finishing.py`. Example: `examples/01_standalone_sdk/18_send_message_while_processing.py`. Real-LLM: none.
+- `S01.resume-after-navigate`: after `navigate_to(...)` back to a tool call whose result is not on the active branch and a new message, the next `run()` or `arun()` runs that pending call first, and the next LLM request carries the call (in its assistant message) right before its tool result. Unit: `tests/sdk/conversation/local/test_conversation_tree.py::test_resumed_tool_call_reaches_the_model_with_its_result`. Example: none. Real-LLM: none.
 - `S01.async-step`: `arun()`/`astep()` follow the same control flow and release the state lock while the LLM call is in flight, so other threads can read state and send messages. Unit: `tests/sdk/agent/test_astep_releases_state_lock.py`. Example: none. Real-LLM: none.
 - `S01.image-input`: a user `Message` with `ImageContent(image_urls=[...])` (http URL or base64 `data:` URL) reaches a vision model; with more than 20 images to an Anthropic model, base64 images are downscaled to 2000x2000 px. Unit: `tests/sdk/llm/test_vision_support.py`, `tests/sdk/llm/test_llm_image_resizing.py`. Example: `examples/01_standalone_sdk/17_image_input.py`. Real-LLM: none (`tests/integration/tests/t08_image_file_viewing.py` covers images read by a tool, not user input).
 - `S01.image-non-vision`: an image in the latest user message to a non-vision model produces an agent message saying the model cannot see images and the run finishes without an LLM call; if the vision inspect tool (`inspect_image_with_vision`, added when a saved vision-capable LLM profile exists) is available, every image in the conversation, in user messages and tool observations alike, is replaced by a reference numbered in conversation order that the agent can inspect with that tool; without the tool, images only in older messages or tool observations do not stop the run. Unit: `tests/sdk/agent/test_non_multimodal_image_input.py`. Example: none. Real-LLM: none.
@@ -47,6 +48,7 @@ Examples: `examples/01_standalone_sdk/01_hello_world.py`, `examples/01_standalon
 - `conversation.ask_agent("question")` returns `str`. Covers `S01.ask-agent`.
 - `register_tool("FinishTool", FinishTool)` then `Tool(name="FinishTool", params={"response_schema": MyModel})`; read back with `agent.tools_map["finish"].parse_last_response(conversation.state.events)`. Covers `S01.structured-output`.
 - `Agent.step()` / `Agent.astep()` are what `run()` calls; custom agents subclass `AgentBase` and implement `step`.
+- `conversation.navigate_to(event_id)` (S04 `S04.fork-branch`) to a tool call without a result on the active branch, then `send_message` and `run()`/`arun()`: `S01.resume-after-navigate`.
 
 ## Driving it
 
@@ -200,9 +202,21 @@ Scripted bullets use the SDK's `TestLLM` (`--script`, or `make_llm(script=...)` 
     --check with_failure.status eq finished --check with_failure.results.0 eq ObservationEvent:ok1 \
     --check with_failure.results.1 eq AgentErrorEvent:sleeper --check with_failure.results.2 eq ObservationEvent:ok2 \
     --check finish_batch.status eq finished --check finish_batch.ran len-eq 1 --check finish_batch.ran.0 eq before \
+    --check finish_batch.dropped_errors.0 contains "came after the finish tool call" --check finish_batch.unmatched_actions eq 0 \
     --check limit_zero_rejected eq true
   ```
-  Results stay in call order even when they finish out of order; the failing call becomes an `AgentErrorEvent` and the others keep their results; the call after `finish` never runs.
+  Results stay in call order even when they finish out of order; the failing call becomes an `AgentErrorEvent` and the others keep their results; the call after `finish` never runs and gets an `AgentErrorEvent` as its result.
+- **A tool call resumed after navigating back (`S01.resume-after-navigate`).** A scripted agent calls `think` (`c1`) and answers; the program navigates back to the first user message and takes another branch, then navigates to the `think` call (its result is off the active branch), sends a message and runs, once with `run()` and once with `arun()`. A recording `TestLLM` keeps every request.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  for MODE in sync async; do
+    control-sdk program S01/resume_after_navigate --arg "$MODE" \
+      --check status eq finished --check requests eq 4 --check active_branch_has_c1_result eq true \
+      --check last_request_calls eq '["c1"]' --check last_request_results eq '["c1"]' \
+      --check last_request_roles eq '["system", "user", "assistant", "tool", "user"]'
+  done
+  ```
+  Expected: the pending call runs again on the new branch and the last request carries its assistant tool call, then its result, then the user's message.
 - **Resource locks (`S01.parallel-resource-locks`).** Pairs of concurrent `sleeper` calls: same key, different keys, no declaration (per-tool mutex), and declared with no keys.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)

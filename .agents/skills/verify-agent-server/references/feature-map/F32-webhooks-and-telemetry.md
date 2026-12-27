@@ -475,7 +475,7 @@ Preconditions:
   ```sh
   TRC=$(control-agent-server fixture http-sink --name qa-f32-cloud --trajectory --refuse QA_F32_WAF_MARKER --print-path)
   LS="$AGENT_SERVER_VERIFY_RUN/qa-f32-lost-spool"
-  L=$(control-agent-server launch --new --name f32-lost --env "OPENHANDS_TRAJECTORY_SPOOL=$LS" --env "OPENHANDS_TRAJECTORY_CLOUD_URL=$TRC" --print-run)
+  L=$(control-agent-server launch --new --name f32-lost --env COLUMNS=400 --env "OPENHANDS_TRAJECTORY_SPOOL=$LS" --env "OPENHANDS_TRAJECTORY_CLOUD_URL=$TRC" --print-run)
   trap 'control-agent-server stop --run "$L" >/dev/null' EXIT
   LC=$(control-agent-server conversation start --run "$L" --placeholder-agent --no-run --prompt QA_F32_BEFORE_LOSS --no-autotitle --print-id)
   OLD=$(basename "$(ls "$LS/${LC//-/}/"*.sqlite3)" .sqlite3)
@@ -505,7 +505,7 @@ Preconditions:
   ```sh
   AH=$(control-agent-server fixture http-sink --name qa-f32-ahead --body '{"acked_through": 1000}' --print-path)
   AS="$AGENT_SERVER_VERIFY_RUN/qa-f32-ahead-spool"
-  A=$(control-agent-server launch --new --name f32-ahead --env "OPENHANDS_TRAJECTORY_SPOOL=$AS" --env "OPENHANDS_TRAJECTORY_CLOUD_URL=$AH" --print-run)
+  A=$(control-agent-server launch --new --name f32-ahead --env COLUMNS=400 --env "OPENHANDS_TRAJECTORY_SPOOL=$AS" --env "OPENHANDS_TRAJECTORY_CLOUD_URL=$AH" --print-run)
   trap 'control-agent-server stop --run "$A" >/dev/null' EXIT
   AC=$(control-agent-server conversation start --run "$A" --placeholder-agent --no-run --prompt QA_F32_AHEAD --no-autotitle --print-id)
   control-agent-server sink read --name qa-f32-ahead --path "/trajectories/${AC//-/}/" --contains '"method": "GET"' --expect-min 1 --wait 20
