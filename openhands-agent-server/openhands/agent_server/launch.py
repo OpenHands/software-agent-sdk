@@ -162,12 +162,18 @@ def launch_source(
     selected_reasoning_effort = (
         additions.selected_reasoning_effort if additions else None
     )
+    acp_overrides: dict[str, str | None] = {}
+    if additions is not None:
+        for field in ("acp_model", "acp_effort"):
+            if field in additions.model_fields_set:
+                acp_overrides[field] = getattr(additions, field)
     if request.agent_profile_id is not None:
         return resolve(
             request.agent_profile_id,
             stores(),
             selected_llm_profile_ref=selected_llm_profile_ref,
             selected_reasoning_effort=selected_reasoning_effort,
+            **acp_overrides,
         )
     agent: AgentBase | None = request.agent
     if agent is not None:
@@ -282,6 +288,8 @@ def forward_to_runtime(
     additions.pop("selected_llm_profile_ref", None)
     additions.pop("llm_profile_ref", None)
     additions.pop("selected_reasoning_effort", None)
+    additions.pop("acp_model", None)
+    additions.pop("acp_effort", None)
     payload["agent_launch_additions"] = additions or None
     return payload
 

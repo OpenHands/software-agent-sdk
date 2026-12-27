@@ -338,12 +338,22 @@ def _unusable_tools(
     ]
 
 
+_UNSET = object()
+
+
 def _build_acp_settings(
     profile: ACPAgentProfile,
     mcp_config: dict[str, MCPServer],
     managed_skills: list[Skill],
+    *,
+    acp_model: str | None | object = _UNSET,
+    acp_effort: str | None | object = _UNSET,
 ) -> AgentSettingsConfig:
     """Compose the resolved ``ACPAgentSettings`` from a profile.
+
+    ``acp_model`` and ``acp_effort`` override the profile's stored values for
+    this launch only when provided; ``None`` clears the stored value. Omitted
+    (the default sentinel) keeps the stored value.
 
     ``acp_command`` is stored as a shell string and split into the settings'
     token list. No credential is set — provider creds ride
@@ -370,8 +380,8 @@ def _build_acp_settings(
         "schema_version": AGENT_SETTINGS_SCHEMA_VERSION,
         "agent_kind": "acp",
         "acp_server": profile.acp_server,
-        "acp_model": profile.acp_model,
-        "acp_effort": profile.acp_effort,
+        "acp_model": profile.acp_model if acp_model is _UNSET else acp_model,
+        "acp_effort": profile.acp_effort if acp_effort is _UNSET else acp_effort,
         "acp_session_mode": profile.acp_session_mode,
         "acp_prompt_timeout": profile.acp_prompt_timeout,
         "acp_startup_timeout": profile.acp_startup_timeout,
