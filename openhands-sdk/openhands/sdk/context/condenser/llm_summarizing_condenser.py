@@ -18,7 +18,7 @@ from openhands.sdk.context.prompts import render_template
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
 from openhands.sdk.event.condenser import Condensation, CondensationSummaryEvent
-from openhands.sdk.event.llm_convertible import SystemPromptEvent
+from openhands.sdk.event.llm_convertible import MessageEvent, SystemPromptEvent
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import observe
@@ -41,6 +41,13 @@ def _leading_system_prompt_index(events: Sequence[LLMConvertibleEvent]) -> int |
         if isinstance(event, SystemPromptEvent):
             return i
     return None
+
+
+def _ends_with_user_message(view: View) -> bool:
+    if not view.events:
+        return False
+    last = view.events[-1]
+    return isinstance(last, MessageEvent) and last.source == "user"
 
 
 class Reason(Enum):
@@ -338,6 +345,8 @@ class LLMSummarizingCondenser(RollingCondenser):
         events_from_tail = min(suffix_events_to_keep)
 
         # Calculate naive forgetting end (without considering atomic boundaries)
+        if Reason.TOKENS in reasons and _ends_with_user_message(view):
+            events_from_tail = max(1, events_from_tail)
         naive_end = len(view) - events_from_tail
 
         # The leading SystemPromptEvent must never be forgotten, otherwise the
@@ -371,25 +380,42 @@ class LLMSummarizingCondenser(RollingCondenser):
         # Summary offset is the same as forgetting_start
         return forgotten_events, forgetting_start
 
+    def _hard_reset_range(
+        self, view: View, agent_llm: LLM | None
+    ) -> tuple[Sequence[LLMConvertibleEvent], int]:
+        """Keep the system prompt first and any pending request last."""
+        system_idx = _leading_system_prompt_index(view.events)
+        start = system_idx + 1 if system_idx is not None else 0
+        end = len(view)
+        # Manual condensation can pass a prefix cut before a pending tool
+        # call. Its last user message has already received a response.
+        if _ends_with_user_message(
+            view
+        ) and Reason.TOKENS in self.get_condensation_reasons(view, agent_llm):
+            end -= 1
+        events = view.events[start:end]
+        # Replacing a summary cannot make an oversized request fit.
+        if end < len(view) and all(
+            isinstance(e, CondensationSummaryEvent) for e in events
+        ):
+            return [], start
+        return events, start
+
     @observe(ignore_inputs=["view", "agent_llm"])
     def hard_context_reset(
         self,
         view: View,
-        agent_llm: LLM | None = None,  # noqa: ARG002
+        agent_llm: LLM | None = None,
     ) -> Condensation | None:
-        """Perform a hard context reset by summarizing all events in the view.
+        """Perform a hard context reset by summarizing the available history.
 
         Depending on how the hard context reset is triggered, this may fail (e.g., if
         the view is too large for the summarizing LLM to handle). In that case, we keep
         trimming down the contents until a summary can be generated.
         """
-        # Preserve the leading SystemPromptEvent: it must stay at the head of the
-        # view so the request still opens with a system message. Summarize the
-        # events *after* it and insert the summary right behind it.
-        system_idx = _leading_system_prompt_index(view.events)
-        preserve = (system_idx + 1) if system_idx is not None else 0
-        forgotten_events = view.events[preserve:]
-        summary_offset = preserve
+        forgotten_events, summary_offset = self._hard_reset_range(view, agent_llm)
+        if not forgotten_events:
+            return None
 
         max_event_str_length: int | None = None
         attempts_remaining: int = self.hard_context_reset_max_retries
@@ -534,14 +560,12 @@ class LLMSummarizingCondenser(RollingCondenser):
     async def ahard_context_reset(
         self,
         view: View,
-        agent_llm: LLM | None = None,  # noqa: ARG002
+        agent_llm: LLM | None = None,
     ) -> Condensation | None:
         """Async variant of :meth:`hard_context_reset`."""
-        # Preserve the leading SystemPromptEvent (see hard_context_reset).
-        system_idx = _leading_system_prompt_index(view.events)
-        preserve = (system_idx + 1) if system_idx is not None else 0
-        forgotten_events = view.events[preserve:]
-        summary_offset = preserve
+        forgotten_events, summary_offset = self._hard_reset_range(view, agent_llm)
+        if not forgotten_events:
+            return None
 
         max_event_str_length: int | None = None
         attempts_remaining: int = self.hard_context_reset_max_retries
