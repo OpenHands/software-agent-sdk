@@ -2551,7 +2551,7 @@ class EventService:
         task_id: str,
         sub_conversation: Any,
         pending: list[ActionEvent],
-    ) -> bool:
+    ) -> bool | None:
         conversation = self._conversation
         if conversation is None:
             return False
@@ -2601,6 +2601,8 @@ class EventService:
                         reason=entry.reason,
                     )
                 )
+        if entry.outcome in ("interrupted", "timeout"):
+            return None
         return bool(entry.decision)
 
     def _reject_open_subagent_confirmations(
