@@ -9,8 +9,11 @@ conversation's persisted trajectory as a zip with credentials redacted. The
 workspace picker lists the server user's home and the subdirectories of any
 absolute path. Every operation except `home` and `search_subdirs` also exists
 under `/api/conversations/{runtime_conversation_id}/file/...`, where the path
-must resolve inside that conversation's workspace; the global routes accept
-any absolute path, so the session key is their only guard.
+must resolve inside that conversation's workspace. Downloads and archives
+serve only inside the server's `workspace_root` (default `workspace/`; the
+launcher sets it to the run directory, whose `private/` links outside it), and
+server state and home credential paths stay protected even inside it. Uploads
+and `create_directory` are not limited by the root.
 
 Source: `openhands-agent-server/openhands/agent_server/file_router.py`, `openhands-agent-server/openhands/agent_server/runtime_router.py`, `openhands-agent-server/openhands/agent_server/_secret_redaction.py`, `openhands-sdk/openhands/sdk/git/utils.py`, `openhands-sdk/openhands/sdk/workspace/remote/remote_workspace_mixin.py`, `clients/typescript/src/client/file-client.ts`, `clients/typescript/src/workspace/remote-workspace.ts`
 
@@ -35,6 +38,8 @@ Routes: `GET /api/file/home`, `GET /api/file/search_subdirs`,
 - `F14.upload-size`: the SDK's `RemoteWorkspace.file_upload` and the TypeScript `RemoteWorkspace.fileUpload` report the uploaded `file_size`, as `LocalWorkspace.file_upload` does; the upload response carries it as `{"success": true, "file_size": N}`.
 - `F14.upload-atomic`: an overwrite that fails mid-write leaves the previous file intact; today the target is truncated before streaming and keeps a partial file.
 - `F14.download-errors`: downloading a missing file is 404 `File not found`, a directory 400 `Path is not a file`, a relative path 400.
+- `F14.workspace-guard`: a download or archive outside the workspace root is 403 with the plain detail `This file is outside the workspace folder, so it can't be read here`, including the run's `private/` (a link that leads outside) and a symlink inside the root that leads out; moving the root (`restart --config-json`) moves what is served.
+- `F14.protected-paths`: the server's own state (`conversations_path`, `bash_events_dir`, the config file) is 403 even inside the root, and `search_subdirs` never lists those folders.
 - `F14.mkdir`: `create_directory` creates missing parents, is idempotent and keeps existing contents, the new directory is listed by `search_subdirs`, and a path that is or runs through a file is 400.
 - `F14.home`: `GET /api/file/home` reports the server user's `HOME`, its visible top-level directories as case-insensitively sorted `favorites` (no files, no symlinks), `/` as the only location, and hidden directories only with `include_hidden=true`.
 - `F14.subdirs`: `search_subdirs` lists only the immediate real subdirectories of an absolute path (no files, no symlinks, hidden only with `include_hidden=true`), sorted case-insensitively, with absolute paths.
@@ -303,6 +308,39 @@ Preconditions:
   control-agent-server api GET /api/file/download --expect 422
   ```
   The statuses are 404, 400, 400 and 422.
+- **Workspace root (`F14.workspace-guard`).** A file beside the run
+  directory, a link to it from inside, the run's `private/`, then the root
+  moved to the outside folder and back.
+  ```sh
+  OUT="$AGENT_SERVER_VERIFY_RUN-qa-f14-outside"
+  mkdir -p "$OUT"
+  printf 'outside\n' > "$OUT/note.txt"
+  ln -sfn "$OUT/note.txt" "$F/outside-link"
+  for P in "$OUT/note.txt" "$F/outside-link" "$AGENT_SERVER_VERIFY_RUN/private/config.json"; do
+    control-agent-server api GET /api/file/download --query path="$P" --expect 403 \
+      --check detail eq "This file is outside the workspace folder, so it can't be read here"
+  done
+  control-agent-server api GET /api/file/archive --query path="$OUT" --query format=tar.gz --expect 403 --save F14.workspace-guard/archive
+  control-agent-server api GET /api/file/download --query path="$F/v2.txt" --expect 200 --save F14.workspace-guard/inside
+  control-agent-server restart --env GIT_CEILING_DIRECTORIES="$AGENT_SERVER_VERIFY_RUN" --config-json "{\"workspace_root\": \"$OUT\"}"
+  control-agent-server api GET /api/file/download --query path="$OUT/note.txt" --expect 200 --save F14.workspace-guard/moved
+  control-agent-server restart --env GIT_CEILING_DIRECTORIES="$AGENT_SERVER_VERIFY_RUN" --config-json "{\"workspace_root\": \"$AGENT_SERVER_VERIFY_RUN\"}"
+  control-agent-server api GET /api/file/download --query path="$OUT/note.txt" --expect 403 --save F14.workspace-guard/restored
+  ```
+  The three outside paths are 403 with the plain detail, the archive too; the
+  in-root file is 200. With the root moved, the outside note is served; once
+  restored it is 403 again.
+- **Protected server state (`F14.protected-paths`).** The run's conversations
+  folder lies inside the root.
+  ```sh
+  META=$(ls "$AGENT_SERVER_VERIFY_RUN"/server/workspace/conversations/*/meta.json | head -1)
+  control-agent-server api GET /api/file/download --query path="$META" --expect 403 \
+    --check detail eq "This path is private to the server, so it can't be read here" --save F14.protected-paths/meta
+  control-agent-server api GET /api/file/search_subdirs --query path="$AGENT_SERVER_VERIFY_RUN/server/workspace" --expect 200 \
+    --check items not-contains conversations --check items not-contains bash_events --save F14.protected-paths/listing
+  ```
+  `meta.json` is 403 with the private-path detail; the listing shows
+  `project` but neither `conversations` nor `bash_events`.
 - **Create directories (`F14.mkdir`).** `mkdir -p`, idempotent, then collisions
   with files.
   ```sh

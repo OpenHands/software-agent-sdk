@@ -28,7 +28,16 @@ GET /api/conversations/{conversation_id}/workspace/{file_path:path}
 GET /api/conversations/{runtime_conversation_id}/bash/bash_events/
 GET /api/conversations/{runtime_conversation_id}/bash/bash_events/search
 GET /api/conversations/{runtime_conversation_id}/bash/bash_events/{event_id}
+GET /api/conversations/{runtime_conversation_id}/git/changes
+GET /api/conversations/{runtime_conversation_id}/git/commits
+GET /api/conversations/{runtime_conversation_id}/git/commits/{sha}/changes
+GET /api/conversations/{runtime_conversation_id}/git/diff
 GET /api/conversations/{runtime_conversation_id}/vscode/status
+GET /api/file/search_subdirs
+GET /api/git/changes
+GET /api/git/commits
+GET /api/git/commits/{sha}/changes
+GET /api/git/diff
 GET /api/llm/models
 GET /api/llm/models/verified
 GET /api/llm/provider-connections

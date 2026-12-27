@@ -236,7 +236,19 @@ class Run:
         return self.private / "server.log"
 
     def save(self) -> None:
-        (self.dir / "run.json").write_text(json.dumps(self.data, indent=2) + "\n")
+        # run.json keeps literal --env and --config-json values. The run
+        # directory is the server's workspace root, so the file lives behind
+        # the private/ link (outside the root) and run.json links to it.
+        text = json.dumps(self.data, indent=2) + "\n"
+        link = self.dir / "run.json"
+        private = self.private
+        if not private.is_symlink():
+            link.write_text(text)
+            return
+        (private / "run.json").write_text(text)
+        if not link.is_symlink():
+            link.unlink(missing_ok=True)
+            link.symlink_to(Path("private") / "run.json")
 
     def register_secrets(self) -> None:
         REDACT.add(self.session_key, "session-api-key")
@@ -589,6 +601,10 @@ def write_server_config(run: Run, overrides: dict[str, Any]) -> None:
     config: dict[str, Any] = {
         "conversations_path": str(server / "workspace" / "conversations"),
         "workspace_path": str(server / "workspace" / "project"),
+        # The workspace root, like ``workspace/`` in the default layout: file
+        # routes serve only inside it. It holds the default project,
+        # fixtures/ and worktrees/; private/ links outside it.
+        "workspace_root": str(run.dir),
         "bash_events_dir": str(server / "workspace" / "bash_events"),
         "conversation_worktree_root": str(run.dir / "worktrees"),
         "vscode_port": int(run.data["vscode_port"]),
@@ -676,18 +692,21 @@ def new_run_dir(label: str | None) -> Path:
     suffix = secrets.token_hex(2)
     name = f"{stamp}-{suffix}" + (f"-{label}" if label else "")
     path = runs_home() / name
-    for sub in (
-        "private",
-        "evidence",
-        "fixtures",
-        "server",
-        "home",
-        "tmux",
-        "worktrees",
-    ):
+    for sub in ("evidence", "fixtures", "server", "home", "tmux", "worktrees"):
         (path / sub).mkdir(parents=True, exist_ok=True)
-    os.chmod(path / "private", 0o700)
+    # The run directory is the server's workspace root. Keys and config live
+    # outside it, behind the private/ link, so the server resolves them
+    # outside the root and never serves them.
+    private = private_home() / name
+    private.mkdir(parents=True, mode=0o700)
+    (path / "private").symlink_to(private, target_is_directory=True)
     return path
+
+
+def private_home() -> Path:
+    """Where runs keep keys and config: beside the runs, not inside one."""
+    home = runs_home()
+    return home.parent / f"{home.name}-private"
 
 
 def write_git_identity(home: Path) -> None:
@@ -904,8 +923,23 @@ def cmd_stop(args: argparse.Namespace) -> dict[str, Any]:
     if run.data.get("tmux_dir"):
         shutil.rmtree(run.data["tmux_dir"], ignore_errors=True)
     if args.purge_private:
+        # The run is stopped: keep run.json readable once private/ is gone.
+        run_json = run.dir / "run.json"
+        if run_json.is_symlink():
+            text = run_json.read_text()
+            run_json.unlink()
+            run_json.write_text(text)
         for sub in ("private", "home", "server", "tmux", "worktrees", "fixtures"):
-            shutil.rmtree(run.dir / sub, ignore_errors=True)
+            target = run.dir / sub
+            if target.is_symlink():
+                # Only the harness's own private/ link is followed; any other
+                # link is removed without touching what it points to.
+                resolved = target.resolve()
+                if sub == "private" and resolved.parent == private_home().resolve():
+                    shutil.rmtree(resolved, ignore_errors=True)
+                target.unlink()
+            else:
+                shutil.rmtree(target, ignore_errors=True)
         result["purged"] = True
     result["evidence"] = str(run.evidence)
     result["evidence_files"] = sum(1 for p in run.evidence.rglob("*") if p.is_file())

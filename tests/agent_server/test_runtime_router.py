@@ -28,6 +28,7 @@ def _conversation_service(app: FastAPI) -> ConversationService:
 async def runtime_client(tmp_path):
     config = Config(
         conversations_path=tmp_path / "conversations",
+        workspace_root=tmp_path,
         session_api_keys=["runtime-route-test-key"],
     )
     app = create_app(config)

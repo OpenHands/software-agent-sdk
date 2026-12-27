@@ -15401,7 +15401,7 @@ export type StartConversationRequest = {
   /**
    * Worktree
    *
-   * If true and the workspace is already inside a git repository, create a dedicated git worktree for this conversation under the server's conversation worktree root (by default `/tmp/conversation-worktrees/<conversation_id>/<project_name>`).
+   * If true and the workspace is already inside a git repository, create a dedicated git worktree for this conversation under the server's conversation worktree root (by default `workspace/worktrees/<conversation_id>/<project_name>`, relative to the server's working directory).
    */
   worktree?: boolean;
   /**
@@ -24054,7 +24054,7 @@ export type StartConversationRequestWritable = {
   /**
    * Worktree
    *
-   * If true and the workspace is already inside a git repository, create a dedicated git worktree for this conversation under the server's conversation worktree root (by default `/tmp/conversation-worktrees/<conversation_id>/<project_name>`).
+   * If true and the workspace is already inside a git repository, create a dedicated git worktree for this conversation under the server's conversation worktree root (by default `workspace/worktrees/<conversation_id>/<project_name>`, relative to the server's working directory).
    */
   worktree?: boolean;
   /**
@@ -28248,6 +28248,10 @@ export type ServeWorkspaceRootApiConversationsConversationIdWorkspaceGetData = {
 
 export type ServeWorkspaceRootApiConversationsConversationIdWorkspaceGetErrors = {
   /**
+   * Workspace or file outside the workspace root
+   */
+  403: unknown;
+  /**
    * File or conversation not found
    */
   404: unknown;
@@ -28284,6 +28288,10 @@ export type ServeWorkspaceFileApiConversationsConversationIdWorkspaceFilePathGet
 };
 
 export type ServeWorkspaceFileApiConversationsConversationIdWorkspaceFilePathGetErrors = {
+  /**
+   * Workspace or file outside the workspace root
+   */
+  403: unknown;
   /**
    * File or conversation not found
    */
@@ -28605,7 +28613,7 @@ export type ArchiveDirectoryApiConversationsRuntimeConversationIdFileArchiveGetD
     /**
      * Path
      *
-     * Absolute path of the directory to archive. If it is not a git repository but holds exactly one git repository (up to three levels down), that repository is archived instead, for both formats; pass the repository itself, or a directory holding zero or several repositories, to control what is archived.
+     * Absolute path of the directory to archive, inside the workspace root (other paths are 403). If it is not a git repository but holds exactly one git repository (up to three levels down), that repository is archived instead, for both formats; pass the repository itself, or a directory holding zero or several repositories, to control what is archived.
      */
     path: string;
     /**
@@ -28707,7 +28715,7 @@ export type DownloadFileQueryApiConversationsRuntimeConversationIdFileDownloadGe
     /**
      * Path
      *
-     * Absolute file path
+     * Absolute file path inside the workspace root (workspace_root in the config). Other paths are 403.
      */
     path: string;
   };
@@ -29089,7 +29097,7 @@ export type ArchiveDirectoryApiFileArchiveGetData = {
     /**
      * Path
      *
-     * Absolute path of the directory to archive. If it is not a git repository but holds exactly one git repository (up to three levels down), that repository is archived instead, for both formats; pass the repository itself, or a directory holding zero or several repositories, to control what is archived.
+     * Absolute path of the directory to archive, inside the workspace root (other paths are 403). If it is not a git repository but holds exactly one git repository (up to three levels down), that repository is archived instead, for both formats; pass the repository itself, or a directory holding zero or several repositories, to control what is archived.
      */
     path: string;
     /**
@@ -29178,7 +29186,7 @@ export type DownloadFileQueryApiFileDownloadGetData = {
     /**
      * Path
      *
-     * Absolute file path
+     * Absolute file path inside the workspace root (workspace_root in the config). Other paths are 403.
      */
     path: string;
   };

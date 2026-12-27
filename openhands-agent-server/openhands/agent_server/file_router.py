@@ -33,9 +33,16 @@ from openhands.agent_server._secret_redaction import (
     redacted_json_bytes,
     should_redact,
 )
+from openhands.agent_server.access import reads
+from openhands.agent_server.auth import Principal, Role
 from openhands.agent_server.config import Config
-from openhands.agent_server.dependencies import get_config
+from openhands.agent_server.dependencies import check_api_credential, get_config
+from openhands.agent_server.file_access import (
+    FileAccessPolicy,
+    file_access_policy,
+)
 from openhands.agent_server.models import FileUploadResult, Success
+from openhands.agent_server.server_context import ServerContext, get_server_context
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.sdk.errors import (
     DomainError,
@@ -135,14 +142,12 @@ async def _upload_file(path: str, file: UploadFile) -> FileUploadResult:
         raise OperationFailed(f"Failed to upload file: {str(e)}")
 
 
-def _download_file(path: str) -> FileResponse:
+def _download_file(path: str, policy: FileAccessPolicy) -> FileResponse:
     """Internal helper to download a file from the workspace."""
     update_last_execution_time()
     logger.info(f"Downloading file: {path}")
     try:
-        target_path = Path(path)
-        if not target_path.is_absolute():
-            raise Invalid("Path must be absolute")
+        target_path = policy.check(Path(path))
 
         if not target_path.exists():
             raise NotFound("File not found")
@@ -780,15 +785,24 @@ async def upload_file_query(
     return await _upload_file(path, file)
 
 
-# Not @reads: returns any file on the host, so it needs write access.
+# Not @reads: a whole file of the workspace, so it needs write access.
 @file_router.get(
     "/download", responses=_FILE_DOWNLOAD_RESPONSES, response_class=FileResponse
 )
 def download_file_query(
-    path: Annotated[str, Query(description="Absolute file path")],
+    path: Annotated[
+        str,
+        Query(
+            description=(
+                "Absolute file path inside the workspace root (workspace_root "
+                "in the config). Other paths are 403."
+            )
+        ),
+    ],
+    context: ServerContext = Depends(get_server_context),
 ) -> FileResponse:
     """Download a file from the workspace using query parameter (preferred method)."""
-    return _download_file(path)
+    return _download_file(path, file_access_policy(context))
 
 
 @file_router.post("/create_directory")
@@ -898,8 +912,8 @@ async def get_home_directory(
     )
 
 
-# Not @reads: lists folders anywhere on the host.
 @file_discovery_router.get("/search_subdirs")
+@reads
 def search_subdirs(
     path: Annotated[
         str,
@@ -917,6 +931,8 @@ def search_subdirs(
         bool,
         Query(title="Include hidden subdirectories (names starting with '.')"),
     ] = False,
+    principal: Principal = Depends(check_api_credential),
+    context: ServerContext = Depends(get_server_context),
 ) -> SubdirectoryPage:
     """Search / List immediate subdirectories of `path`.
 
@@ -928,11 +944,16 @@ def search_subdirs(
     Results are sorted case-insensitively by name (ties broken by the exact
     name) and paginated. ``page_id`` is the ``next_page_id`` returned by the
     previous page (the name of the first item to include on the next page).
+
+    Protected folders (server state, credentials) are never listed. A reader
+    (``api:read``) lists only inside the workspace root; otherwise 403.
     """
 
     target = Path(path)
     if not target.is_absolute():
         raise Invalid("Path must be absolute")
+    policy = file_access_policy(context)
+    resolved = policy.check(target) if principal.role is Role.READ else target.resolve()
     if not target.exists():
         raise NotFound("Directory not found")
     if not target.is_dir():
@@ -943,6 +964,8 @@ def search_subdirs(
         with os.scandir(target) as scanner:
             for entry in scanner:
                 if not include_hidden and entry.name.startswith("."):
+                    continue
+                if resolved / entry.name in policy.protected:
                     continue
                 try:
                     if not entry.is_dir(follow_symlinks=False):
@@ -1028,7 +1051,7 @@ async def download_trajectory(
     )
 
 
-# Not @reads: archives any folder on the host, so it needs write access.
+# Not @reads: archives a whole folder, so it needs write access.
 @file_router.get(
     "/archive", responses=_FILE_DOWNLOAD_RESPONSES, response_class=FileResponse
 )
@@ -1037,7 +1060,8 @@ async def archive_directory(
         str,
         Query(
             description=(
-                "Absolute path of the directory to archive. If it is not a git "
+                "Absolute path of the directory to archive, inside the "
+                "workspace root (other paths are 403). If it is not a git "
                 "repository but holds exactly one git repository (up to three "
                 "levels down), that repository is archived instead, for both "
                 "formats; pass the repository itself, or a directory holding "
@@ -1095,6 +1119,7 @@ async def archive_directory(
             )
         ),
     ] = None,
+    context: ServerContext = Depends(get_server_context),
 ) -> FileResponse:
     """Archive a workspace directory for persistence before runtime deletion.
 
@@ -1105,9 +1130,8 @@ async def archive_directory(
     """
     update_last_execution_time()
 
-    target = Path(path)
-    if not target.is_absolute():
-        raise Invalid("Path must be absolute")
+    policy = file_access_policy(context)
+    target = await asyncio.to_thread(policy.check, Path(path))
     target = await asyncio.to_thread(_existing_directory, target)
     if base_ref is not None and base_ref.startswith("-"):
         raise Invalid("base_ref must not start with '-'")

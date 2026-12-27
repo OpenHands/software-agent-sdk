@@ -282,7 +282,8 @@ class ConversationConfig(BaseModel):
             "If true and the workspace is already inside a git repository, create "
             "a dedicated git worktree for this conversation under the server's "
             "conversation worktree root (by default "
-            "`/tmp/conversation-worktrees/<conversation_id>/<project_name>`)."
+            "`workspace/worktrees/<conversation_id>/<project_name>`, relative to "
+            "the server's working directory)."
         ),
     )
     worktree_options: ConversationWorktreeOptions | None = Field(

@@ -6,6 +6,9 @@ conversation's workspace directory is a plain static site under
 with a `Content-Type` guessed from its extension (plus `ETag`, `Last-Modified`
 and byte ranges), a directory serves its `index.html` or 404, and anything that
 resolves outside the workspace (encoded `..`, absolute paths, symlinks) is 400.
+Only conversations inside the server's `workspace_root` are served: one that
+runs elsewhere gets 403 in plain words, and server state inside the root is
+403 too. Worktrees default to `workspace/worktrees`, inside the root.
 These two routes sit in their own auth group: they accept the
 `X-Session-API-Key` header, an `api`-scope JWT as `Authorization: Bearer` when
 public keys are configured, or the `oh_workspace_session_key` cookie (a random
@@ -42,6 +45,7 @@ Routes: `GET /api/conversations/{conversation_id}/workspace`,
 - `F16.unknown-conversation`: an unknown conversation id is 404 `Conversation not found: <id>` on both routes, a non-UUID id is 422, and the dashless hex form of a real id works.
 - `F16.workspace-dir-missing`: a conversation whose workspace directory was removed answers 404 `Workspace directory does not exist`, and serves again once the directory is back.
 - `F16.deleted-conversation`: after `DELETE /api/conversations/{id}` its workspace is no longer served (404 `Conversation not found`), although the files stay on disk.
+- `F16.root-guard`: a conversation that runs outside the workspace root starts and runs, but its workspace page is 403 `This conversation runs outside the workspace folder, so its files can't be shown here`; it is served once the root is moved to its folder and 403 again when the root is restored.
 - `F16.worktree-served`: a `worktree: true` conversation is served from its own git worktree: files written there and the committed content, not the source checkout's uncommitted edit or untracked file.
 - `F16.auth`: without a key or with a wrong one both routes are 401 (also for an unknown conversation); the header works, and so does the workspace cookie alone, but not a cookie with a wrong value.
 - `F16.jwt-cookie`: on a server with public keys, an `api`-scope JWT in `Authorization: Bearer` opens both workspace routes and mints a workspace cookie whose `Max-Age` is the token's remaining lifetime; the cookie alone loads files until the token expires, then 401.
@@ -284,6 +288,23 @@ Preconditions:
   ```
   The workspace URL stops serving with the conversation (404), while the
   user-provided directory and its file stay on disk.
+- **Workspace outside the root (`F16.root-guard`).** A conversation on a
+  folder beside the run directory, then the root moved there and back.
+  ```sh
+  XR="$AGENT_SERVER_VERIFY_RUN-qa-f16-outside"
+  mkdir -p "$XR"
+  printf '<p>qa-f16 preview</p>\n' > "$XR/index.html"
+  XCID=$(control-agent-server conversation start --no-run --tools none --no-autotitle --workspace "$XR" --print-id)
+  control-agent-server api GET "/api/conversations/$XCID/workspace" --expect 403 \
+    --check detail eq "This conversation runs outside the workspace folder, so its files can't be shown here" --save F16.root-guard/outside
+  control-agent-server restart --config-json "{\"workspace_root\": \"$XR\"}"
+  control-agent-server api GET "/api/conversations/$XCID/workspace" --expect 200 --check . contains 'qa-f16 preview' --save F16.root-guard/inside
+  control-agent-server restart --config-json "{\"workspace_root\": \"$AGENT_SERVER_VERIFY_RUN\"}"
+  control-agent-server api GET "/api/conversations/$XCID/workspace/index.html" --expect 403 --save F16.root-guard/restored
+  ```
+  The conversation starts outside the root; its page is 403 with the
+  plain-words detail, served once its folder is the root, and 403 again when
+  the original root is restored.
 - **Worktree conversation (`F16.worktree-served`).** Start a `worktree: true`
   conversation on a git fixture whose checkout has an uncommitted edit to
   `README.md` and an untracked `notes.txt`, then write a file into the
@@ -301,7 +322,8 @@ Preconditions:
   cmp "$F/readme-served.md" "$F/readme-head.md"
   control-agent-server api GET "/api/conversations/$WT/workspace/notes.txt" --expect 404 --check detail eq 'File not found' --save F16.worktree-served/untracked
   ```
-  The working directory is the worktree, not the fixture; the file written
+  The working directory is the worktree (under the run's `worktrees/`,
+  inside the workspace root), not the fixture; the file written
   there is served; `README.md` comes back as committed (the checkout's edit
   differs and is not served), and the untracked `notes.txt` is 404 although
   it exists in the source checkout.
@@ -328,7 +350,8 @@ Preconditions:
   control-agent-server jwt key qa-f16 --issuer https://qa-f16-issuer.example --audience qa-f16
   JWTRUN=$(control-agent-server launch --new --name f16-jwt --jwt-key qa-f16 --print-run)
   trap 'control-agent-server stop --run "$JWTRUN" >/dev/null' EXIT
-  JCID=$(control-agent-server conversation start --run "$JWTRUN" --no-run --tools none --no-autotitle --placeholder-agent --workspace "$F/ws" --print-id)
+  cp -R "$F/ws" "$JWTRUN/fixtures/qa-f16-ws"  # inside that run's workspace root
+  JCID=$(control-agent-server conversation start --run "$JWTRUN" --no-run --tools none --no-autotitle --placeholder-agent --workspace "$JWTRUN/fixtures/qa-f16-ws" --print-id)
   TOK=$(control-agent-server jwt token qa-f16 --print)
   control-agent-server api GET "/api/conversations/$JCID/workspace" --run "$JWTRUN" --jwt "$TOK" --expect 200 \
     --check . contains qa-f16-root --save F16.jwt-cookie/bearer-root

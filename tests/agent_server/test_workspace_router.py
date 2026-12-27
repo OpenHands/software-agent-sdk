@@ -9,8 +9,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from openhands.agent_server.api import add_domain_error_handler
+from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_conversation_service
+from openhands.agent_server.server_context import get_server_context
 from openhands.agent_server.workspace_router import (
     conversation_workspace_url_path,
     workspace_router,
@@ -26,6 +28,7 @@ def client_factory(tmp_path):
         *,
         conversation_id: UUID,
         workspace_dir=None,
+        workspace_root=None,
         workspace=None,
     ) -> TestClient:
         app = FastAPI()
@@ -45,6 +48,18 @@ def client_factory(tmp_path):
         conversation_service.get_conversation.side_effect = _get_conversation
         app.dependency_overrides[get_conversation_service] = lambda: (
             conversation_service
+        )
+        config = Config(
+            workspace_root=workspace_root or tmp_path,
+            conversations_path=tmp_path / "state" / "conversations",
+            bash_events_dir=tmp_path / "state" / "bash_events",
+        )
+        app.dependency_overrides[get_server_context] = lambda: SimpleNamespace(
+            config=config,
+            stores=SimpleNamespace(
+                profile_dir=tmp_path / "state" / "profiles",
+                workspace_dir=tmp_path / "state" / "workspace",
+            ),
         )
         return TestClient(app, raise_server_exceptions=False)
 
@@ -239,6 +254,43 @@ def test_symlinked_index_html_outside_workspace_is_rejected(
     )
     assert resp.status_code == 400
     assert "secret data" not in resp.text
+
+
+def test_conversation_outside_the_root_is_refused_in_plain_words(
+    client_factory, tmp_path
+):
+    cid = uuid4()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "notes.txt").write_text("private")
+    root = tmp_path / "root"
+    root.mkdir()
+    client = client_factory(
+        conversation_id=cid, workspace_dir=elsewhere, workspace_root=root
+    )
+
+    resp = client.get(f"/api/conversations/{cid}/workspace/notes.txt")
+
+    assert resp.status_code == 403
+    assert resp.json()["detail"] == (
+        "This conversation runs outside the workspace folder, so its files "
+        "can't be shown here"
+    )
+
+
+def test_server_state_inside_the_root_is_refused(client_factory, tmp_path):
+    cid = uuid4()
+    saved = tmp_path / "state" / "conversations" / "meta.json"
+    saved.parent.mkdir(parents=True)
+    saved.write_text("{}")
+    client = client_factory(conversation_id=cid)
+
+    resp = client.get(
+        f"/api/conversations/{cid}/workspace/state/conversations/meta.json"
+    )
+
+    assert resp.status_code == 403
+    assert "private to the server" in resp.json()["detail"]
 
 
 def test_serving_a_file_never_wakes_the_conversation(client_factory, tmp_path):
