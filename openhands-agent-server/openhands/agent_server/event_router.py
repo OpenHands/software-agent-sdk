@@ -62,6 +62,12 @@ from openhands.sdk.errors import (
 )
 from openhands.sdk.event import Event, ReactionEvent
 from openhands.sdk.event.ask_user import AskUserAnswerEvent
+from openhands.sdk.event.user_input import (
+    ASK_USER_CHOICE,
+    ASK_USER_WORDS,
+    UserInputAnswerEvent,
+)
+from openhands.sdk.user_input import AnswerValue, UserInputAnswer
 
 
 event_read_router = APIRouter(
@@ -282,6 +288,13 @@ async def send_message(
     from the user's words. The sender must be another existing conversation,
     and a sender in a project may only message its own project's
     conversations (422 otherwise).
+
+    With ``message_id``, the request can be sent again after a lost or failed
+    response: the message is saved once, under that id. Sending it again with
+    ``run`` starts a run only while the conversation is idle and the message is
+    still the latest one the agent would read; otherwise it answers 200 without
+    starting one. If the message still waits for a run then, as in a paused
+    conversation or with a later message saved after it, call the /run endpoint.
     """
     content = list(request.content)
     sender: str | None = None
@@ -312,7 +325,9 @@ async def send_message(
     _refuse_during_gateway_run(event_service)
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
-        await event_service.send_message(message, request.run, sender=sender)
+        await event_service.send_message(
+            message, request.run, sender=sender, message_id=request.message_id
+        )
     return Success()
 
 
@@ -340,6 +355,8 @@ async def _gateway_run_endpoint(
 ) -> dict[str, Any]:
     if request.sender_conversation_id is not None:
         raise Unprocessable("A gateway turn is not sent by another conversation")
+    if request.message_id is not None:
+        raise Unprocessable("A gateway turn does not take a message_id")
     event_service, deadline = context
     return await run_gateway_message(request, event_service, deadline=deadline)
 
@@ -497,6 +514,63 @@ async def react_to_message(
         raise Invalid(str(exc))
 
 
+user_input_router = APIRouter(
+    prefix="/conversations/{conversation_id}/user_input", tags=["Events"]
+)
+
+
+@user_input_router.post(
+    "/{request_id}/answer",
+    responses=error_responses(
+        {
+            Invalid: "That request is not waiting, or the answer does not fit it",
+            NotFound: "Item not found",
+            Conflict: "Decision cards are turned off",
+            RateLimited: "Answer saved but server run capacity is full",
+        }
+    ),
+)
+async def answer_user_input(
+    request_id: str,
+    answer: UserInputAnswer,
+    event_service: EventService = Depends(get_event_service),
+    settings_store: FileSettingsStore = Depends(get_settings_store),
+) -> UserInputAnswerEvent:
+    """Answer the request waiting on the user, and run the agent.
+
+    The answer is MCP elicitation's: `accept` with the filled form, `decline`
+    (the user skips it) or `cancel`. It is saved as a `UserInputAnswerEvent`,
+    which clients use to show the card as answered, followed by a user message
+    the agent reads; then the agent runs. `request_id` must be the pending
+    request: one the user already answered, by the card or by writing in the
+    chat, is refused (400), and so is an answer that does not fit its form.
+    There is no field for another conversation to answer on the user's
+    behalf. Needs the `ask_user` feature on; this check follows the switch at
+    once.
+    """
+    return await _answer(event_service, settings_store, request_id, answer)
+
+
+async def _answer(
+    event_service: EventService,
+    settings_store: FileSettingsStore,
+    request_id: str,
+    answer: UserInputAnswer,
+) -> UserInputAnswerEvent:
+    await require_feature_enabled(
+        settings_store, "ask_user", "Decision cards are turned off"
+    )
+    _refuse_during_gateway_run(event_service)
+    async with event_service._gateway_run_lock:
+        _refuse_during_gateway_run(event_service)
+        try:
+            return await event_service.answer_user_input(request_id, answer)
+        except ServiceInactive:
+            raise
+        except ValueError as exc:
+            raise Invalid(str(exc))
+
+
 ask_user_router = APIRouter(
     prefix="/conversations/{conversation_id}/ask_user", tags=["Events"]
 )
@@ -504,6 +578,7 @@ ask_user_router = APIRouter(
 
 @ask_user_router.post(
     "/answer",
+    deprecated=True,
     responses=error_responses(
         {
             Invalid: "That question is not waiting for an answer",
@@ -518,34 +593,56 @@ async def answer_ask_user(
     event_service: EventService = Depends(get_event_service),
     settings_store: FileSettingsStore = Depends(get_settings_store),
 ) -> AskUserAnswerEvent:
-    """Answer the agent's pending `ask_user` question, and run the agent.
+    """Answer the agent's pending `ask_user` question by option index.
 
-    Pick an option (`option_index`), give words (`text`), or both. The answer
-    is saved as an `AskUserAnswerEvent`, which clients use to show the card as
-    answered, followed by a user message the agent reads; then the agent runs.
-    `ask_id` must be the pending question: one the user already answered,
-    by a tap or by writing in the chat, is refused (400). There is no field
-    for another conversation to answer on the user's behalf. Needs the
-    `ask_user` feature on; this check follows the switch at once.
+    Saves the same `UserInputAnswerEvent` as the `user_input` route and
+    returns it in this route's older shape.
+
+    Deprecated since v1.74.0 and scheduled for removal in v1.79.0.
+    Use ``POST /conversations/{conversation_id}/user_input/{request_id}/answer``
+    instead.
     """
-    await require_feature_enabled(
-        settings_store, "ask_user", "Decision cards are turned off"
-    )
-    _refuse_during_gateway_run(event_service)
-    async with event_service._gateway_run_lock:
-        _refuse_during_gateway_run(event_service)
-        try:
-            return await event_service.answer_ask(
-                request.ask_id, request.option_index, request.text
+    content: dict[str, AnswerValue] = {}
+    label: str | None = None
+    if request.option_index is not None:
+        pending = event_service.pending_user_input()
+        choice = (
+            pending.choice
+            if pending is not None and pending.request_id == request.ask_id
+            else None
+        )
+        if choice is None:
+            raise Invalid("That question is not waiting for an answer.")
+        if request.option_index >= len(choice.options):
+            raise Invalid(
+                f"The question has {len(choice.options)} options; "
+                f"there is no option {request.option_index}."
             )
-        except ServiceInactive:
-            raise
-        except ValueError as exc:
-            raise Invalid(str(exc))
+        label = choice.options[request.option_index].const
+        content[ASK_USER_CHOICE] = label
+    words = (request.text or "").strip()
+    if words:
+        content[ASK_USER_WORDS] = words
+    event = await _answer(
+        event_service,
+        settings_store,
+        request.ask_id,
+        UserInputAnswer(action="accept", content=content or None),
+    )
+    return AskUserAnswerEvent(
+        id=event.id,
+        timestamp=event.timestamp,
+        parent_id=event.parent_id,
+        ask_id=request.ask_id,
+        option_index=request.option_index,
+        option_label=label,
+        text=words or None,
+    )
 
 
 event_router = APIRouter()
 event_router.include_router(event_read_router)
 event_router.include_router(event_write_router)
 event_router.include_router(reaction_router)
+event_router.include_router(user_input_router)
 event_router.include_router(ask_user_router)

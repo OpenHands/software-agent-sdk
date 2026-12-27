@@ -1584,6 +1584,8 @@ async def test_finished_status_refresh_invalidates_cached_info(persisted_convers
             record = observer._conversation_records[conversation_id]
             assert record.cached_info is not None
             assert record.execution_status == ConversationExecutionStatus.IDLE
+            cold_info = await observer.get_conversation(conversation_id)
+            assert cold_info is not None and cold_info.run_active is None
 
             # Primary finishes the conversation behind the observer's back.
             primary_state = await primary_runtime.get_state()

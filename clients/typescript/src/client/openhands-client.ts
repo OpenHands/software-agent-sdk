@@ -7,7 +7,8 @@ import { FileClient } from './file-client';
 import { GitClient } from './git-client';
 import { HooksClient } from './hooks-client';
 import { InitClient } from './init-client';
-import { HttpClient, type ResponseType } from './http-client';
+import { HttpClient, type ResponseType, type CallOptions } from './http-client';
+import type { FetchLike, TransportOptions } from './http-client';
 import { LLMMetadataClient } from './llm-client';
 import { MCPClient } from './mcp-client';
 import { MetaProfilesClient } from './meta-profiles-client';
@@ -42,6 +43,8 @@ export interface AgentServerClientOptions extends OpenHandsClientOptions {
   apiKeyProvider?: ApiKeyProvider;
   /** How the credential is sent. Defaults to `session-api-key`. */
   authScheme?: AuthScheme;
+  /** Sends every HTTP request. Defaults to the global `fetch`. */
+  fetch?: FetchLike;
 }
 
 export interface OpenHandsRequestOptions {
@@ -159,7 +162,7 @@ export class AgentServerClient extends OpenHandsClient {
 
   private readonly client: HttpClient;
 
-  private readonly credentials: CredentialOptions;
+  private readonly credentials: CredentialOptions & TransportOptions;
 
   constructor(options: AgentServerClientOptions) {
     super(options);
@@ -167,6 +170,7 @@ export class AgentServerClient extends OpenHandsClient {
       apiKey: this.apiKey,
       apiKeyProvider: options.apiKeyProvider,
       authScheme: options.authScheme,
+      fetch: options.fetch,
     };
     const clientOptions = {
       host: this.host,
@@ -203,7 +207,10 @@ export class AgentServerClient extends OpenHandsClient {
     this.init = new InitClient(clientOptions);
   }
 
-  async request<TResponse = unknown>(options: OpenHandsRequestOptions): Promise<TResponse> {
+  async request<TResponse = unknown>(
+    options: OpenHandsRequestOptions,
+    callOptions?: CallOptions
+  ): Promise<TResponse> {
     const host =
       (options.hostOverride === undefined
         ? undefined
@@ -215,6 +222,7 @@ export class AgentServerClient extends OpenHandsClient {
         ? this.client
         : new HttpClient({
             baseUrl: host,
+            fetch: this.credentials.fetch,
             ...(usesClientCredentials
               ? this.credentials
               : options.authMode === 'session-api-key'
@@ -232,6 +240,7 @@ export class AgentServerClient extends OpenHandsClient {
       timeout: options.timeoutSeconds ? options.timeoutSeconds * 1000 : this.timeout,
       acceptableStatusCodes: options.acceptableStatusCodes,
       responseType: options.responseType,
+      ...callOptions,
     });
     return response.data;
   }

@@ -3614,7 +3614,7 @@ class TestEventServiceClose:
             def conversation_stats(self):
                 return mock.conversation_stats
 
-            def send_message(self, message, sender=None):
+            def send_message(self, message, sender=None, message_id=None):
                 pass
 
             def run(self):
@@ -4135,10 +4135,14 @@ async def test_run_false_message_in_cleanup_tail_is_not_run(
         Message(role="user", content=[TextContent(text="just append")]), run=False
     )
     assert es._rerun_requested is False
+    during_cleanup = await real_conversation_service.get_conversation(info.id)
+    assert during_cleanup is not None and during_cleanup.run_active is True
 
     # Release the tail and let the run task settle; nothing should re-run.
     release_tail.set()
     await first_run_task
+    after_cleanup = await real_conversation_service.get_conversation(info.id)
+    assert after_cleanup is not None and after_cleanup.run_active is False
     await asyncio.sleep(0.3)  # give any erroneous re-arm a chance to fire
 
     assert parent_llm._call_count == 1, (
@@ -4586,6 +4590,97 @@ async def test_confirmation_accept_records_an_approval_only_for_an_admitted_run(
         for e in conversation.state.events
         if isinstance(e, ObservationEvent)
     ] == [call.id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_run_activity_during_approval_and_catalog_read(
+    real_conversation_service, tmp_path, monkeypatch
+):
+    service = real_conversation_service
+    (tmp_path / "ws").mkdir()
+    info = await start_conversation_with_test_llm(
+        service,
+        parent_llm=SlowTestLLM.from_messages([text_message("done")], latency_s=0.0),
+        workspace_dir=str(tmp_path / "ws"),
+        usage_id="approval-admission",
+        initial_text=None,
+    )
+    es = await service.get_event_service(info.id)
+    assert es is not None
+    conversation = es.get_conversation()
+    await es.run_state_op(park_batch, conversation, finish_call("pending"))
+    initial = await service.get_conversation(info.id)
+    assert initial is not None and initial.run_active is False
+    assert (
+        initial.execution_status == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+    )
+
+    recording = asyncio.Event()
+    release_recording = asyncio.Event()
+    reading = asyncio.Event()
+    release_reading = asyncio.Event()
+    original_state_op = es.run_state_op
+    original_catalog = service._catalog_item
+
+    async def hold_approval(fn, *args):
+        if fn == conversation.decide_pending_actions:
+            recording.set()
+            await release_recording.wait()
+        return await original_state_op(fn, *args)
+
+    async def hold_catalog(*args):
+        item = await original_catalog(*args)
+        reading.set()
+        await release_reading.wait()
+        return item
+
+    monkeypatch.setattr(es, "run_state_op", hold_approval)
+    monkeypatch.setattr(service, "_catalog_item", hold_catalog)
+    tasks = []
+    try:
+        first_read = asyncio.create_task(service.get_conversation(info.id))
+        tasks.append(first_read)
+        await asyncio.wait_for(reading.wait(), timeout=5)
+        approval = asyncio.create_task(
+            es.respond_to_confirmation(ConfirmationResponseRequest(accept=True))
+        )
+        tasks.append(approval)
+        await asyncio.wait_for(recording.wait(), timeout=5)
+        assert es._run_task is None
+        release_reading.set()
+        during_admission = await first_read
+        assert during_admission is not None and during_admission.run_active is True
+        assert (
+            during_admission.execution_status
+            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        )
+
+        reading.clear()
+        release_reading.clear()
+        second_read = asyncio.create_task(service.get_conversation(info.id))
+        tasks.append(second_read)
+        await asyncio.wait_for(reading.wait(), timeout=5)
+        release_recording.set()
+        await approval
+        await es.wait_for_run_completion(timeout=10)
+        release_reading.set()
+        during_completion = await second_read
+        assert during_completion is not None and during_completion.run_active is True
+        assert (
+            during_completion.execution_status
+            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        )
+        settled = await service.get_conversation(info.id)
+        assert settled is not None and settled.run_active is False
+        [batch] = await service.batch_get_conversations([info.id])
+        assert batch is not None and batch.run_active is False
+        cached = service._conversation_records[info.id].cached_info
+        assert cached is not None and cached.run_active is None
+    finally:
+        release_recording.set()
+        release_reading.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio

@@ -31,6 +31,8 @@ import openhands.sdk.agent.acp_file_credentials as acp_file_credentials_module
 import openhands.sdk.utils.files as files_module
 from openhands.sdk.agent.acp_agent import (
     ACPAgent,
+    ACPAgentClosedError,
+    ACPTransportClosedError,
     _acp_error_detail,
     _acp_error_indicates_auth,
     _apply_acp_model,
@@ -4581,7 +4583,7 @@ class TestACPCancelInflightToolCalls:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             agent.step(conversation, on_event=events.append)
 
         assert call_count == 2
@@ -6023,6 +6025,67 @@ class TestSetACPModel:
             agent.set_acp_model("nonsense")
         agent._executor.run_async.assert_called_once()
 
+    @staticmethod
+    def _list_models(agent: ACPAgent, *ids: str) -> None:
+        agent._available_models = [
+            ACPModelInfo(model_id=i, name=i, description=None) for i in ids
+        ]
+
+    def test_internal_error_for_unlisted_model_is_value_error(self):
+        # claude-agent-acp passes an unlisted id on to Claude Code and answers
+        # -32603 when Claude Code refuses it without a known code: that refuses
+        # the caller's choice, so it is a client error naming the model.
+        agent = self._wire(
+            _make_agent(),
+            "@agentclientprotocol/claude-agent-acp",
+            via_config_option=True,
+        )
+        self._list_models(agent, "default", "sonnet", "haiku")
+        _agent_conn(agent).set_config_option.side_effect = ACPRequestError(
+            code=-32603, message="Internal error", data={"message": "no such model"}
+        )
+        with pytest.raises(ValueError, match="'qa-nope'") as info:
+            agent.set_acp_model("qa-nope")
+        assert "haiku, sonnet" in str(info.value)
+        assert "no such model" in str(info.value)
+        assert agent.llm.model != "qa-nope"
+
+    def test_internal_error_for_unlisted_model_with_effort_suffix(self):
+        # The listed check uses the base id, so "<id>/<effort>" is judged by <id>.
+        agent = self._wire(
+            _make_agent(),
+            "@agentclientprotocol/claude-agent-acp",
+            via_config_option=True,
+        )
+        self._list_models(agent, "sonnet")
+        _agent_conn(agent).set_config_option.side_effect = ACPRequestError(
+            code=-32603, message="Internal error"
+        )
+        with pytest.raises(ValueError, match="not one of the session's models"):
+            agent.set_acp_model("qa-nope/high")
+        with pytest.raises(ACPRequestError):
+            agent.set_acp_model("sonnet/high")
+
+    def test_internal_error_for_listed_model_propagates(self):
+        # A -32603 while switching to a model the session lists is a server
+        # failure, not the caller's fault: it stays a server-side error.
+        agent = self._wire(_make_agent(), "codex-acp", via_config_option=True)
+        self._list_models(agent, "gpt-5.5", "gpt-5.6")
+        _agent_conn(agent).set_config_option.side_effect = ACPRequestError(
+            code=-32603, message="Internal error"
+        )
+        with pytest.raises(ACPRequestError):
+            agent.set_acp_model("gpt-5.6")
+
+    def test_internal_error_without_model_list_propagates(self):
+        # No advertised list: the SDK cannot tell an unlisted id apart.
+        agent = self._wire(_make_agent(), "codex-acp", via_config_option=True)
+        _agent_conn(agent).set_config_option.side_effect = ACPRequestError(
+            code=-32603, message="Internal error"
+        )
+        with pytest.raises(ACPRequestError):
+            agent.set_acp_model("anything")
+
     def test_claude_provider_supports_runtime_switch(self):
         agent = self._wire(_make_agent(), "claude-agent-acp")
         agent.set_acp_model("claude-haiku-4-5-20251001")
@@ -6189,7 +6252,7 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             agent.step(conversation, on_event=events.append)
 
         assert call_count == 2
@@ -6277,7 +6340,7 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             with pytest.raises(ConnectionError, match="Persistent connection failure"):
                 agent.step(conversation, on_event=events.append)
 
@@ -6311,7 +6374,7 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             agent.step(conversation, on_event=events.append)
 
         assert call_count == 2
@@ -6376,13 +6439,400 @@ class TestACPPromptRetry:
         mock_executor.run_async = _fake_run_async
         agent._executor = mock_executor
 
-        with patch("openhands.sdk.agent.acp_agent.time.sleep"):
+        with patch.object(ACPAgent, "_wait_for_retry", return_value=False):
             with pytest.raises(ACPRequestError, match="Internal Server Error"):
                 agent.step(conversation, on_event=events.append)
 
         # Default max retries is 3, so 4 total attempts
         assert call_count == 4
         assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+    def test_close_during_prompt_aborts_without_retry_delay(self, tmp_path):
+        """``close()`` landing mid-prompt aborts now instead of sleeping.
+
+        Killing the subprocess surfaces as a retriable connection error, so
+        without the ``_closed`` check the turn waits out a full retry delay
+        before failing — defeating the point of closing to abort the turn.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        call_count = 0
+
+        def _fake_run_async(_coro, **_kwargs):
+            nonlocal call_count
+            call_count += 1
+            # What close() does on the other thread: _closed is set before
+            # teardown, then the runtime references are dropped.
+            agent._closed = True
+            agent._executor = None
+            raise ConnectionError("Connection closed")
+
+        mock_executor = MagicMock()
+        mock_executor.run_async = _fake_run_async
+        agent._executor = mock_executor
+
+        with patch.object(ACPAgent, "_wait_for_retry") as mock_wait:
+            with pytest.raises(ACPAgentClosedError):
+                agent.step(conversation, on_event=events.append)
+
+        assert call_count == 1
+        mock_wait.assert_not_called()
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
+
+    def test_close_during_retry_backoff_aborts_immediately(self, tmp_path):
+        """``close()`` during backoff wakes the wait instead of sleeping out.
+
+        With a 30 s retry delay configured, a close landing between attempts
+        must finish the turn immediately rather than waiting for the delay to
+        elapse before the next attempt notices teardown.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        call_count = 0
+
+        def _fake_run_async(_coro, **_kwargs):
+            nonlocal call_count
+            # ``close()`` also routes conn.close through run_async; only the
+            # prompt attempts count as retry attempts.
+            if getattr(_coro, "__name__", "") == "_prompt":
+                call_count += 1
+                raise ConnectionError("Connection reset by peer")
+            return None
+
+        mock_executor = MagicMock()
+        mock_executor.run_async = _fake_run_async
+        agent._executor = mock_executor
+
+        real_wait = agent._wait_for_retry
+        in_backoff = threading.Event()
+        errors: list[BaseException] = []
+
+        def _signalling_wait(delay):
+            in_backoff.set()
+            return real_wait(delay)
+
+        def _run():
+            try:
+                agent.step(conversation, on_event=events.append)
+            except BaseException as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        with (
+            patch.object(ACPAgent, "_wait_for_retry", side_effect=_signalling_wait),
+            patch("openhands.sdk.agent.acp_agent._ACP_PROMPT_RETRY_DELAYS", (30.0,)),
+        ):
+            worker = threading.Thread(target=_run, daemon=True)
+            worker.start()
+            assert in_backoff.wait(5.0), "prompt never reached retry backoff"
+            started = time.monotonic()
+            agent.close()
+            worker.join(timeout=5.0)
+            elapsed = time.monotonic() - started
+
+        assert not worker.is_alive()
+        assert elapsed < 5.0
+        assert call_count == 1
+        assert len(errors) == 1
+        assert isinstance(errors[0], ACPAgentClosedError)
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
+
+    def test_step_after_teardown_reports_closed_agent(self, tmp_path):
+        """A torn-down executor is reported as a closed agent, not a None deref."""
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+
+        agent._client = _OpenHandsACPBridge()
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+        agent._executor = None
+
+        with pytest.raises(ACPAgentClosedError):
+            agent.step(conversation, on_event=lambda _: None)
+
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+    def test_astep_after_teardown_reports_closed_agent(self, tmp_path):
+        """Async path guards the executor read the same way as :meth:`step`."""
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+
+        agent._client = _OpenHandsACPBridge()
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+        agent._executor = None
+
+        with pytest.raises(ACPAgentClosedError):
+            asyncio.run(agent.astep(conversation, on_event=lambda _: None))
+
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+    def test_step_transport_closed_after_close_reports_closed_agent(self, tmp_path):
+        """A transport drop racing with close() keeps the closed-agent code.
+
+        ``ACPTransportClosedError`` is a ``ConnectionError`` with its own
+        handler ahead of the retry branch, so without a ``_closed`` guard
+        there a close landing mid-prompt would surface as a generic
+        ``ACPPromptError`` / "Connection closed" instead of ``ACPAgentClosed``.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        agent._client = _OpenHandsACPBridge()
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        def _fake_run_async(_coro, **_kwargs):
+            agent._closed = True
+            raise ACPTransportClosedError("Connection closed")
+
+        mock_executor = MagicMock()
+        mock_executor.run_async = _fake_run_async
+        agent._executor = mock_executor
+
+        with pytest.raises(ACPAgentClosedError):
+            agent.step(conversation, on_event=events.append)
+
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
+
+    def test_astep_transport_closed_after_close_reports_closed_agent(self, tmp_path):
+        """Async path keeps ``ACPAgentClosed`` when close races a transport drop."""
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        agent._client = _OpenHandsACPBridge()
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        class _TransportClosedPortal:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                agent._closed = True
+                failed: Future = Future()
+                failed.set_exception(ACPTransportClosedError("Connection closed"))
+                return failed
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _TransportClosedPortal()
+        agent._executor = mock_executor
+
+        with pytest.raises(ACPAgentClosedError):
+            asyncio.run(agent.astep(conversation, on_event=events.append))
+
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
+
+    def test_close_during_astep_aborts_without_retry_delay(self, tmp_path):
+        """Async retry loop also stops as soon as teardown starts."""
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        call_count = 0
+
+        class _ClosingPortal:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                nonlocal call_count
+                call_count += 1
+                agent._closed = True
+                agent._executor = None
+                failed: Future = Future()
+                failed.set_exception(ConnectionError("Connection closed"))
+                return failed
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _ClosingPortal()
+        agent._executor = mock_executor
+
+        with pytest.raises(ACPAgentClosedError):
+            asyncio.run(agent.astep(conversation, on_event=events.append))
+
+        assert call_count == 1
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+    def test_close_during_astep_retry_backoff_aborts_immediately(self, tmp_path):
+        """Async retry backoff wakes on close instead of sleeping out the delay."""
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        class _FailingPortal:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                failed: Future = Future()
+                failed.set_exception(ConnectionError("Connection reset by peer"))
+                return failed
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _FailingPortal()
+        agent._executor = mock_executor
+
+        real_wait = agent._await_retry_delay
+        entered: list[asyncio.Event] = []
+
+        async def _run():
+            entered.append(asyncio.Event())
+
+            async def _signalling_wait(delay):
+                entered[0].set()
+                return await real_wait(delay)
+
+            with patch.object(
+                ACPAgent, "_await_retry_delay", side_effect=_signalling_wait
+            ):
+                task = asyncio.create_task(
+                    agent.astep(conversation, on_event=events.append)
+                )
+                await asyncio.wait_for(entered[0].wait(), 5.0)
+                started = time.monotonic()
+                agent.close()
+                with pytest.raises(ACPAgentClosedError):
+                    await task
+                return time.monotonic() - started
+
+        with patch("openhands.sdk.agent.acp_agent._ACP_PROMPT_RETRY_DELAYS", (30.0,)):
+            elapsed = asyncio.run(_run())
+
+        assert elapsed < 5.0
+        assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
+
+    def test_astep_interrupt_during_retry_backoff_returns_promptly(self, tmp_path):
+        """Cancelling the async turn in backoff must not hold asyncio.run().
+
+        ``asyncio.run()`` shuts down the loop's default executor before it
+        returns; parking the backoff in ``asyncio.to_thread`` kept that
+        shutdown waiting for the rest of the delay after interrupt.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        class _Portal:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                future: Future = Future()
+                if getattr(fn, "__name__", "") == "_cancel":
+                    future.set_result(None)
+                else:
+                    future.set_exception(ConnectionError("Connection reset by peer"))
+                return future
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _Portal()
+        agent._executor = mock_executor
+
+        real_wait = agent._await_retry_delay
+        entered: list[asyncio.Event] = []
+
+        async def _run():
+            entered.append(asyncio.Event())
+
+            async def _signalling_wait(delay):
+                entered[0].set()
+                return await real_wait(delay)
+
+            with patch.object(
+                ACPAgent, "_await_retry_delay", side_effect=_signalling_wait
+            ):
+                task = asyncio.create_task(
+                    agent.astep(conversation, on_event=events.append)
+                )
+                await asyncio.wait_for(entered[0].wait(), 5.0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        with patch("openhands.sdk.agent.acp_agent._ACP_PROMPT_RETRY_DELAYS", (30.0,)):
+            started = time.monotonic()
+            asyncio.run(_run())
+            elapsed = time.monotonic() - started
+
+        assert elapsed < 5.0
+
+    def test_astep_reports_closed_agent_when_teardown_lands_between_retries(
+        self, tmp_path
+    ):
+        """The async path re-reads the executor per attempt, like ``step``.
+
+        Teardown that lands after a retriable failure leaves a dead portal
+        behind; reading it once up front would surface anyio's "portal is not
+        running" as a generic prompt error instead of a closed agent.
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        events: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        call_count = 0
+
+        class _PortalTornDownAfterFirstAttempt:
+            def start_task_soon(self, fn, *args):  # noqa: ANN001, ANN202
+                nonlocal call_count
+                call_count += 1
+                agent._executor = None
+                failed: Future = Future()
+                failed.set_exception(ConnectionError("Connection reset by peer"))
+                return failed
+
+        mock_executor = MagicMock()
+        mock_executor.portal = _PortalTornDownAfterFirstAttempt()
+        agent._executor = mock_executor
+
+        with patch(
+            "openhands.sdk.agent.acp_agent._ACP_PROMPT_RETRY_DELAYS", (0.0, 0.0, 0.0)
+        ):
+            with pytest.raises(ACPAgentClosedError):
+                asyncio.run(agent.astep(conversation, on_event=events.append))
+
+        assert call_count == 1
+        assert [e.code for e in events if isinstance(e, ConversationErrorEvent)] == [
+            "ACPAgentClosed"
+        ]
 
 
 # ---------------------------------------------------------------------------

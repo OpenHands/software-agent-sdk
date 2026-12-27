@@ -69,9 +69,15 @@ from openhands.sdk.conversation.types import (
     conversation_sender,
 )
 from openhands.sdk.event import ActionEvent, Event, MessageEvent
-from openhands.sdk.event.ask_user import ANSWER_HEADER_PREFIX, PendingAsk
+from openhands.sdk.event.user_input import (
+    ANSWER_HEADER_PREFIX,
+    ASK_USER_CHOICE,
+    ASK_USER_WORDS,
+    PendingUserInput,
+)
 from openhands.sdk.logger import get_logger
 from openhands.sdk.tool.builtins.finish import FinishAction
+from openhands.sdk.user_input import AnswerValue, UserInputAnswer
 
 
 if TYPE_CHECKING:
@@ -274,7 +280,7 @@ async def notify_coordinator(
     if asked and not by_user:
         member_events = await service.get_event_service(member_id)
         if member_events is not None:
-            card = await asyncio.to_thread(member_events.pending_ask)
+            card = await asyncio.to_thread(member_events.pending_user_input)
     if by_user:
         line = user_turn_line(title, member_id, asked=asked)
     elif card is not None:
@@ -412,18 +418,19 @@ async def pass_on_answer(
     closed_by: str,
     picked: str | None,
     words: str | None,
+    declined: bool = False,
 ) -> bool:
     """Record the user's answer to a coordinator's card in the member it asks for.
 
     A coordinator passes on a member's question with its own card, naming the
     member in ``for_conversation``. When the user answers that card, by a tap
-    (``picked``, the option's label, and ``words``) or by writing in the chat
-    (``words``), the server gives the member the user's answer and runs it:
-    on its ``ask_user`` card when it asked on one, otherwise as an answer to
-    the question its last turn asked (the ``ask`` tag). The answer is the
-    user's, so it closes the member's question, which nothing the coordinator
-    says could do. ``closed_by`` is the user's event that answered the
-    coordinator's card.
+    (``picked``, the option's label, and ``words``; ``declined`` when they
+    skipped it) or by writing in the chat (``words``), the server gives the
+    member the user's answer and runs it: on its ``ask_user`` card when it
+    asked on one, otherwise as an answer to the question its last turn asked
+    (the ``ask`` tag). The answer is the user's, so it closes the member's
+    question, which nothing the coordinator says could do. ``closed_by`` is
+    the user's event that answered the coordinator's card.
 
     Nothing happens when that card asked for no member, the member left the
     project, or the member's question was already answered, so passing the
@@ -434,13 +441,13 @@ async def pass_on_answer(
     coordinator = await service.get_event_service(coordinator_id)
     if coordinator is None:
         return False
-    card = await asyncio.to_thread(coordinator.pending_ask, closed_by)
-    if card is None or card.for_conversation is None:
+    card = await asyncio.to_thread(coordinator.pending_user_input, closed_by)
+    if card is None or card.request.for_conversation is None:
         return False
     try:
-        member_id = UUID(card.for_conversation)
+        member_id = UUID(card.request.for_conversation)
     except ValueError:
-        logger.info("Card for %r names no conversation", card.for_conversation)
+        logger.info("Card for %r names no conversation", card.request.for_conversation)
         return False
     if member_id == coordinator_id:
         return False
@@ -450,7 +457,7 @@ async def pass_on_answer(
     # The answer closes the member's question only once its message is saved,
     # so two passes of one answer must not both find the question pending.
     async with _passing_lock():
-        question = await asyncio.to_thread(member.pending_ask)
+        question = await asyncio.to_thread(member.pending_user_input)
         if question is None:
             # The member's open question must be the one the card passed on:
             # a turn started after the card means the user, or the
@@ -459,18 +466,21 @@ async def pass_on_answer(
             if turn_start is not None and _later(turn_start.timestamp, card.asked_at):
                 return False
             return await _answer_open_question(
-                service, member, coordinator_id, picked, words
+                service, member, coordinator_id, picked, words, declined
             )
         if _later(question.asked_at, card.asked_at):
             # The member asked again after the card; this answer is not for
             # its new question.
             return False
-        index, text = _matched_answer(question, picked, words)
+        answer = (
+            UserInputAnswer(action="decline")
+            if declined
+            else _matched_answer(question, picked, words)
+        )
         try:
-            await member.answer_ask(
-                question.ask_id,
-                index,
-                text,
+            await member.answer_user_input(
+                question.request_id,
+                answer,
                 sender=conversation_sender(coordinator_id),
             )
         except ValueError:
@@ -504,6 +514,7 @@ async def _answer_open_question(
     coordinator_id: UUID,
     picked: str | None,
     words: str | None,
+    declined: bool = False,
 ) -> bool:
     """Give a member the user's answer to the question its last turn asked
     without a card. The message carries the answer header, so the board
@@ -511,8 +522,12 @@ async def _answer_open_question(
     tags = dict(member.stored.tags)
     if tags.get(TURN_TAG_KEY) != "asking" or RESOLVED_TAG_KEY in tags:
         return False
-    answer = " — ".join(
-        part for part in ((picked or "").strip(), (words or "").strip()) if part
+    answer = (
+        "The user skipped this question: decide yourself and go on."
+        if declined
+        else " — ".join(
+            part for part in ((picked or "").strip(), (words or "").strip()) if part
+        )
     )
     if not answer:
         return False
@@ -537,8 +552,8 @@ async def _answer_open_question(
 
 
 def _matched_answer(
-    question: PendingAsk, picked: str | None, words: str | None
-) -> tuple[int | None, str | None]:
+    question: PendingUserInput, picked: str | None, words: str | None
+) -> UserInputAnswer:
     """The member's option the user picked, and the rest as words.
 
     The coordinator may word its options differently; a label it kept picks
@@ -546,13 +561,23 @@ def _matched_answer(
     """
     words = (words or "").strip() or None
     picked = (picked or "").strip() or None
-    if picked is None:
-        return None, words
-    key = picked.casefold()
-    for i, label in enumerate(question.option_labels):
-        if label.strip().casefold() == key:
-            return i, words
-    return None, " — ".join(part for part in (picked, words) if part)
+    options = question.choice.options if question.choice else []
+    match = next(
+        (
+            o.const
+            for o in options
+            if picked is not None and o.title.strip().casefold() == picked.casefold()
+        ),
+        None,
+    )
+    if match is None and picked is not None:
+        words = " — ".join(part for part in (picked, words) if part)
+    content: dict[str, AnswerValue] = {}
+    if match is not None:
+        content[ASK_USER_CHOICE] = match
+    if words is not None:
+        content[ASK_USER_WORDS] = words
+    return UserInputAnswer(action="accept", content=content)
 
 
 _ENDED = HELD_FOR_USER_STATUSES | {ConversationExecutionStatus.FINISHED.value}

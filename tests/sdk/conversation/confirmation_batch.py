@@ -8,7 +8,7 @@ from openhands.sdk import LLM, Agent
 from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event import ActionEvent, ConfirmationDecisionEvent
-from openhands.sdk.llm import MessageToolCall
+from openhands.sdk.llm import Message, MessageToolCall
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.tool import Action
 from openhands.sdk.tool.builtins import FinishAction, ThinkAction
@@ -44,6 +44,13 @@ def think_call(call_id: str, response_id: str = "resp_batch") -> ActionEvent:
 
 def finish_call(call_id: str, response_id: str = "resp_batch") -> ActionEvent:
     return _call(FinishAction(message="done"), "finish", call_id, response_id)
+
+
+def think_batch_message() -> Message:
+    return Message(
+        role="assistant",
+        tool_calls=[think_call("first").tool_call, think_call("second").tool_call],
+    )
 
 
 def park_batch(

@@ -1146,6 +1146,7 @@ async def test_expiration_is_independent_of_archive_and_unarchive(
 @pytest.mark.parametrize(
     ("feature", "tail", "body"),
     [
+        ("ask_user", "user_input/a/answer", {"action": "decline"}),
         ("ask_user", "ask_user/answer", {"ask_id": "a", "option_index": 0}),
     ],
 )

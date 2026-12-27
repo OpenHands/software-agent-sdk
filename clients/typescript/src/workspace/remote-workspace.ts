@@ -7,7 +7,7 @@
 
 import { BashClient } from '../client/bash-client';
 import type { ApiKeyProvider, AuthScheme, CredentialOptions } from '../client/credentials';
-import type { HttpClient } from '../client/http-client';
+import type { FetchLike, HttpClient, TransportOptions, CallOptions } from '../client/http-client';
 import { createRuntimeHttpClients } from '../client/runtime-transport';
 import {
   CommandResult,
@@ -22,7 +22,8 @@ import { IWorkspace, BaseWorkspaceOptions, GitQueryOptions } from './base';
 /**
  * Options for creating a RemoteWorkspace instance.
  */
-export interface RemoteWorkspaceOptions extends BaseWorkspaceOptions, CredentialOptions {
+export interface RemoteWorkspaceOptions
+  extends BaseWorkspaceOptions, CredentialOptions, TransportOptions {
   /** The remote host URL for the workspace (e.g., 'http://localhost:8000') */
   host: string;
   /** Owning conversation. Omit for standalone use before a conversation exists. */
@@ -43,6 +44,8 @@ export class RemoteWorkspace implements IWorkspace {
   /** Called for every request and WebSocket (re)connect; overrides `apiKey`. */
   public readonly apiKeyProvider?: ApiKeyProvider;
   public readonly authScheme?: AuthScheme;
+  /** Sends every HTTP request. Defaults to the global `fetch`. */
+  public readonly fetch?: FetchLike;
   public readonly client: HttpClient;
   public readonly conversationId?: string;
   private readonly serverClient: HttpClient;
@@ -54,6 +57,7 @@ export class RemoteWorkspace implements IWorkspace {
     this.apiKey = options.apiKey;
     this.apiKeyProvider = options.apiKeyProvider;
     this.authScheme = options.authScheme;
+    this.fetch = options.fetch;
     this.conversationId = options.conversationId;
 
     const { serverClient, runtimeClient } = createRuntimeHttpClients(options);
@@ -66,6 +70,7 @@ export class RemoteWorkspace implements IWorkspace {
       ...(this.apiKey ? { apiKey: this.apiKey } : {}),
       apiKeyProvider: this.apiKeyProvider,
       authScheme: this.authScheme,
+      fetch: this.fetch,
     });
   }
 
@@ -102,27 +107,33 @@ export class RemoteWorkspace implements IWorkspace {
    *          trailing slash (e.g. `https://host/api/conversations/{id}/workspace/`),
    *          suitable for joining a relative path onto.
    */
-  async startWorkspaceSession(conversationId: ConversationID): Promise<string> {
+  async startWorkspaceSession(
+    conversationId: ConversationID,
+    callOptions?: CallOptions
+  ): Promise<string> {
     if (this.conversationId !== undefined && this.conversationId !== conversationId) {
       throw new Error('Workspace session must belong to the selected runtime');
     }
     await this.serverClient.post('/api/auth/workspace-session', undefined, {
       credentials: 'include',
+      ...callOptions,
     });
     return `${this.host}/api/conversations/${encodeURIComponent(conversationId)}/workspace/`;
   }
 
-  async deleteWorkspaceSession(): Promise<void> {
+  async deleteWorkspaceSession(callOptions?: CallOptions): Promise<void> {
     await this.serverClient.delete('/api/auth/workspace-session', {
       credentials: 'include',
       acceptableStatusCodes: new Set([204]),
+      ...callOptions,
     });
   }
 
   async executeCommand(
     command: string,
     cwd?: string,
-    timeout: number = 30.0
+    timeout: number = 30.0,
+    callOptions?: CallOptions
   ): Promise<CommandResult> {
     const payload: Record<string, unknown> = {
       command,
@@ -135,6 +146,7 @@ export class RemoteWorkspace implements IWorkspace {
 
     const response = await this.client.post('/api/bash/execute_bash_command', payload, {
       timeout: (timeout + 10) * 1000,
+      ...callOptions,
     });
 
     const bashOutput = response.data as {
@@ -157,7 +169,8 @@ export class RemoteWorkspace implements IWorkspace {
   async fileUpload(
     content: string | Blob | File,
     destinationPath: string,
-    fileName?: string
+    fileName?: string,
+    callOptions?: CallOptions
   ): Promise<FileOperationResult> {
     const formData = new FormData();
 
@@ -183,6 +196,7 @@ export class RemoteWorkspace implements IWorkspace {
       params: { path: destinationPath },
       data: formData,
       timeout: 60000,
+      ...callOptions,
     });
 
     const resultData = response.data as { success?: boolean; file_size?: number; error?: string };
@@ -196,13 +210,14 @@ export class RemoteWorkspace implements IWorkspace {
     };
   }
 
-  async fileDownload(sourcePath: string): Promise<FileDownloadResult> {
+  async fileDownload(sourcePath: string, callOptions?: CallOptions): Promise<FileDownloadResult> {
     const response = await this.client.get('/api/file/download', {
       params: { path: sourcePath },
       timeout: 60000,
       // Keep the raw bytes: 'auto' would decode the octet-stream body as UTF-8 text.
       responseType: 'blob',
       cache: 'no-store',
+      ...callOptions,
     });
 
     let content: string | Blob;
@@ -231,7 +246,11 @@ export class RemoteWorkspace implements IWorkspace {
     };
   }
 
-  async gitChanges(path: string, options: GitQueryOptions = {}): Promise<GitChange[]> {
+  async gitChanges(
+    path: string,
+    options: GitQueryOptions = {},
+    callOptions?: CallOptions
+  ): Promise<GitChange[]> {
     const params: Record<string, string> = { path };
     if (options.ref !== undefined) {
       params.ref = options.ref;
@@ -239,6 +258,7 @@ export class RemoteWorkspace implements IWorkspace {
     try {
       const response = await this.client.get<GitChange[]>('/api/git/changes', {
         params,
+        ...callOptions,
       });
       return response.data;
     } catch (error) {
@@ -249,7 +269,11 @@ export class RemoteWorkspace implements IWorkspace {
     }
   }
 
-  async gitDiff(path: string, options: GitQueryOptions = {}): Promise<GitDiff> {
+  async gitDiff(
+    path: string,
+    options: GitQueryOptions = {},
+    callOptions?: CallOptions
+  ): Promise<GitDiff> {
     const params: Record<string, string> = { path };
     if (options.ref !== undefined) {
       params.ref = options.ref;
@@ -257,6 +281,7 @@ export class RemoteWorkspace implements IWorkspace {
     try {
       const response = await this.client.get<GitDiff>('/api/git/diff', {
         params,
+        ...callOptions,
       });
       return response.data;
     } catch (error) {
@@ -273,23 +298,28 @@ export class RemoteWorkspace implements IWorkspace {
   async uploadText(
     text: string,
     destinationPath: string,
-    fileName?: string
+    fileName?: string,
+    callOptions?: CallOptions
   ): Promise<FileOperationResult> {
-    return this.fileUpload(text, destinationPath, fileName);
+    return this.fileUpload(text, destinationPath, fileName, callOptions);
   }
 
   /**
    * Convenience method to upload a File object (from file input)
    */
-  async uploadFileObject(file: File, destinationPath: string): Promise<FileOperationResult> {
-    return this.fileUpload(file, destinationPath);
+  async uploadFileObject(
+    file: File,
+    destinationPath: string,
+    callOptions?: CallOptions
+  ): Promise<FileOperationResult> {
+    return this.fileUpload(file, destinationPath, undefined, callOptions);
   }
 
   /**
    * Convenience method to download file content as text
    */
-  async downloadAsText(sourcePath: string): Promise<string> {
-    const result = await this.fileDownload(sourcePath);
+  async downloadAsText(sourcePath: string, callOptions?: CallOptions): Promise<string> {
+    const result = await this.fileDownload(sourcePath, callOptions);
     if (!result.success) {
       throw new Error(result.error || 'Download failed');
     }
@@ -306,8 +336,8 @@ export class RemoteWorkspace implements IWorkspace {
   /**
    * Convenience method to download file content as a Blob
    */
-  async downloadAsBlob(sourcePath: string): Promise<Blob> {
-    const result = await this.fileDownload(sourcePath);
+  async downloadAsBlob(sourcePath: string, callOptions?: CallOptions): Promise<Blob> {
+    const result = await this.fileDownload(sourcePath, callOptions);
     if (!result.success) {
       throw new Error(result.error || 'Download failed');
     }
@@ -325,7 +355,11 @@ export class RemoteWorkspace implements IWorkspace {
    * Convenience method to trigger a browser download of a file
    * @throws Error in non-browser environments; use downloadAsBlob() or downloadAsText() instead.
    */
-  async downloadAndSave(sourcePath: string, saveAsFileName?: string): Promise<void> {
+  async downloadAndSave(
+    sourcePath: string,
+    saveAsFileName?: string,
+    callOptions?: CallOptions
+  ): Promise<void> {
     if (typeof document === 'undefined') {
       throw new Error(
         'downloadAndSave() is only available in browser environments. ' +
@@ -333,7 +367,7 @@ export class RemoteWorkspace implements IWorkspace {
       );
     }
 
-    const blob = await this.downloadAsBlob(sourcePath);
+    const blob = await this.downloadAsBlob(sourcePath, callOptions);
 
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

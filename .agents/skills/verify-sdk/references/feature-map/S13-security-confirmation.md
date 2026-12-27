@@ -126,6 +126,16 @@ Preconditions:
     --check live.file eq qa-s13-live
   ```
   The first batch waits; in this uninterrupted run every recorded decision is an approval and its calls then ran (the event records what was allowed, not what ran), the first naming exactly the first waiting batch, and `live.txt` holds `qa-s13-live`.
+- **A delayed approval after another message (`S13.confirm-approve-reject`, `S13.confirm-decision-approve`).** `programs/S13/delayed_approval.py`: a scripted agent under `AlwaysConfirm` proposes `pay(alice, 100)` (A), which is what the approver sees. Before the approval arrives, the user sends another message and `run()` is called. Then the approval arrives as a plain `run()`, and in a second conversation as `respond_to_confirmation(True)`. The `pay` tool only records its arguments.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S13/delayed_approval \
+    --check run.status_when_shown eq waiting_for_confirmation --check run.shown.0.to eq alice \
+    --check run.status_at_approval eq waiting_for_confirmation --check run.pending_at_approval_was_shown eq false \
+    --check run.executed_by_approval len-eq 0 \
+    --check respond_to_confirmation.executed_by_approval len-eq 0
+  ```
+  Expected: an approval runs only the batch the approver saw, so the delayed approval executes nothing from a batch proposed afterwards, and that batch stays pending. Known failure (reproduced 2026-12-23, [#7715](https://github.com/OpenHands/software-agent-sdk/issues/7715)): the intervening `run()` executes A (`executed_by_new_message` `[["alice", 100]]`) and stops on a new batch B, `pay(mallory, 900)`, which nobody was shown. The delayed approval then executes B (`executed_by_approval` `[["mallory", 900]]`) in both cases, and `respond_to_confirmation(True)` records an `approved` `ConfirmationDecisionEvent` naming B's id. Neither `run()` nor `respond_to_confirmation` says which batch is being approved.
 - **Risk levels, policies and every analyzer type deciding in a conversation (`S13.risk-levels`, `S13.policies`, `S13.pattern-analyzer`, `S13.policy-rails`, `S13.ensemble`, `S13.toolshield`, `S13.grayswan`, `S13.settings-security`).** `Ensemble(Pattern, PolicyRail)` with `ConfirmRisky(threshold=MEDIUM)` lets `ls` run and stops a fetch piped to `sh`. Under `AlwaysConfirm` a scripted agent then proposes 17 crafted commands (Unicode evasions, quoted, path-qualified and `sh -c` verbs, `dd`, `mkfs`, injection in the thought); each one waits and is rejected, so none runs. The recorded `ActionEvent`s are also rated by each analyzer alone. Next: ensemble fusion rules and a conversation persisted with the ensemble, then reopened. ToolShield with a scripted guardrail LLM. Gray Swan against a local stand-in (violation 0.1, 0.5, 0.9, 0.1 with `ipi`, HTTP 500, no score, a 2 s reply against a 0.5 s timeout). Finally `ConversationSettings(...).create_request(dict)` applied to a conversation.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)

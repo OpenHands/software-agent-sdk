@@ -123,6 +123,10 @@ describe('Agent Server generated contract aliases', () => {
     assertType<Equal<ConversationInfo['available_efforts'], ACPEffortOption[] | undefined>>(true);
   });
 
+  it('allows the conversation run state to be unknown or omitted', () => {
+    assertType<Equal<ConversationInfo['run_active'], boolean | null | undefined>>(true);
+  });
+
   it('statically checks settings client request and response types', () => {
     assertType<
       Equal<Awaited<ReturnType<SettingsClient['getAgentSchema']>>, AgentServerSettingsSchema>

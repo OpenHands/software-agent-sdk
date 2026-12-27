@@ -30,6 +30,9 @@ Routes: `POST /api/conversations/{conversation_id}/events/respond_to_confirmatio
 - `F08.confirm-accept`: `accept: true` records one `ConfirmationDecisionEvent` (source `user`, `decision` `approved`, `action_ids` the ids of the pending `ActionEvent`s) ahead of the command's observation, runs the pending command (observation and file on disk), and the run continues to `finished`; the model's next request has no message for the decision, and an accept with nothing pending records none. Same promise: `S13.confirm-decision-approve`.
 - `F08.confirm-reject`: `accept: false` records one `ConfirmationDecisionEvent` with `decision` `rejected` naming the pending action, followed by one `UserRejectObservation` with the given reason (both on REST and the socket), and returns to `idle` without running the command; the reason reaches the model only in the tool result; a second reject is a no-op, and a later accept only resumes the agent; neither records a decision. Same promise: `S13.confirm-decision-reject`.
 - `F08.confirm-errors`: a missing or non-boolean `accept` and a malformed id are 422; an unknown conversation is 404; no key is 401.
+- `F08.confirm-message-while-waiting`: a user message with `run: true` on a conversation waiting for confirmation runs the pending action without recording a `ConfirmationDecisionEvent`; the log keeps the message between the `ActionEvent` and its observation, and the model's next request puts the tool result right after the assistant call and the message after it.
+- `F08.confirm-stale-accept`: an approval that names the action the user was shown (`action_ids`) runs nothing else: when a message's run already executed that action and a new one is pending, the delayed approval leaves the new one unrun (known bug #7715: the request cannot name the action, so the delayed accept runs the new action and records a decision for it).
+- `F08.waiting-run-active`: `GET /api/conversations/{id}` and the batch `GET /api/conversations?ids=` carry `run_active`: `false` while a conversation is idle, while it waits for confirmation (the run that parked it has ended, so the wait is real) and once it is `finished`; `true` while an approved action's run is still in flight, even when `execution_status` has not yet left `waiting_for_confirmation`; `null` (unknown) in `GET /api/conversations/search` items.
 - `F08.confirm-capacity`: with the server's run capacity full, accept is 429 and leaves the action pending and unrun with no decision recorded; reject still works and records its `rejected` decision; accept on a running conversation is a 200 no-op that records nothing.
 - `F08.confirm-real`: DeepSeek flash under `AlwaysConfirm` stops before its terminal command and finishes the task once its actions are accepted; in this uninterrupted scenario every `ConfirmationDecisionEvent` recorded is an approval, the first one naming the first terminal action, and each approved action then ran (the event itself records what the caller allowed, not what ran).
 - `F08.confirm-decision-none`: a conversation whose terminal action runs without a confirmation policy records no `ConfirmationDecisionEvent`. Same promise: `S13.confirm-decision-none`.
@@ -358,6 +361,109 @@ KID=$(control-agent-server api POST /api/conversations \
   control-agent-server api POST "/api/conversations/$RJ/events/respond_to_confirmation" --json '{"accept": false}' --auth none --expect 401
   ```
   All statuses match.
+- **A message while waiting (`F08.confirm-message-while-waiting`).** A
+  conversation created with `AlwaysConfirm` parks its terminal command;
+  the client then sends a user message with `run: true` instead of an answer.
+  ```sh
+  mkdir -p "$W/msgwait"
+  MW_STUB=$(control-agent-server fixture llm-stub --name qa-f08-msgwait \
+    --step 'tool:terminal:{"command":"echo qa-msgwait > qa-f08-msgwait.txt"}' --step "$FINISH" --print-path)
+  MW=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/msgwait\"}, \"agent\": {\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$MW_STUB/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}, \"autotitle\": false, \"confirmation_policy\": {\"kind\": \"AlwaysConfirm\"}, \"initial_message\": $MSG}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$MW" --until waiting_for_confirmation --timeout 120
+  control-agent-server api POST "/api/conversations/$MW/events" \
+    --json '{"role": "user", "content": [{"type": "text", "text": "QA_F08 message while waiting"}], "run": true}' --expect 200
+  control-agent-server api GET "/api/conversations/$MW" --check execution_status eq finished --until-ok 60
+  test "$(cat "$W/msgwait/qa-f08-msgwait.txt")" = qa-msgwait
+  control-agent-server api GET "/api/conversations/$MW/events/count" --query kind="$DECISION_KIND" --check . eq 0
+  control-agent-server api GET "/api/conversations/$MW/events/count" --query kind="$REJECT_KIND" --check . eq 0
+  control-agent-server api GET "/api/conversations/$MW/events/search" --query limit=100 --field items \
+    | jq -c 'map(select(.kind == "ActionEvent" or .kind == "MessageEvent" or .kind == "ObservationEvent") | .kind) | {log: .[1:4]}' \
+    | control-agent-server assert --check log.0 eq ActionEvent --check log.1 eq MessageEvent --check log.2 eq ObservationEvent
+  sed -n 2p "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f08-msgwait.jsonl" \
+    | jq -c '{roles: [.body.messages[].role], last: (.body.messages[-1] | tostring | contains("QA_F08 message while waiting"))}' \
+    | control-agent-server assert --check roles len-eq 5 --check roles.2 eq assistant --check roles.3 eq tool --check last eq true
+  ```
+  The message's run approves the parked command: it runs (the file holds
+  `qa-msgwait`) and the agent finishes, with no `ConfirmationDecisionEvent`
+  and no `UserRejectObservation` (only an answer through
+  `respond_to_confirmation` records a decision). The log keeps the order
+  things happened in (the `ActionEvent`, the user message, then the
+  command's observation), but the model's next request sends the tool
+  result right after the assistant call that made it and the message after
+  that (`system`, `user`, `assistant`, `tool`, `user`), as providers require.
+- **A delayed approval runs only what it approved (`F08.confirm-stale-accept`), known bug #7715.**
+  `AlwaysConfirm` parks action A (write `qa-f08-alice.txt`), the one the
+  user is shown. Before the user's approval arrives, a message with
+  `run: true` reaches the conversation; that run executes A (a message's run
+  approves the pending action, `F08.confirm-message-while-waiting`) and the stub proposes B (write
+  `qa-f08-mallory.txt`), which parks. The approval of A then arrives,
+  naming A in `action_ids`.
+  ```sh
+  mkdir -p "$W/stale"
+  STALE_STUB=$(control-agent-server fixture llm-stub --name qa-f08-stale --step 'tool:terminal:{"command":"echo qa-alice > qa-f08-alice.txt"}' \
+    --step 'tool:terminal:{"command":"echo qa-mallory > qa-f08-mallory.txt"}' --step "$FINISH" --print-path)
+  STALE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$STALE_STUB/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}"
+  ST=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/stale\"}, \"agent\": $STALE_AGENT, \"autotitle\": false, \"confirmation_policy\": {\"kind\": \"AlwaysConfirm\"}, \"initial_message\": $MSG}" \
+    --expect 201 --field id)
+  control-agent-server conversation wait "$ST" --until waiting_for_confirmation --timeout 120
+  SHOWN=$(control-agent-server api GET "/api/conversations/$ST/events/search" --query kind="$ACTION_KIND" \
+    --check items len-eq 1 --field items.0.id)
+  control-agent-server api POST "/api/conversations/$ST/events" \
+    --json '{"role": "user", "content": [{"type": "text", "text": "QA_F08 unrelated question"}], "run": true}' --expect 200
+  for _ in $(seq 60); do
+    N=$(control-agent-server api GET "/api/conversations/$ST/events/count" --query kind="$ACTION_KIND" --field .)
+    STATUS=$(control-agent-server api GET "/api/conversations/$ST" --field execution_status)
+    if [ "$STATUS" != running ] && { [ "$N" = 2 ] || [ "$STATUS" != waiting_for_confirmation ]; }; then break; fi
+    sleep 1
+  done
+  control-agent-server api POST "/api/conversations/$ST/events/respond_to_confirmation" \
+    --json "{\"accept\": true, \"action_ids\": [\"$SHOWN\"]}" --save F08.confirm-stale-accept/delayed-accept
+  control-agent-server conversation wait "$ST" --until finished --timeout 20 || true
+  control-agent-server api GET "/api/conversations/$ST/events/search" --query kind="$OBSERVATION_KIND" --query limit=100 --field items \
+    | jq -c --arg shown "$SHOWN" '{unshown_ran: [.[] | select(.tool_name == "terminal" and .action_id != $shown) | .action_id]}' \
+    | control-agent-server assert --check unshown_ran len-eq 0  # bug: value.unshown_ran len-eq 1
+  test ! -e "$W/stale/qa-f08-mallory.txt"
+  ```
+  No terminal action the approver was not shown runs: the approval names A,
+  so B, proposed after it, stays unrun (no `qa-f08-mallory.txt`). Today the
+  request has no field naming the approved action (`action_ids` is
+  ignored), the accept runs whatever is pending (B), and its
+  `ConfirmationDecisionEvent` names B.
+- **Is the wait current (`F08.waiting-run-active`).** A stub whose approved
+  command sleeps 10 s, under `AlwaysConfirm`.
+  ```sh
+  mkdir -p "$W/runactive"
+  RA_STUB=$(control-agent-server fixture llm-stub --name qa-f08-runactive \
+    --step 'tool:terminal:{"command":"sleep 10; echo qa-ra > qa-f08-ra.txt"}' --step "$FINISH" --print-path)
+  RA_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$RA_STUB/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"terminal\"}]}"
+  RA=$(control-agent-server api POST /api/conversations \
+    --json "{\"workspace\": {\"working_dir\": \"$W/runactive\"}, \"agent\": $RA_AGENT, \"autotitle\": false}" --expect 201 --field id)
+  control-agent-server api GET "/api/conversations/$RA" --check execution_status eq idle --check run_active eq false --save F08.waiting-run-active/idle
+  control-agent-server api POST "/api/conversations/$RA/confirmation_policy" --json '{"policy": {"kind": "AlwaysConfirm"}}' --expect 200
+  control-agent-server conversation send "$RA" --text 'Run the command.' --wait --until waiting_for_confirmation --timeout 120
+  control-agent-server api GET "/api/conversations/$RA" --check execution_status eq waiting_for_confirmation --check run_active eq false \
+    --save F08.waiting-run-active/waiting
+  control-agent-server api GET /api/conversations --query ids="$RA" --check 0.execution_status eq waiting_for_confirmation --check 0.run_active eq false
+  control-agent-server api POST "/api/conversations/$RA/events/respond_to_confirmation" --json '{"accept": true}' --expect 200
+  control-agent-server api GET "/api/conversations/$RA" --check run_active eq true --save F08.waiting-run-active/running
+  control-agent-server api GET /api/conversations --query ids="$RA" --check 0.run_active eq true
+  control-agent-server api GET /api/conversations/search --field items \
+    | jq -c --arg id "$RA" '.[] | select(.id == $id) | {run_active}' | control-agent-server assert --check run_active eq null
+  control-agent-server conversation wait "$RA" --until finished --timeout 120
+  control-agent-server api GET "/api/conversations/$RA" --check execution_status eq finished --check run_active eq false \
+    --save F08.waiting-run-active/finished
+  test "$(cat "$W/runactive/qa-f08-ra.txt")" = qa-ra
+  ```
+  Parked for approval, the conversation reports `run_active: false`: the
+  wait is real and a client that missed the socket's
+  `waiting_for_confirmation` push may act on it. Right after the accept,
+  while the command sleeps, `run_active` is `true` on both GETs (the status
+  can still read `waiting_for_confirmation` then, which is why a client
+  must not take that status alone as a wait); search items do not compute
+  it (`null`). Once `finished` it is `false` again.
 - **Accept with the run capacity full (`F08.confirm-capacity`).** A second
   server limited to one concurrent run: conversation `X` waits for
   confirmation (a parked conversation holds no run slot), a conversation on

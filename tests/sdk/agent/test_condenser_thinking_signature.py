@@ -10,6 +10,7 @@ causes a deterministic 400 BadRequestError.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -25,7 +26,7 @@ from litellm.types.utils import Choices, Message as LiteLLMMessage, ModelRespons
 from pydantic import Field, PrivateAttr, SecretStr
 
 from openhands.sdk.agent import Agent
-from openhands.sdk.agent.utils import aprepare_llm_messages, prepare_llm_messages
+from openhands.sdk.agent.utils import prepare_llm_messages
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.context.view import View
@@ -668,7 +669,7 @@ def test_keep_first_preserves_prefix_thinking_and_strips_tail_only() -> None:
     )
 
     adaptive_llm = LLM(model="anthropic/claude-opus-5-5", usage_id="adaptive")
-    messages = prepare_llm_messages(view, llm=adaptive_llm)
+    messages = prepare_llm_messages(view)
 
     # First message remains system (system-first invariant).
     assert messages[0].role == "system"
@@ -698,10 +699,10 @@ def test_keep_first_preserves_prefix_thinking_and_strips_tail_only() -> None:
 
 
 @pytest.mark.asyncio
-async def test_aprepare_llm_messages_matches_sync_stripping_and_preserves_manual_models(
+async def test_async_formatting_matches_sync_stripping_and_preserves_manual_models(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Async preparation strips for adaptive models and keeps manual models intact."""
+    """Async formatting strips for adaptive models and keeps manual models intact."""
     sys_evt = SystemPromptEvent(
         id="sys",
         system_prompt=TextContent(text="system"),
@@ -734,9 +735,7 @@ async def test_aprepare_llm_messages_matches_sync_stripping_and_preserves_manual
 
     # Uncondensed run on adaptive model: thinking blocks untouched, no warning logged.
     with caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"):
-        uncondensed_msgs = await aprepare_llm_messages(
-            uncondensed_view, llm=adaptive_llm
-        )
+        uncondensed_msgs = prepare_llm_messages(uncondensed_view)
         assert isinstance(uncondensed_msgs, list)
         uncondensed_formatted = await adaptive_llm.aformat_messages_for_llm(
             uncondensed_msgs
@@ -750,7 +749,7 @@ async def test_aprepare_llm_messages_matches_sync_stripping_and_preserves_manual
 
     # Manual-thinking model (Claude Sonnet 4.6) after condensation: untouched.
     with caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"):
-        manual_msgs = await aprepare_llm_messages(condensed_view, llm=manual_llm)
+        manual_msgs = prepare_llm_messages(condensed_view)
         assert isinstance(manual_msgs, list)
         manual_formatted = await manual_llm.aformat_messages_for_llm(manual_msgs)
     manual_asst = [m for m in manual_formatted if m["role"] == "assistant"]
@@ -761,7 +760,7 @@ async def test_aprepare_llm_messages_matches_sync_stripping_and_preserves_manual
     # Adaptive-thinking model after condensation: stale tail thinking block stripped
     # and logged visibly.
     with caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"):
-        adaptive_msgs = await aprepare_llm_messages(condensed_view, llm=adaptive_llm)
+        adaptive_msgs = prepare_llm_messages(condensed_view)
         assert isinstance(adaptive_msgs, list)
         adaptive_formatted = await adaptive_llm.aformat_messages_for_llm(adaptive_msgs)
     adaptive_asst = [m for m in adaptive_formatted if m["role"] == "assistant"]
@@ -832,7 +831,7 @@ def test_parallel_action_batch_and_enforced_snapshot_strip_stale_thinking_blocks
 
     view = View.from_events([sys_evt, user_evt, a1, o1, a2a, a2b, o2a, o2b, cond])
     adaptive_llm = LLM(model="anthropic/claude-opus-5-5", usage_id="adaptive")
-    messages = prepare_llm_messages(view, llm=adaptive_llm)
+    messages = prepare_llm_messages(view)
 
     formatted = adaptive_llm.format_messages_for_llm(messages)
     asst_msgs = [m for m in formatted if m["role"] == "assistant"]
@@ -931,7 +930,7 @@ def test_router_llm_resolves_adaptive_routes_and_logs_real_model_name(
                 "secondary": manual_route,
             }
         )
-        auto_msgs = prepare_llm_messages(condensed_view, llm=auto_router)
+        auto_msgs = prepare_llm_messages(condensed_view)
         with caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"):
             auto_router.completion(auto_msgs)
         assert captured[-1].get("thinking", {}).get("block_binding") == {
@@ -950,9 +949,7 @@ def test_router_llm_resolves_adaptive_routes_and_logs_real_model_name(
         # 2. Manual mode pinned to the adaptive route enables drop_block and logs it.
         caplog.clear()
         manual_adaptive_router = auto_router.with_manual_route("primary")
-        pinned_adaptive_msgs = prepare_llm_messages(
-            condensed_view, llm=manual_adaptive_router
-        )
+        pinned_adaptive_msgs = prepare_llm_messages(condensed_view)
         with caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"):
             manual_adaptive_router.completion(pinned_adaptive_msgs)
         assert captured[-1].get("thinking", {}).get("block_binding") == {
@@ -968,9 +965,7 @@ def test_router_llm_resolves_adaptive_routes_and_logs_real_model_name(
         #    and does not add drop_block or its beta header.
         caplog.clear()
         manual_non_adaptive_router = auto_router.with_manual_route("secondary")
-        pinned_manual_msgs = prepare_llm_messages(
-            condensed_view, llm=manual_non_adaptive_router
-        )
+        pinned_manual_msgs = prepare_llm_messages(condensed_view)
         with caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"):
             manual_non_adaptive_router.completion(pinned_manual_msgs)
         pinned_manual_asst = [
@@ -993,9 +988,7 @@ def test_router_llm_resolves_adaptive_routes_and_logs_real_model_name(
                 "gpt": non_anthropic_route,
             }
         )
-        non_adaptive_msgs = prepare_llm_messages(
-            condensed_view, llm=non_adaptive_router
-        )
+        non_adaptive_msgs = prepare_llm_messages(condensed_view)
         with caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"):
             non_adaptive_router.completion(non_adaptive_msgs)
         non_adaptive_asst = [
@@ -1023,7 +1016,7 @@ class _MiddleCuttingCondenser(CondenserBase):
     cut_start: int = 4
     cut_end: int = 6
 
-    def condense(self, view: View, agent_llm: LLM | None = None) -> View | Condensation:  # noqa: ARG002
+    def condense(self, view: View, agent_llm: LLM | None = None) -> View:  # noqa: ARG002
         return View(events=view.events[: self.cut_start] + view.events[self.cut_end :])
 
 
@@ -1110,7 +1103,7 @@ async def test_mixed_auto_router_strips_only_when_adaptive_route_is_selected(
         # 1. Route to manual Sonnet 4.6: thinking param is enabled AND the kept-tail
         #    tool_use assistant turn keeps its thinking blocks (no 400).
         router._next_route = "sonnet"
-        messages = prepare_llm_messages(condensed_view, llm=router)
+        messages = prepare_llm_messages(condensed_view)
         with caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"):
             router.completion(messages)
 
@@ -1147,7 +1140,7 @@ async def test_mixed_auto_router_strips_only_when_adaptive_route_is_selected(
         # 3. Async agenerate/acompletion: same per-selected-route behavior.
         caplog.clear()
         router._next_route = "sonnet"
-        async_messages = await aprepare_llm_messages(condensed_view, llm=router)
+        async_messages = prepare_llm_messages(condensed_view)
         assert isinstance(async_messages, list)
         await router.acompletion(async_messages)
         sonnet_async_asst = [
@@ -1204,7 +1197,7 @@ async def test_fallback_strategy_adapts_thinking_stripping_per_target_model(
             )
         return _make_raw_response("fb_opus_ok")
 
-    messages_a = prepare_llm_messages(condensed_view, llm=sonnet_primary)
+    messages_a = prepare_llm_messages(condensed_view)
     with (
         patch("openhands.sdk.llm.llm.litellm_completion", side_effect=side_effect_a),
         caplog.at_level(logging.WARNING, logger="openhands.sdk.llm.llm"),
@@ -1248,7 +1241,7 @@ async def test_fallback_strategy_adapts_thinking_stripping_per_target_model(
         captured_async.append(kwargs)
         return _make_raw_response("fb_opus_async_ok")
 
-    messages_async = await aprepare_llm_messages(condensed_view, llm=sonnet_primary)
+    messages_async = prepare_llm_messages(condensed_view)
     assert isinstance(messages_async, list)
     with (
         patch(
@@ -1298,7 +1291,7 @@ async def test_fallback_strategy_adapts_thinking_stripping_per_target_model(
             )
         return _make_raw_response("fb_sonnet_ok")
 
-    messages_b = prepare_llm_messages(condensed_view, llm=opus_primary)
+    messages_b = prepare_llm_messages(condensed_view)
     with patch("openhands.sdk.llm.llm.litellm_completion", side_effect=side_effect_b):
         opus_primary.completion(messages_b)
 
@@ -1359,7 +1352,9 @@ async def test_custom_condenser_returning_fresh_view_strips_stale_tail_thinking(
     manual_llm = LLM(model="anthropic/claude-sonnet-4-6", usage_id="manual")
 
     # Sync path
-    msgs_sync = prepare_llm_messages(full_view, condenser=condenser, llm=adaptive_llm)
+    msgs_sync = prepare_llm_messages(
+        condenser.condense(full_view).with_prefix_modifications_from(full_view)
+    )
     assert isinstance(msgs_sync, list)
     opus_formatted = adaptive_llm.format_messages_for_llm(msgs_sync)
     opus_asst = [m for m in opus_formatted if m["role"] == "assistant"]
@@ -1374,12 +1369,7 @@ async def test_custom_condenser_returning_fresh_view_strips_stale_tail_thinking(
     assert len(sonnet_asst[0].get("thinking_blocks", [])) == 1
     assert len(sonnet_asst[1].get("thinking_blocks", [])) == 2
 
-    # Async path matches sync path.
-    msgs_async = await aprepare_llm_messages(
-        full_view, condenser=condenser, llm=adaptive_llm
-    )
-    assert isinstance(msgs_async, list)
-    opus_async_formatted = await adaptive_llm.aformat_messages_for_llm(msgs_async)
+    opus_async_formatted = await adaptive_llm.aformat_messages_for_llm(msgs_sync)
     opus_async_asst = [m for m in opus_async_formatted if m["role"] == "assistant"]
     assert len(opus_async_asst[0].get("thinking_blocks", [])) == 1
     assert "thinking_blocks" not in opus_async_asst[1]
@@ -1388,7 +1378,7 @@ async def test_custom_condenser_returning_fresh_view_strips_stale_tail_thinking(
     # all surviving events after the dropped leading prefix.
     front_slicer = _MiddleCuttingCondenser(cut_start=0, cut_end=2)
     front_msgs = prepare_llm_messages(
-        full_view, condenser=front_slicer, llm=adaptive_llm
+        front_slicer.condense(full_view).with_prefix_modifications_from(full_view)
     )
     assert isinstance(front_msgs, list)
     front_asst = [
@@ -1403,7 +1393,9 @@ async def test_custom_condenser_returning_fresh_view_strips_stale_tail_thinking(
     passthrough = _MiddleCuttingCondenser(cut_start=0, cut_end=0)
     prior_condensed = _make_keep_first_condensed_view()
     passthrough_msgs = prepare_llm_messages(
-        prior_condensed, condenser=passthrough, llm=adaptive_llm
+        passthrough.condense(prior_condensed).with_prefix_modifications_from(
+            prior_condensed
+        )
     )
     assert isinstance(passthrough_msgs, list)
     passthrough_asst = [
@@ -1454,7 +1446,7 @@ def test_keep_first_2_preserves_adaptive_thinking_and_merges_beta_headers() -> N
     )
 
     # Uncondensed: normal adaptive thinking without block_binding or extra beta flag.
-    uncondensed_msgs = prepare_llm_messages(uncondensed_view, llm=opus)
+    uncondensed_msgs = prepare_llm_messages(uncondensed_view)
     body_before, headers_before = _transform_to_anthropic_wire(opus, uncondensed_msgs)
     assert body_before.get("thinking") == {"type": "adaptive", "display": "summarized"}
     assert body_before.get("output_config") == {"effort": "high"}
@@ -1465,7 +1457,7 @@ def test_keep_first_2_preserves_adaptive_thinking_and_merges_beta_headers() -> N
     # Condensed with keep_first=2: thinking stays adaptive (NOT popped to None),
     # block_binding.prefix_mismatch_behavior == "drop_block", and existing
     # anthropic-beta header is preserved alongside the new beta flag.
-    condensed_msgs = prepare_llm_messages(condensed_view, llm=opus)
+    condensed_msgs = prepare_llm_messages(condensed_view)
     body_after, headers_after = _transform_to_anthropic_wire(opus, condensed_msgs)
     assert body_after.get("thinking") == {
         "type": "adaptive",
@@ -1584,7 +1576,10 @@ class _RepeatingCutViewCondenser(CondenserBase):
         return View(events=view.events[: self.cut_start] + view.events[self.cut_end :])
 
 
-def test_custom_view_condenser_conversation_run_end_to_end(tmp_path: Path) -> None:
+@pytest.mark.parametrize("use_async", [False, True])
+def test_custom_view_condenser_conversation_run_end_to_end(
+    tmp_path: Path, use_async: bool
+) -> None:
     """Real Conversation.run() with a custom view-only condenser that cuts the same
     middle events on every step succeeds without 400 errors and keeps adaptive
     thinking enabled across post-cut turns.
@@ -1601,7 +1596,10 @@ def test_custom_view_condenser_conversation_run_end_to_end(tmp_path: Path) -> No
     )
     conversation = Conversation(agent=agent, workspace=str(tmp_path))
     conversation.send_message("Run 6 steps with a custom view condenser.")
-    conversation.run()
+    if use_async:
+        asyncio.run(conversation.arun())
+    else:
+        conversation.run()
 
     errors = [
         e for e in conversation.state.events if isinstance(e, ConversationErrorEvent)
