@@ -73,6 +73,7 @@ from openhands.sdk.event import (
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
+from openhands.sdk.event.error_origin import error_origin_fields
 from openhands.sdk.event.message_edit import message_text
 from openhands.sdk.event.reaction import (
     check_reaction_emoji,
@@ -978,7 +979,7 @@ class LocalConversation(BaseConversation):
             ConversationErrorEvent(source="environment", code=code, detail=detail)
         )
 
-    def _emit_auto_load_error(self, code: str, detail: str) -> None:
+    def _emit_auto_load_error(self, code: str, detail: str, exc: Exception) -> None:
         """Tell the user an auto-loaded marketplace or plugin was skipped.
 
         Auto-load failures do not stop the conversation, but a dropped
@@ -991,6 +992,7 @@ class LocalConversation(BaseConversation):
                 source="environment",
                 code=code,
                 detail=redact_url_credentials_in_text(detail),
+                **error_origin_fields(exc),
             )
         )
 
@@ -1405,6 +1407,7 @@ class LocalConversation(BaseConversation):
                         f"({redact_url_credentials(registration.source)}) could "
                         "not be loaded, so its plugin skills, agents and hooks "
                         f"are unavailable: {exc}",
+                        exc,
                     )
                     continue
                 for entry in marketplace.plugins:
@@ -1488,6 +1491,7 @@ class LocalConversation(BaseConversation):
                         f"Plugin {redact_url_credentials(spec.source)} could not "
                         "be loaded, so its skills, agents and hooks are "
                         f"unavailable: {exc}",
+                        exc,
                     )
                     continue
 
@@ -3220,6 +3224,7 @@ class LocalConversation(BaseConversation):
                     ConversationErrorEvent(
                         source="environment",
                         code="LLMAuthenticationError",
+                        **error_origin_fields(e),
                         detail=(
                             "Your LLM API key appears to be invalid or has expired."
                         ),
@@ -3250,6 +3255,7 @@ class LocalConversation(BaseConversation):
                         ConversationErrorEvent(
                             source="environment",
                             code=e.__class__.__name__,
+                            **error_origin_fields(e),
                             detail=str(e),
                         )
                     )
@@ -3805,6 +3811,7 @@ class LocalConversation(BaseConversation):
                     ConversationErrorEvent(
                         source="environment",
                         code="LLMAuthenticationError",
+                        **error_origin_fields(e),
                         detail=(
                             "Your LLM API key appears to be invalid or has expired."
                         ),
@@ -3837,6 +3844,7 @@ class LocalConversation(BaseConversation):
                         ConversationErrorEvent(
                             source="environment",
                             code=e.__class__.__name__,
+                            **error_origin_fields(e),
                             detail=str(e),
                         )
                     )

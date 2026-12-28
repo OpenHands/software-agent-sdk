@@ -28,6 +28,16 @@ class ConversationErrorEvent(Event):
 
     code: str = Field(description="Code for the error - typically a type")
     detail: str = Field(description="Details about the error")
+    origin: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="OpenHands module and function where this failure originated.",
+    )
+    grouping_key: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Stable diagnostic key derived from origin and exception type.",
+    )
     classification: ErrorClassification | None = Field(
         default=None,
         description="Safe structured error semantics for API consumers.",

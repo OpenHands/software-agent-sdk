@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from types import FunctionType
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -104,6 +105,10 @@ from tests.sdk.conversation.confirmation_batch import (
 # Agent for a new conversation. meta.json (StoredConversation) no longer carries
 # the agent — base_state.json is its single source of truth — so tests pass it to
 # EventService separately.
+def _raise_disk_full() -> None:
+    raise OSError("No space left on device")
+
+
 def _sample_agent() -> Agent:
     return Agent(llm=LLM(model="gpt-4o", usage_id="test-llm"), tools=[])
 
@@ -1711,6 +1716,46 @@ class TestEventServiceSendMessage:
             if isinstance(call.args[0], ConversationErrorEvent)
         ]
         assert error_events == []
+
+    @pytest.mark.asyncio
+    async def test_unrecorded_run_error_keeps_the_original_error_origin(
+        self, event_service
+    ):
+        """An error run() could not record is published with its own origin."""
+        site = FunctionType(
+            _raise_disk_full.__code__, {"__name__": "openhands.sdk.fakes"}
+        )
+        with pytest.raises(OSError) as caught:
+            site()
+        conversation = MagicMock()
+        state = MagicMock()
+        state.execution_status = ConversationExecutionStatus.ERROR
+        state.__enter__ = MagicMock(return_value=state)
+        state.__exit__ = MagicMock(return_value=None)
+        conversation.state = state
+        conversation._state = state
+        conversation.run = MagicMock(
+            side_effect=ConversationRunError(
+                conversation_id=uuid4(), original_exception=caught.value
+            )
+        )
+
+        event_service._conversation = conversation
+        event_service._publish_state_update = AsyncMock()
+        event_service._pub_sub = AsyncMock()
+
+        await event_service.send_message(Message(role="user", content=[]), run=True)
+        assert event_service._run_task is not None
+        await event_service._run_task
+
+        [error_event] = [
+            call.args[0]
+            for call in event_service._pub_sub.call_args_list
+            if isinstance(call.args[0], ConversationErrorEvent)
+        ]
+        assert error_event.code == "OSError"
+        assert error_event.origin == "openhands.sdk.fakes._raise_disk_full"
+        assert error_event.grouping_key is not None
 
     @pytest.mark.asyncio
     async def test_send_message_with_different_message_types(self, event_service):

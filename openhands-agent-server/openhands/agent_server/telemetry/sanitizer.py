@@ -8,11 +8,10 @@ Two rules carry the privacy guarantee, and both are testable:
    bodies and API keys, so the only safe policy is to never look.
 
 2. **The traceback is never formatted.** We walk ``exc.__traceback__``
-   manually, reading only ``tb_frame.f_globals["__name__"]`` and
-   ``tb.tb_lineno``. ``traceback.extract_tb`` / ``format_exception`` are
-   forbidden here because :class:`traceback.FrameSummary` reads the actual
-   *source line* off disk into the object, and ``f_locals`` obviously holds
-   live values.
+   manually, using only the module name and line number for telemetry.
+   ``traceback.extract_tb`` / ``format_exception`` are forbidden here because
+   :class:`traceback.FrameSummary` reads the actual *source line* off disk.
+   ``f_locals`` holds live values.
 
 The fingerprint is a grouping key, not a redaction mechanism: its preimage is
 already PII-free, so the hash is defence in depth rather than the thing being
@@ -25,7 +24,6 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
-from types import TracebackType
 from typing import Final, NamedTuple
 
 from openhands.agent_server.telemetry.models import (
@@ -33,6 +31,7 @@ from openhands.agent_server.telemetry.models import (
     TELEMETRY_SCHEMA_VERSION,
     ErrorCategory,
 )
+from openhands.sdk.event.error_origin import iter_traceback_frames
 
 
 _FIRST_PARTY_ROOT: Final[str] = __name__.split(".", 1)[0]
@@ -227,23 +226,6 @@ class ErrorFingerprint:
     is_first_party: bool
 
 
-def _walk_frames(tb: TracebackType | None) -> Iterator[tuple[str, int]]:
-    """Collect ``(module, lineno)`` pairs without materialising source.
-
-    Reads only ``f_globals["__name__"]`` and ``tb_lineno``. Never touches
-    ``f_locals``, and never calls into :mod:`traceback`.
-    """
-    current = tb
-    # Bounded: a runaway recursion produces a huge chain.
-    remaining = 256
-    while current is not None and remaining > 0:
-        module = current.tb_frame.f_globals.get("__name__")
-        if isinstance(module, str) and module:
-            yield module, current.tb_lineno
-        current = current.tb_next
-        remaining -= 1
-
-
 def _classify(exc: BaseException) -> tuple[str, bool]:
     """Return ``(error_class, is_first_party)``.
 
@@ -288,7 +270,10 @@ def normalize_exception(exc: BaseException) -> ErrorFingerprint:
     error_class, is_first_party = _classify(exc)
     category = _categorize(exc)
 
-    frames = list(_walk_frames(exc.__traceback__))
+    frames = [
+        (frame.module, frame.lineno)
+        for frame in iter_traceback_frames(exc.__traceback__)
+    ]
     first_party_frames = [
         (module, lineno)
         for module, lineno in frames

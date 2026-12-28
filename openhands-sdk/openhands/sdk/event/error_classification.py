@@ -21,7 +21,7 @@ FailureAction = Literal["none", "retry", "settings"]
 
 
 class ErrorClassification(BaseModel):
-    """The only failure metadata that crosses the event/API boundary.
+    """User-facing failure classification carried by error events.
 
     It is intentionally small. ``detail`` is inspected locally only to map
     broad third-party errors to this closed vocabulary; it is never copied

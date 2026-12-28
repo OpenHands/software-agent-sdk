@@ -17,6 +17,7 @@ from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event import ActionEvent, AgentErrorEvent
+from openhands.sdk.event.error_classification import FailureKind
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.tool import Action, Observation, Tool, ToolExecutor, register_tool
 from openhands.sdk.tool.tool import ToolDefinition
@@ -136,6 +137,11 @@ def test_tool_execution_valueerror_returns_error_event():
     assert "Cannot use reset=True with is_input=True" in error_event.error
     assert error_event.tool_name == "raising_tool"
     assert error_event.tool_call_id == "call_1"
+    assert error_event.classification is not None
+    assert error_event.classification.kind == FailureKind.AGENT_ACTION
+    assert error_event.origin is not None
+    assert error_event.origin.startswith("openhands.sdk.")
+    assert error_event.grouping_key is not None
 
     # Verify that the conversation is NOT finished
     with conversation.state:
