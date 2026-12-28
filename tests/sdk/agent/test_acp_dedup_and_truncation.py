@@ -60,8 +60,9 @@ class TestACPToolCallDeduplication(unittest.TestCase):
         last = self.events._cached_events[0]
         assert isinstance(last, ACPToolCallEvent)
         self.assertEqual(last.raw_output, "output-1-final")
-        self.assertNotIn(ev1.id, self.events._cached_event_ids)
-        self.assertNotIn(ev2.id, self.events._cached_event_ids)
+        # Superseded IDs stay tracked so replaying them during reconcile() is deduped
+        self.assertIn(ev1.id, self.events._cached_event_ids)
+        self.assertIn(ev2.id, self.events._cached_event_ids)
         self.assertIn(ev3.id, self.events._cached_event_ids)
 
     def test_different_tool_call_ids_are_kept_separately(self) -> None:
