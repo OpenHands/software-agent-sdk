@@ -240,6 +240,73 @@ async def test_max_budget_per_run_update_survives_restart_and_fork(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_max_iterations_update_reaches_live_run_and_survives_restart(tmp_path):
+    conversations_dir = tmp_path / "conversations"
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    request = StartConversationRequest(
+        agent=_sample_agent(),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        max_iterations=50,
+    )
+    async with ConversationService(conversations_dir=conversations_dir) as service:
+        info, _ = await service.start_conversation(request)
+        assert info.max_iterations == 50
+        assert await service.update_conversation(
+            info.id, UpdateConversationRequest(max_iterations=1)
+        )
+        event_service = await service.get_event_service(info.id)
+        assert event_service is not None
+        assert event_service.get_conversation().max_iteration_per_run == 1
+        updated = await service.get_conversation(info.id)
+        assert updated is not None
+        assert updated.max_iterations == 1
+        conv_id = info.id
+
+    async with ConversationService(conversations_dir=conversations_dir) as service2:
+        reloaded = await service2.get_conversation(conv_id)
+        assert reloaded is not None
+        assert reloaded.max_iterations == 1
+        event_service = await service2.get_event_service(conv_id)
+        assert event_service is not None
+        assert event_service.get_conversation().max_iteration_per_run == 1
+
+        fork = await service2.fork_conversation(conv_id)
+        assert fork is not None
+        assert fork.max_iterations == 1
+
+
+@pytest.mark.asyncio
+async def test_overlapping_max_iterations_updates_end_on_the_persisted_limit(tmp_path):
+    request = StartConversationRequest(
+        agent=_sample_agent(), workspace=LocalWorkspace(working_dir=str(tmp_path))
+    )
+    async with ConversationService(conversations_dir=tmp_path / "c") as service:
+        info, _ = await service.start_conversation(request)
+        event_service = await service.get_event_service(info.id)
+        assert event_service is not None
+        save_meta = event_service.save_meta
+
+        async def save_then_overlap(stored):
+            await save_meta(stored)
+            overlap.stop()
+            await service.update_conversation(
+                info.id, UpdateConversationRequest(max_iterations=2)
+            )
+
+        overlap = patch.object(event_service, "save_meta", save_then_overlap)
+        overlap.start()
+        await service.update_conversation(
+            info.id, UpdateConversationRequest(max_iterations=3)
+        )
+
+        conversation = event_service.get_conversation()
+        assert event_service.stored.max_iterations == 2
+        assert conversation.max_iteration_per_run == 2
+        assert conversation.state.max_iterations == 2
+
+
+@pytest.mark.asyncio
 async def test_max_budget_per_run_lives_only_in_base_state(tmp_path):
     conversations_dir = tmp_path / "conversations"
     workspace_dir = tmp_path / "workspace"
