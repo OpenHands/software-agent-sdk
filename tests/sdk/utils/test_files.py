@@ -1,6 +1,7 @@
 import os
 import stat
 from pathlib import Path
+from threading import Timer
 
 import pytest
 
@@ -57,6 +58,34 @@ def test_atomic_write_text_temp_file_is_marked_as_a_temp_file(
         assert temp_path.name.endswith(".tmp")
         assert is_temp_file(temp_path)
     assert sorted(path.name for path in tmp_path.iterdir()) == sorted(names)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires Windows file sharing")
+def test_atomic_write_text_retries_when_destination_is_open(tmp_path: Path) -> None:
+    path = tmp_path / "base_state.json"
+    path.write_text("old")
+    with path.open("rb") as reader:
+        release = Timer(0.2, reader.close)
+        release.start()
+        try:
+            atomic_write_text(path, "new")
+        finally:
+            release.cancel()
+            release.join()
+    assert path.read_text() == "new"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires Windows file sharing")
+def test_atomic_write_text_cleans_up_when_destination_stays_open(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "base_state.json"
+    path.write_text("old")
+    with path.open("rb"), pytest.raises(OSError):
+        atomic_write_text(path, "new")
+    assert path.read_text() == "old"
+    assert list(tmp_path.iterdir()) == [path]
 
 
 @pytest.mark.parametrize(
