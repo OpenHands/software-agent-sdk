@@ -130,6 +130,42 @@ def test_agent_context_secrets_round_trip_through_cipher_context():
     assert restored.secrets == plaintext
 
 
+def test_router_llm_route_secrets_round_trip_through_cipher_context():
+    """Nested route LLM secrets must decrypt when a stored agent is reloaded.
+
+    ``AgentBase._validate_system_prompt_fields`` coerces a dict ``llm`` carrying
+    ``llms_for_routing`` through ``RouterLLM.model_validate_router``. That hop
+    re-validated the router without the Pydantic validation context, so the
+    cipher never reached the route LLMs' ``SecretField`` validators and their
+    ``api_key`` stayed Fernet ciphertext on resume (issue #7675).
+    """
+    from openhands.sdk.agent import Agent
+    from openhands.sdk.llm import LLM, RouterLLM
+
+    cipher = Cipher(urlsafe_b64encode(b"a" * 32).decode("ascii"))
+    context = {"cipher": cipher}
+    plaintext = "sk-real-route-key"
+
+    router = RouterLLM(
+        llms_for_routing={"fast": LLM(model="m", api_key=SecretStr(plaintext))}
+    )
+    agent = Agent(llm=router, tools=[])
+    dumped = agent.model_dump(mode="json", context=context)
+    stored = dumped["llm"]["llms_for_routing"]["fast"]["api_key"]
+    assert isinstance(stored, str)
+    assert stored.startswith("gAAAA")
+
+    restored = Agent.model_validate(dumped, context=context)
+    route_llm = restored.llm.llms_for_routing["fast"]
+    assert route_llm.api_key is not None
+    assert route_llm.api_key.get_secret_value() == plaintext
+
+    # The public classmethod must honour an explicit context too.
+    router_dumped = router.model_dump(mode="json", context=context)
+    direct = RouterLLM.model_validate_router(router_dumped, context=context)
+    assert direct.llms_for_routing["fast"].api_key.get_secret_value() == plaintext
+
+
 def test_agent_context_secrets_plaintext_passes_through_with_cipher():
     """First writes from older clients carry plaintext. They must validate
     cleanly when cipher is present in context (no FERNET_TOKEN_PREFIX,
