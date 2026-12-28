@@ -26,6 +26,11 @@ class CmdOutputMetadata(BaseModel):
     pid: int = Field(
         default=-1, description="The process ID of the last executed command."
     )
+    executor_signal_sent: str | None = Field(
+        default=None,
+        description="Name of the signal sent by the executor to the terminal process "
+        "group during this command. The command may handle or ignore the signal.",
+    )
     username: str | None = Field(
         default=None, description="The username of the current user."
     )
@@ -84,6 +89,7 @@ class CmdOutputMetadata(BaseModel):
         metadata = json.loads(match.group(1))
         # Create a copy of metadata to avoid modifying the original
         processed = metadata.copy()
+        processed.pop("executor_signal_sent", None)
         # Convert numeric fields
         if "pid" in metadata:
             try:
