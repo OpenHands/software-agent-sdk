@@ -205,7 +205,8 @@ def test_shell_death_with_inherited_pty_returns(executor: TerminalExecutor):
     start = time.monotonic()
     obs = executor(
         TerminalAction(
-            command="(while true; do echo tick; done) & exit 1", timeout=900000
+            command="(for i in {1..200}; do echo tick; sleep 0.05; done) & exit 1",
+            timeout=900000,
         )
     )
     assert time.monotonic() - start < 3
