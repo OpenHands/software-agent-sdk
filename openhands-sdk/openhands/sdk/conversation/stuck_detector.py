@@ -6,6 +6,8 @@ from openhands.sdk.conversation.types import StuckDetectionThresholds
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
+    Condensation,
+    CondensationRequest,
     CondensationSummaryEvent,
     Event,
     MessageEvent,
@@ -53,6 +55,9 @@ class StuckDetector:
         # Id of the last event when a stuck conversation was resumed; only
         # events after it count, like events after a new user message.
         self._resumed_after_event_id: str | None = None
+        # Id of the last event when the current run started; a context-window
+        # loop counts only the rejected calls that run made.
+        self._run_started_after_event_id: str | None = None
 
     def mark_resumed(self) -> None:
         """Start a fresh detection window at the current end of the history.
@@ -63,6 +68,16 @@ class StuckDetector:
         """
         events = self.state.active_branch(limit=1)
         self._resumed_after_event_id = events[-1].id if events else None
+
+    def mark_run_started(self) -> None:
+        """Start the context-window loop's window at the current end of the history.
+
+        Called whenever ``run()`` starts. ``condense()`` emits the same
+        ``CondensationRequest``/``Condensation`` pair as a rejected call, so
+        cycles from before the run must not count as a loop.
+        """
+        events = self.state.active_branch(limit=1)
+        self._run_started_after_event_id = events[-1].id if events else None
 
     @property
     def action_observation_threshold(self) -> int:
@@ -173,11 +188,25 @@ class StuckDetector:
                 return True
 
         # scenario 5: context window error loop
-        if len(events) >= 10:
-            if self._is_stuck_context_window_error(events):
+        run_events = self._events_since_run_started(events)
+        if len(run_events) >= 10:
+            if self._is_stuck_context_window_error(run_events):
                 return True
 
         return False
+
+    def _events_since_run_started(self, events: list[Event]) -> list[Event]:
+        """``events`` after the one the current run started at.
+
+        Before the first run, or once that event has left the window, all of
+        ``events`` qualify.
+        """
+        if self._run_started_after_event_id is None:
+            return events
+        ids = [event.id for event in events]
+        if self._run_started_after_event_id in ids:
+            events = events[ids.index(self._run_started_after_event_id) + 1 :]
+        return events
 
     def _is_stuck_repeating_action_observation(
         self, last_actions: list[Event], last_observations: list[Event]
@@ -483,16 +512,30 @@ class StuckDetector:
 
         return False
 
-    def _is_stuck_context_window_error(self, _events: list[Event]) -> bool:
-        """Detects if we are stuck in a loop of context window errors.
+    def _is_stuck_context_window_error(self, events: list[Event]) -> bool:
+        """Detects a trailing loop of context-window-rejected calls.
 
-        This happens when we repeatedly get context window errors and try to trim,
-        but the trimming does not work, causing us to get more context window errors.
-        The pattern is repeated AgentCondensationObservation events without any other
-        events between them.
+        A context-window-rejected agent call emits a ``CondensationRequest``
+        and the condenser answers with a ``Condensation``, so the agent is
+        stuck when every event the current run added belongs to such
+        rejected-call/condensation cycles — no action, observation, or agent
+        message between them — because condensation never makes the prompt
+        fit. Proactive condensation (token or event pressure) emits only
+        ``Condensation``, so at least one ``CondensationRequest`` must be
+        present to match.
         """
-        # TODO: blocked by https://github.com/OpenHands/agent-sdk/issues/282
-        return False
+        saw_condensation_request = False
+        for event in reversed(events):
+            if isinstance(event, CondensationRequest):
+                saw_condensation_request = True
+            elif isinstance(event, Condensation):
+                continue
+            else:
+                # Any other event means the agent made progress (or the scan
+                # window starts mid-stream): the trailing run is not purely
+                # condensation cycles.
+                return False
+        return saw_condensation_request
 
     def _event_eq(self, event1: Event, event2: Event) -> bool:
         """
