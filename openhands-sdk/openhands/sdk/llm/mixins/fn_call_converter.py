@@ -561,12 +561,15 @@ def _extract_and_validate_params(
                 raise FunctionCallValidationError(
                     f"Parameter '{param_name}' is expected to be an integer."
                 )
-        elif param_type == "array":
+        elif param_type in ("array", "object"):
+            # Both are rendered as JSON by ``convert_tool_call_to_string``, so
+            # both have to be parsed back: a tool that declares a nested object
+            # would otherwise receive the JSON text instead of a dict.
             try:
                 param_value = json.loads(param_value)
             except json.JSONDecodeError:
                 raise FunctionCallValidationError(
-                    f"Parameter '{param_name}' is expected to be an array."
+                    f"Parameter '{param_name}' is expected to be an {param_type}."
                 )
 
         enum = prop.get("enum")
