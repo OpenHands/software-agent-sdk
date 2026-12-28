@@ -144,32 +144,25 @@ class FallbackStrategy(BaseModel):
             )
         return None
 
-    def _iter_fallbacks(self, cipher: Cipher | None = None) -> Generator[Any]:
-        """Yield fallback LLM instances, resolving lazily from profiles.
-
-        Profiles are loaded one at a time, decrypted with ``cipher``, and
-        appended to that cipher's ``_resolved`` list progressively.  On
-        subsequent calls the already-cached instances are yielded first, then
-        resolution continues for any remaining profiles that were not yet
-        loaded.
-        """
-        resolved = self._resolved.setdefault(cipher, [])
-
-        # Yield already-cached instances
-        yield from resolved
-
-        # Continue resolving profiles that haven't been loaded yet
-        remaining_names = self.fallback_llms[len(resolved) :]
-        if not remaining_names:
-            return
-        store = LLMProfileStore(self.profile_store_dir, cipher=cipher)
-        for name in remaining_names:
-            try:
-                fb = store.load(name)
-                resolved.append(fb)
-                yield fb
-            except (FileNotFoundError, ValueError) as exc:
-                logger.error(
-                    "[Fallback Strategy] Failed to load "
-                    f"fallback profile '{name}': {exc}"
-                )
+    def _iter_fallbacks(self, cipher: Cipher | None = None) -> Generator[LLM]:
+        """Yield available fallbacks in configured order, resolving them lazily."""
+        resolved: list[LLM | None] = self._resolved.setdefault(cipher, [])
+        store: LLMProfileStore | None = None
+        for index, name in enumerate(self.fallback_llms):
+            # Keep the configured position even when its profile fails to load.
+            if index == len(resolved):
+                resolved.append(None)
+            fallback = resolved[index]
+            if fallback is None:
+                if store is None:
+                    store = LLMProfileStore(self.profile_store_dir, cipher=cipher)
+                try:
+                    fallback = store.load(name)
+                except (FileNotFoundError, ValueError) as exc:
+                    logger.error(
+                        "[Fallback Strategy] Failed to load "
+                        f"fallback profile '{name}': {exc}"
+                    )
+                    continue
+                resolved[index] = fallback
+            yield fallback
