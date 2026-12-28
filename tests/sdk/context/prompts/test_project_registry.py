@@ -103,12 +103,27 @@ def test_the_coordinator_routes_and_keeps_no_coding_workflow() -> None:
 
 
 def test_the_worker_is_the_coding_agent_with_its_project_sections() -> None:
-    default = _tags(create_registry(PromptPreset.DEFAULT).build(_ctx()).static)
     worker = create_registry(PromptPreset.PROJECT_WORKER).build(_ctx()).static
 
-    assert _tags(worker) == (default - {"SELF_DOCUMENTATION"}) | {
+    assert _tags(worker) == {
+        "SOUL",
+        "ROLE",
+        "MEMORY",
+        "EFFICIENCY",
+        "FILE_SYSTEM_GUIDELINES",
+        "CODE_QUALITY",
+        "VERSION_CONTROL",
+        "PULL_REQUESTS",
+        "PROBLEM_SOLVING_WORKFLOW",
         "WHO_IS_SPEAKING",
         "YOUR_REPORT",
+        "SECURITY",
+        "SECURITY_RISK_ASSESSMENT",
+        "EXTERNAL_SERVICES",
+        "ENVIRONMENT_SETUP",
+        "TROUBLESHOOTING",
+        "PROCESS_MANAGEMENT",
+        "IMPORTANT",
     }
     # It asks in its report, where the user reads, not in a chat nobody watches.
     assert "consult with the user" not in worker

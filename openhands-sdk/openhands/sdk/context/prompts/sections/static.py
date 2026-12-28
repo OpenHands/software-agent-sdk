@@ -1,9 +1,9 @@
-"""Static-tier prompt sections ported verbatim from ``agent/prompts/system_prompt.j2``.
+"""Static-tier prompt sections used by the built-in prompt presets.
 
-Each section owns its guard and renders pure Python text -- no Jinja. Bodies are the
-exact blocks the template produces today; ``tests/sdk/context/prompts/test_default_registry.py``
-pins them byte-for-byte against the Phase 0 snapshot oracle. The cache tier is ``STATIC``
-for every block here (the dynamic tier is ported separately).
+Each section owns its guard and renders pure Python text -- no Jinja. Most long-form
+sections remain available for specialized presets even though the default prompt is
+kept intentionally compact. The cache tier is ``STATIC`` for every block here (the
+dynamic tier is ported separately).
 """
 
 # Section bodies are verbatim long-form prompt text; wrapping a line would change
@@ -287,10 +287,7 @@ Always provide links to the relevant documentation pages for users who want to l
 
 
 class SecuritySection(_StaticTextSection):
-    """The ``<SECURITY>`` block: the built-in default policy, or a custom policy's
-    ``security_policy_content`` when configured. Guarded by ``security_policy_filename``
-    (empty string disables it).
-    """
+    """The ``<SECURITY>`` block for an explicitly configured custom policy."""
 
     name = "security"
     body = """\
@@ -326,7 +323,7 @@ class SecuritySection(_StaticTextSection):
 </SECURITY>"""
 
     def guard(self, ctx: PromptContext) -> bool:
-        return bool(ctx.template_kwargs.get("security_policy_filename"))
+        return "security_policy_content" in ctx.template_kwargs
 
     def render(self, ctx: PromptContext) -> str | None:
         content = ctx.template_kwargs.get("security_policy_content")

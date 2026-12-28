@@ -12,27 +12,8 @@ from openhands.sdk.llm import LLM
 
 
 PERSONA = "You are a ramen chef. Answer only cooking questions."
-PERSONA_TAGS = {
-    "SOUL",
-    "ROLE",
-    "EFFICIENCY",
-    "FILE_SYSTEM_GUIDELINES",
-    "CODE_QUALITY",
-    "VERSION_CONTROL",
-    "PULL_REQUESTS",
-    "PROBLEM_SOLVING_WORKFLOW",
-    "SELF_DOCUMENTATION",
-    "ENVIRONMENT_SETUP",
-    "TROUBLESHOOTING",
-}
-KEPT_TAGS = {
-    "MEMORY",
-    "SECURITY",
-    "SECURITY_RISK_ASSESSMENT",
-    "EXTERNAL_SERVICES",
-    "PROCESS_MANAGEMENT",
-    "IMPORTANT",
-}
+PERSONA_TAGS = {"SOUL"}
+KEPT_TAGS: set[str] = set()
 
 
 def _agent(**kwargs: Any) -> Agent:

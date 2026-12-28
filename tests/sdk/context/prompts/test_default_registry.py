@@ -81,9 +81,9 @@ def _mask_datetime(text: str) -> str:
     return _DATETIME_LINE.sub("The current date and time is: <NOW>", text)
 
 
-def test_default_registry_is_all_static() -> None:
+def test_default_registry_is_compact_static_prompt() -> None:
     # With no dynamic data in the context, every dynamic section guards off, so the
-    # dynamic block is empty.
+    # dynamic block is empty. The default static prompt is just the identity.
     ctx = _ctx(
         security_policy_filename="security_policy.j2",
         llm_security_analyzer=True,
@@ -92,8 +92,12 @@ def test_default_registry_is_all_static() -> None:
     )
     blocks = create_registry().build(ctx)
     assert blocks.dynamic is None
-    assert blocks.static.startswith("<SOUL>\nYou are OpenHands agent")
-    assert "<IMPORTANT>" in blocks.static
+    assert blocks.static == (
+        "<SOUL>\n"
+        "You are OpenHands agent, a helpful AI assistant that can interact "
+        "with a computer to solve tasks.\n"
+        "</SOUL>"
+    )
 
 
 # --- per-section unit tests (no Agent, no Jinja environment) -------------------
@@ -133,8 +137,12 @@ def test_refine_swaps_shell_term_on_windows_only() -> None:
     assert "powershell" in windows and "bash" not in windows
 
 
-def test_security_section_guarded_on_policy_filename() -> None:
-    assert SecuritySection().guard(_ctx(security_policy_filename="security_policy.j2"))
+def test_security_section_guarded_on_custom_policy_content() -> None:
+    assert SecuritySection().guard(_ctx(security_policy_content="CUSTOM POLICY"))
+    assert SecuritySection().guard(_ctx(security_policy_content=""))
+    assert not SecuritySection().guard(
+        _ctx(security_policy_filename="security_policy.j2")
+    )
     assert not SecuritySection().guard(_ctx(security_policy_filename=""))
     assert not SecuritySection().guard(_ctx())
 
