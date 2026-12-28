@@ -10,7 +10,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from os import getenv
 from pathlib import Path, PurePath
-from typing import Any, Final, TypeGuard, cast
+from typing import Any, Final, Literal, TypeGuard, cast
 from uuid import UUID
 
 from openhands.sdk.agent.acp_agent import ACP_LAST_PROMPT_USER_MESSAGE_ID, ACPAgent
@@ -305,7 +305,7 @@ class LocalConversation(BaseConversation):
     # it must skip re-acquiring the lock the run loop holds while blocked
     # awaiting that tool (#3485).
     _step_holds_state_lock: bool
-    _pause_pending: bool
+    _pending_pause_source: Literal["user", "environment"] | None
     # Plugin lazy loading state
     _plugin_specs: list[PluginSource] | None
     _resolved_plugins: list[ResolvedPluginSource] | None
@@ -454,7 +454,7 @@ class LocalConversation(BaseConversation):
         # Messages sent while a step holds the state lock, saved when it ends.
         self._inbox: list[tuple[Message, str | None, UUID | None]] = []
         self._inbox_lock = threading.Lock()
-        self._pause_pending = False
+        self._pending_pause_source = None
 
         # Store plugin specs for lazy loading (no IO in constructor)
         # Plugins will be loaded on first run() or send_message() call
@@ -2735,13 +2735,13 @@ class LocalConversation(BaseConversation):
     def _apply_pending_pause(self) -> None:
         """Pause now if a pause was requested while the step held the lock."""
         with self._inbox_lock:
-            pending, self._pause_pending = self._pause_pending, False
-        if pending:
+            source, self._pending_pause_source = self._pending_pause_source, None
+        if source is not None:
             with self._state:
                 self._pause_requests += 1
-                self._pause_now()
+                self._pause_now(source)
 
-    def _pause_now(self) -> None:
+    def _pause_now(self, source: Literal["user", "environment"]) -> None:
         if self._state.execution_status in (
             ConversationExecutionStatus.IDLE,
             ConversationExecutionStatus.RUNNING,
@@ -2749,13 +2749,13 @@ class LocalConversation(BaseConversation):
             self._state.transition(
                 ConversationExecutionStatus.PAUSED, "pause requested"
             )
-            self._on_event(PauseEvent())
+            self._on_event(PauseEvent(source=source))
             logger.info("Agent execution pause requested")
 
     @property
     def pause_pending(self) -> bool:
         """Whether a pause is waiting for the running step to end."""
-        return self._pause_pending
+        return self._pending_pause_source is not None
 
     def _append_user_message(
         self, message: Message, sender: str | None, message_id: UUID | None
@@ -3085,7 +3085,7 @@ class LocalConversation(BaseConversation):
 
                     if goal_start is not None:
                         if self._navigation_count != goal_start[1]:
-                            self._pause_now()
+                            self._pause_now("user")
                             break
                         if self._pause_requests != pause_requests_at_call:
                             break
@@ -4097,7 +4097,18 @@ class LocalConversation(BaseConversation):
         LLM call the status becomes ``PAUSED`` immediately, but the call itself
         completes.
         """
-        if self._park_or_lock_state(self._request_pause_at_step_end):
+        self._pause("user")
+
+    def _pause_for_server_shutdown(self) -> None:
+        self._pause("environment")
+
+    def _pause(self, source: Literal["user", "environment"]) -> None:
+        def park() -> None:
+            # An explicit user pause must never become resumable on restart.
+            if self._pending_pause_source != "user":
+                self._pending_pause_source = source
+
+        if self._park_or_lock_state(park):
             return
         try:
             # Counted under the lock, before the early return: a pause on an
@@ -4105,12 +4116,9 @@ class LocalConversation(BaseConversation):
             # stop that run, and _start_running() reads the count under the same
             # lock, so the pause cannot land between that read and RUNNING.
             self._pause_requests += 1
-            self._pause_now()
+            self._pause_now(source)
         finally:
             self._state.release()
-
-    def _request_pause_at_step_end(self) -> None:
-        self._pause_pending = True
 
     def interrupt(self) -> None:
         """Immediately cancel an in-flight ``arun()``, including mid-LLM-call.
