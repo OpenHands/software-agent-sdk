@@ -407,10 +407,10 @@ def _apply_settings_update(
             "restore that key as OH_SECRET_KEY or add it to "
             "OH_PREVIOUS_SECRET_KEYS"
         )
-    except (OSError, PermissionError):
+    except (OSError, PermissionError) as e:
         # Note: exc_info omitted to prevent secrets in scope from leaking in tracebacks
         logger.error("Settings update failed - file I/O error")
-        raise OperationFailed("Failed to update settings")
+        raise OperationFailed("Failed to update settings") from e
 
     # Don't expose secrets in mutation responses (consistent with GET behavior)
     return SettingsResponse(
@@ -625,10 +625,10 @@ async def create_secret(
             "restore that key as OH_SECRET_KEY or add it to "
             "OH_PREVIOUS_SECRET_KEYS"
         )
-    except (OSError, PermissionError):
+    except (OSError, PermissionError) as e:
         # Note: exc_info omitted to prevent secret values from leaking in tracebacks
         logger.error("Failed to save secret - file I/O error")
-        raise OperationFailed("Failed to save secret")
+        raise OperationFailed("Failed to save secret") from e
 
     logger.info(
         "Secret created/updated",

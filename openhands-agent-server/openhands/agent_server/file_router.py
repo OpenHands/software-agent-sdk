@@ -132,7 +132,7 @@ async def _upload_file(path: str, file: UploadFile) -> FileUploadResult:
         raise Invalid("A parent of the path is not a directory")
     except Exception as e:
         logger.error(f"Failed to upload file: {e}")
-        raise OperationFailed(f"Failed to upload file: {str(e)}")
+        raise OperationFailed(f"Failed to upload file: {str(e)}") from e
 
 
 def _download_file(path: str) -> FileResponse:
@@ -818,7 +818,7 @@ async def create_directory(
         raise Forbidden(f"Permission denied: {e}")
     except Exception as e:
         logger.error(f"Failed to create directory {path}: {e}")
-        raise OperationFailed(f"Failed to create directory: {str(e)}")
+        raise OperationFailed(f"Failed to create directory: {str(e)}") from e
 
     logger.info(f"Created directory {target_path}")
     return Success()
@@ -1138,7 +1138,7 @@ async def archive_directory(
         raise OperationFailed(f"Failed to generate git delta: {e}")
     except Exception as e:
         logger.error(f"Failed to archive {target}: {e}")
-        raise OperationFailed(f"Failed to archive directory: {str(e)}")
+        raise OperationFailed(f"Failed to archive directory: {str(e)}") from e
 
     # Repo identity (remote / branch / HEAD) applies to both formats so a
     # tar.gz snapshot is self-describing too; base_commit/base_ref are

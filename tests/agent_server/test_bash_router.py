@@ -1,11 +1,13 @@
 """Tests for the synchronous ``execute_bash_command`` route."""
 
+import errno
+
 import httpx
 import pytest
 from fastapi import FastAPI
 
 import openhands.agent_server.bash_service as bash_service_module
-from openhands.agent_server.api import add_domain_error_handler
+from openhands.agent_server.api import _add_exception_handlers, add_domain_error_handler
 from openhands.agent_server.bash_router import bash_router
 from openhands.agent_server.bash_service import BashEventService
 from tests.agent_server.conftest import install_test_context
@@ -86,3 +88,25 @@ async def test_execute_small_output_is_unchanged(bash_client):
     assert empty["stdout"] is None
     assert empty["stderr"] is None
     assert empty["exit_code"] == 3
+
+
+@pytest.mark.asyncio
+async def test_execute_on_full_storage_is_insufficient_storage(tmp_path, monkeypatch):
+    app = FastAPI()
+    _add_exception_handlers(app)
+    app.include_router(bash_router, prefix="/api")
+    install_test_context(
+        app, bash_event_service=BashEventService(tmp_path / "bash_events")
+    )
+
+    def no_space(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(BashEventService, "_save_event_to_file", no_space)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/api/bash/execute_bash_command", json={"command": "true"}
+        )
+
+    assert response.status_code == 507

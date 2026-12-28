@@ -1,5 +1,6 @@
 """Tests for websocket functionality in event_router.py"""
 
+import errno
 import logging
 from datetime import UTC, datetime
 from typing import cast
@@ -12,7 +13,12 @@ from starlette.websockets import WebSocketState
 
 from openhands.agent_server.event_service import EventService
 from openhands.agent_server.models import BashCommand, BashOutput, EventPage
-from openhands.agent_server.sockets import _send_bash_event, _WebSocketSubscriber
+from openhands.agent_server.sockets import (
+    STORAGE_FULL_WS_CLOSE_CODE,
+    _send_bash_event,
+    _WebSocketSubscriber,
+)
+from openhands.agent_server.utils import STORAGE_FULL_DETAIL
 from openhands.sdk import Message
 from openhands.sdk.event import Event
 from openhands.sdk.event.llm_convertible import MessageEvent
@@ -308,6 +314,59 @@ async def test_websocket_successful_message_processing(
 
     mock_event_service.send_message.assert_called_once()
     assert mock_websocket.receive_json.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_attach_on_full_storage_closes_with_storage_full_code(
+    mock_websocket, sample_conversation_id
+):
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
+    conv_service = MagicMock()
+    conv_service.get_event_service = AsyncMock(
+        side_effect=OSError(errno.ENOSPC, "No space left on device")
+    )
+
+    from openhands.agent_server.sockets import events_socket
+
+    await events_socket(
+        sample_conversation_id,
+        mock_websocket,
+        session_api_key=None,
+        config=config,
+        conv_service=conv_service,
+    )
+
+    mock_websocket.close.assert_called_once_with(
+        code=STORAGE_FULL_WS_CLOSE_CODE, reason=STORAGE_FULL_DETAIL
+    )
+
+
+@pytest.mark.asyncio
+async def test_attach_on_other_os_errors_still_raises(
+    mock_websocket, sample_conversation_id
+):
+    config = MagicMock(
+        session_api_keys=None, session_api_key_hashes=[], auth_public_keys=[]
+    )
+    conv_service = MagicMock()
+    conv_service.get_event_service = AsyncMock(
+        side_effect=OSError(errno.EIO, "Input/output error")
+    )
+
+    from openhands.agent_server.sockets import events_socket
+
+    with pytest.raises(OSError):
+        await events_socket(
+            sample_conversation_id,
+            mock_websocket,
+            session_api_key=None,
+            config=config,
+            conv_service=conv_service,
+        )
+
+    mock_websocket.close.assert_not_called()
 
 
 @pytest.mark.asyncio

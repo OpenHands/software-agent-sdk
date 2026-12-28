@@ -45,7 +45,8 @@ _MAX_RETRIES = 3
 def _is_retryable_error(error: BaseException) -> bool:
     """Return True for transient errors that are worth retrying."""
     if isinstance(error, httpx.HTTPStatusError):
-        return error.response.status_code >= 500
+        status_code = error.response.status_code
+        return status_code >= 500 and status_code != httpx.codes.INSUFFICIENT_STORAGE
     return isinstance(error, (httpx.ConnectError, httpx.TimeoutException))
 
 

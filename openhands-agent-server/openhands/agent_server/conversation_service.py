@@ -87,7 +87,7 @@ from openhands.agent_server.telemetry import (
 from openhands.agent_server.telemetry.sanitizer import model_family, safe_token
 from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.trajectory_upload import TrajectoryUploader
-from openhands.agent_server.utils import safe_rmtree, utc_now
+from openhands.agent_server.utils import is_storage_full, safe_rmtree, utc_now
 from openhands.sdk import LLM, Event, Message, TextContent
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.agent.acp_file_credentials import CODEX_AUTH_SECRET_NAME
@@ -2135,7 +2135,7 @@ class ConversationService:
             self.conversation_worktree_root, stored.workspace.working_dir
         )
 
-    def _delete_broken_conversation_dir(self, conversation_id: UUID) -> bool:
+    def _delete_unloaded_conversation_dir(self, conversation_id: UUID) -> bool:
         conversation_dir = self.conversations_dir / conversation_id.hex
         if not conversation_dir.is_dir() or conversation_dir.is_symlink():
             return False
@@ -2152,6 +2152,12 @@ class ConversationService:
                 generation = lease.claim().generation
             except ConversationLeaseHeldError:
                 return False
+            except OSError as exc:
+                if not is_storage_full(exc):
+                    raise
+                if lease.held_by_other():
+                    return False
+                lease = None
 
         if safe_rmtree(
             conversation_dir, f"conversation directory for {conversation_id}"
@@ -2161,6 +2167,30 @@ class ConversationService:
             lease.release(generation)
         raise OSError(f"Could not delete conversation {conversation_id}")
 
+    async def _delete_unloaded_locked(self, conversation_id: UUID) -> bool:
+        event_services = self._event_services
+        if event_services is None:
+            raise ServiceInactive()
+        if not await asyncio.to_thread(
+            self._delete_unloaded_conversation_dir, conversation_id
+        ):
+            return False
+        await self._upload_then_delete_journals(conversation_id)
+        event_services.pop(conversation_id, None)
+        self._broken_metadata.pop(conversation_id, None)
+        self._conversation_records.pop(conversation_id, None)
+        self._credential_bindings.pop(conversation_id, None)
+        return True
+
+    async def _remove_unshared_worktree(self, stored: StoredConversation) -> None:
+        worktree_dir = self._worktree_dir(stored)
+        # Forks share their source's worktree; the last one deleted removes it.
+        if worktree_dir is not None and not any(
+            self._worktree_dir(record.stored) == worktree_dir
+            for record in self._conversation_records.values()
+        ):
+            await asyncio.to_thread(remove_conversation_worktree, worktree_dir)
+
     async def delete_conversation(self, conversation_id: UUID) -> bool:
         event_services = self._event_services
         if event_services is None:
@@ -2168,34 +2198,46 @@ class ConversationService:
         async with self._conversation_lifecycle(conversation_id):
             event_service = event_services.get(conversation_id)
             record = self._conversation_records.get(conversation_id)
+            item: ConversationInfo | BrokenConversationInfo | None = None
             if event_service is None or not event_service.is_open():
                 broken = conversation_id in self._broken_metadata
                 if record is not None:
                     item = await self._catalog_item(conversation_id, record)
                     broken = isinstance(item, BrokenConversationInfo)
                 if broken:
-                    if not await asyncio.to_thread(
-                        self._delete_broken_conversation_dir, conversation_id
-                    ):
-                        return False
-                    await self._upload_then_delete_journals(conversation_id)
-                    event_services.pop(conversation_id, None)
-                    self._broken_metadata.pop(conversation_id, None)
-                    self._conversation_records.pop(conversation_id, None)
-                    self._credential_bindings.pop(conversation_id, None)
-                    return True
+                    return await self._delete_unloaded_locked(conversation_id)
                 if event_service is None and record is None:
                     return False
 
-            with suppress_capture():
-                event_service = await self._get_or_load_event_service_locked(
+            try:
+                with suppress_capture():
+                    event_service = await self._get_or_load_event_service_locked(
+                        conversation_id,
+                        require_runtime_bindings=False,
+                        # Deletion is independent of archive state: an archived
+                        # conversation must still be permanently removable rather
+                        # than retained as archived.
+                        allow_archived=True,
+                    )
+            except OSError as exc:
+                # Loading writes to disk; a full disk must not block the delete
+                # that would free it.
+                if record is None or not is_storage_full(exc):
+                    raise
+                logger.warning(
+                    "Deleting conversation %s without loading it: %s",
                     conversation_id,
-                    require_runtime_bindings=False,
-                    # Deletion is independent of archive state: an archived
-                    # conversation must still be permanently removable rather
-                    # than retained as archived.
-                    allow_archived=True,
+                    exc,
                 )
+                if not await self._delete_unloaded_locked(conversation_id):
+                    return False
+                if isinstance(item, ConversationInfo):
+                    deleting = ConversationExecutionStatus.DELETING
+                    await self._notify_conversation_webhooks(
+                        item.model_copy(update={"execution_status": deleting})
+                    )
+                await self._remove_unshared_worktree(record.stored)
+                return True
             if event_service is None:
                 return False
 
@@ -2243,13 +2285,7 @@ class ConversationService:
                 f"conversation directory for {conversation_id}",
             )
             await self._upload_then_delete_journals(conversation_id)
-            worktree_dir = self._worktree_dir(event_service.stored)
-            # Forks share their source's worktree; the last one deleted removes it.
-            if worktree_dir is not None and not any(
-                self._worktree_dir(record.stored) == worktree_dir
-                for record in self._conversation_records.values()
-            ):
-                await asyncio.to_thread(remove_conversation_worktree, worktree_dir)
+            await self._remove_unshared_worktree(event_service.stored)
 
             logger.info(f"Successfully deleted conversation {conversation_id}")
             return True

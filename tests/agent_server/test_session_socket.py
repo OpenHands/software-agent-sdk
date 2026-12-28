@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import errno
 import json
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -19,6 +20,8 @@ from openhands.agent_server.session_socket import (
     _replay,
     _SessionSubscriber,
 )
+from openhands.agent_server.sockets import STORAGE_FULL_WS_CLOSE_CODE
+from openhands.agent_server.utils import STORAGE_FULL_DETAIL
 from openhands.sdk import Message, TextContent
 from openhands.sdk.agent.stream_context import (
     StreamAborted,
@@ -768,3 +771,35 @@ async def test_an_error_for_a_frame_sent_while_a_step_runs_comes_after_sync(
     frames = ws.frames()
     assert [f["type"] for f in frames] == ["sync", "durable", "error"]
     assert frames[2]["code"] == "AssertionError"
+
+
+async def _attach_failing_with(monkeypatch, error: OSError) -> _FakeWebSocket:
+    from openhands.agent_server import session_socket as module
+
+    async def accept(websocket, key, config):
+        return True
+
+    monkeypatch.setattr(module, "_accept_authenticated_websocket", accept)
+    ws = _FakeWebSocket()
+    await module.session_socket(
+        uuid4(),
+        ws,  # type: ignore[arg-type]
+        config=Config(),
+        conv_service=MagicMock(get_event_service=AsyncMock(side_effect=error)),
+    )
+    return ws
+
+
+@pytest.mark.asyncio
+async def test_attach_on_full_storage_closes_with_storage_full_code(monkeypatch):
+    error = OSError(errno.ENOSPC, "No space left on device")
+
+    ws = await _attach_failing_with(monkeypatch, error)
+
+    assert ws.closed_with == (STORAGE_FULL_WS_CLOSE_CODE, STORAGE_FULL_DETAIL)
+
+
+@pytest.mark.asyncio
+async def test_attach_on_other_os_errors_still_raises(monkeypatch):
+    with pytest.raises(OSError):
+        await _attach_failing_with(monkeypatch, OSError(errno.EIO, "I/O error"))

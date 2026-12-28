@@ -406,6 +406,46 @@ def test_websocket_client_stops_after_fatal_connection_closed(close_code):
     assert client._stop.is_set()
 
 
+def test_websocket_client_stops_with_a_reason_when_storage_is_full():
+    connect_calls = 0
+
+    class _MockAsyncContextManager:
+        async def __aenter__(self):
+            raise _connection_closed(4507)
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _MockConnect:
+        def __call__(self, url, *args, **kwargs):
+            nonlocal connect_calls
+            connect_calls += 1
+            if connect_calls > 1:
+                client._stop.set()
+            return _MockAsyncContextManager()
+
+    client = WebSocketCallbackClient(
+        host="http://localhost:8000",
+        conversation_id="test-conv-id",
+        callback=lambda event: None,
+    )
+
+    async def no_sleep(delay):
+        return None
+
+    client._sleep_before_retry = no_sleep
+
+    with patch(
+        "openhands.sdk.conversation.impl.remote_conversation.websockets.connect",
+        _MockConnect(),
+    ):
+        asyncio.run(client._client_loop())
+
+    assert connect_calls == 1
+    assert client.failure_reason is not None
+    assert "storage is full" in client.failure_reason
+
+
 def test_websocket_client_calls_on_reconnect_after_subscription_restored():
     """Test reconnect callback runs after the replacement subscription is ready."""
     connect_calls = 0

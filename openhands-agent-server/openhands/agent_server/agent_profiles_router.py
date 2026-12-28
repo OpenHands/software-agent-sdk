@@ -563,9 +563,9 @@ def activate_agent_profile(
 
     try:
         settings_store.update(set_pointer)
-    except (OSError, PermissionError):
+    except (OSError, PermissionError) as e:
         logger.error("Failed to activate agent profile - file I/O error")
-        raise OperationFailed("Failed to activate agent profile")
+        raise OperationFailed("Failed to activate agent profile") from e
     except RuntimeError as e:
         # A corrupted / mis-keyed settings file is a server-side integrity
         # failure, not a client conflict.

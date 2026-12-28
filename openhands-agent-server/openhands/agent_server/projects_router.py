@@ -424,9 +424,9 @@ def _store(stores: ServerStores) -> FileProjectsStore:
 async def _load(store: FileProjectsStore) -> PersistedProjects:
     try:
         persisted = await asyncio.to_thread(store.load)
-    except OSError:
+    except OSError as e:
         logger.error("Projects read failed - file I/O error")
-        raise OperationFailed("Failed to read projects")
+        raise OperationFailed("Failed to read projects") from e
     if persisted is None:
         # ``load()`` returns None both for a missing file and for one it cannot
         # parse. Answering an empty list for the second would hide the user's
@@ -451,9 +451,9 @@ async def _update(
     except RuntimeError as e:
         logger.error(f"Projects update blocked: {e}")
         raise Conflict("Projects file is corrupted")
-    except OSError:
+    except OSError as e:
         logger.error("Projects update failed - file I/O error")
-        raise OperationFailed("Failed to save projects")
+        raise OperationFailed("Failed to save projects") from e
 
 
 def _without(current: PersistedProjects, project_id: UUID) -> PersistedProjects:

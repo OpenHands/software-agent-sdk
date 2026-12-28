@@ -667,6 +667,26 @@ class TestRetry:
             with pytest.raises(httpx.HTTPStatusError):
                 mock_workspace.get_llm()
 
+    def test_get_llm_no_retry_when_storage_is_full(self, mock_workspace):
+        """get_llm does NOT retry a 507: the server will not recover by itself."""
+        error_response = httpx.Response(
+            status_code=507, request=httpx.Request("GET", "http://x")
+        )
+
+        with patch.object(
+            mock_workspace,
+            "_send_api_request",
+            side_effect=httpx.HTTPStatusError(
+                "Insufficient Storage",
+                request=error_response.request,
+                response=error_response,
+            ),
+        ) as send:
+            with pytest.raises(httpx.HTTPStatusError):
+                mock_workspace.get_llm()
+
+        assert send.call_count == 1
+
     def test_get_secrets_retries_on_server_error(self, mock_workspace):
         """_send_settings_request retries on 5xx for get_secrets."""
         ok_response = MagicMock()

@@ -52,6 +52,7 @@ from openhands.agent_server.models import (
     ServerErrorEvent,
 )
 from openhands.agent_server.pub_sub import MaxSubscribersError, Subscriber
+from openhands.agent_server.utils import STORAGE_FULL_DETAIL, is_storage_full
 from openhands.sdk import Event, Message
 from openhands.sdk.event import StreamingDeltaEvent
 from openhands.sdk.event.conversation_state import (
@@ -64,6 +65,8 @@ from openhands.sdk.utils.paging import page_iterator
 conversation_sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
 bash_sockets_router = APIRouter(prefix="/sockets", tags=["WebSockets"])
 logger = logging.getLogger(__name__)
+
+STORAGE_FULL_WS_CLOSE_CODE = 4507
 
 
 def _websocket_bearer_token(websocket: WebSocket) -> str | None:
@@ -270,6 +273,14 @@ async def events_socket(
         await websocket.close(
             code=1013,
             reason="credential_binding_activation_required",
+        )
+        return
+    except OSError as e:
+        if not is_storage_full(e):
+            raise
+        logger.warning(f"Cannot load conversation {conversation_id}: {e}")
+        await websocket.close(
+            code=STORAGE_FULL_WS_CLOSE_CODE, reason=STORAGE_FULL_DETAIL
         )
         return
     if event_service is None:
