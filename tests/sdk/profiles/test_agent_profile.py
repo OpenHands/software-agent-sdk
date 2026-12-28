@@ -1056,3 +1056,38 @@ def test_sandbox_permission_level_rejects_an_empty_value() -> None:
         validate_agent_profile(
             {"name": "p", "llm_profile_ref": "default", "sandbox_permission_level": ""}
         )
+
+
+def test_resource_scopes_default_to_none_and_older_payloads_load() -> None:
+    profile = validate_agent_profile(
+        {"schema_version": 4, "name": "p", "llm_profile_ref": "default"}
+    )
+
+    assert profile.secret_scope is None
+    assert profile.mcp_server_scope is None
+
+
+@pytest.mark.parametrize("agent_kind", ["openhands", "acp"])
+def test_resource_scopes_round_trip_without_a_list_of_refs(agent_kind: str) -> None:
+    payload: dict[str, object] = {
+        "agent_kind": agent_kind,
+        "name": "p",
+        "secret_scope": "shared",
+        "mcp_server_scope": "own",
+    }
+    if agent_kind == "openhands":
+        payload["llm_profile_ref"] = "default"
+
+    profile = validate_agent_profile(payload)
+
+    assert profile.secret_scope == "shared"
+    assert profile.mcp_server_scope == "own"
+    assert profile.secret_refs is None
+    assert profile.mcp_server_refs is None
+    assert validate_agent_profile(profile.model_dump(mode="json")) == profile
+
+
+@pytest.mark.parametrize("field", ["secret_scope", "mcp_server_scope"])
+def test_resource_scopes_reject_an_empty_value(field: str) -> None:
+    with pytest.raises(ValidationError):
+        validate_agent_profile({"name": "p", "llm_profile_ref": "default", field: ""})

@@ -107,6 +107,20 @@ def test_sandbox_permission_level_does_not_change_the_resolved_settings():
     assert dump(limited) == dump(plain)
 
 
+def test_resource_scopes_do_not_change_the_resolved_settings():
+    servers = _mcp("github", "linear")
+    plain = _profile(name="plain")
+    scoped = _profile(name="plain", secret_scope="own", mcp_server_scope="own")
+
+    def dump(profile: OpenHandsAgentProfile) -> dict:
+        resolved = resolve(profile, fakes.stores(mcp=servers))
+        settings = resolved.settings.model_dump(mode="json")
+        settings["agent_context"].pop("current_datetime")
+        return settings
+
+    assert dump(scoped) == dump(plain)
+
+
 def test_an_unknown_profile_id_is_not_found():
     with pytest.raises(ProfileNotFound):
         resolve(uuid4(), fakes.stores())

@@ -404,6 +404,12 @@ export type AcpAgentProfile = {
    */
   mcp_server_refs?: Array<string> | null;
   /**
+   * Mcp Server Scope
+   *
+   * Which of the host's sets of MCP servers a null mcp_server_refs stands for. The values are the host's own. null = the host's default set.
+   */
+  mcp_server_scope?: string | null;
+  /**
    * Name
    *
    * Human-facing, renameable key shown in the profile picker.
@@ -441,6 +447,12 @@ export type AcpAgentProfile = {
    * Which of the user's saved secrets to expose to this agent. null = all; [] = none; a non-null list = filter to the named keys. Strict: nothing is added back. An ACP profile must list its own provider credential to receive it.
    */
   secret_refs?: Array<string> | null;
+  /**
+   * Secret Scope
+   *
+   * Which of the host's sets of secrets a null secret_refs stands for. The values are the host's own. null = the host's default set.
+   */
+  secret_scope?: string | null;
 };
 
 /**
@@ -11964,6 +11976,12 @@ export type OpenHandsAgentProfile = {
    */
   mcp_server_refs?: Array<string> | null;
   /**
+   * Mcp Server Scope
+   *
+   * Which of the host's sets of MCP servers a null mcp_server_refs stands for. The values are the host's own. null = the host's default set.
+   */
+  mcp_server_scope?: string | null;
+  /**
    * Meta Profile Ref
    *
    * Name of the saved meta-profile the routing tool uses. The launch copies it and the LLM profiles it routes to into the agent, so a runtime without the stores can still route. null lets the tool fall back to the first meta-profile in the runtime's store.
@@ -12019,6 +12037,12 @@ export type OpenHandsAgentProfile = {
    * Which of the user's saved secrets to expose to this agent. null = all; [] = none; a non-null list = filter to the named keys. Strict: nothing is added back. An ACP profile must list its own provider credential to receive it.
    */
   secret_refs?: Array<string> | null;
+  /**
+   * Secret Scope
+   *
+   * Which of the host's sets of secrets a null secret_refs stands for. The values are the host's own. null = the host's default set.
+   */
+  secret_scope?: string | null;
   /**
    * System Message Suffix
    *

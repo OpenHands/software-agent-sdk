@@ -197,6 +197,28 @@ class AgentProfileBase(BaseModel):
             "named integrations."
         ),
     )
+    # Host-defined and never resolved into ``AgentSettings``, like ``sandbox``.
+    # A host that keeps more than one set of secrets or MCP servers (a user's
+    # own next to an organization's, say) reads these to decide which sets a
+    # null ``secret_refs`` / ``mcp_server_refs`` stands for. A list names its
+    # entries outright, so a scope adds nothing to it.
+    secret_scope: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Which of the host's sets of secrets a null secret_refs stands "
+            "for. The values are the host's own. null = the host's default set."
+        ),
+    )
+    mcp_server_scope: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Which of the host's sets of MCP servers a null mcp_server_refs "
+            "stands for. The values are the host's own. null = the host's "
+            "default set."
+        ),
+    )
     sandbox: ProfileSandboxSettings | None = Field(
         default=None,
         description=(
