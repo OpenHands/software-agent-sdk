@@ -42,7 +42,12 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
 from openhands.sdk.llm.llm_profile_store import PROFILE_NAME_PATTERN
-from openhands.sdk.mcp.config import MCPAuthCredential, MCPServer, MCPTransport
+from openhands.sdk.mcp.config import (
+    MCPAuthCredential,
+    MCPServer,
+    MCPToolPinning,
+    MCPTransport,
+)
 from openhands.sdk.utils.pydantic_secrets import SecretField
 
 
@@ -89,6 +94,13 @@ class MCPServerPatch(BaseModel):
             "Switch the server off (false) or back on (true) without touching "
             "the rest of its configuration. A null clears the override, which "
             "restores the canonical default (enabled)."
+        ),
+    )
+    tool_pinning: MCPToolPinning | None = Field(
+        default=None,
+        description=(
+            "What to do when a tool of this server changes. A null clears the "
+            "override, which restores the canonical default (off)."
         ),
     )
 

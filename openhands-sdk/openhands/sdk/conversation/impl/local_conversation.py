@@ -1975,7 +1975,11 @@ class LocalConversation(BaseConversation):
                 return
             self._state.mcp_tool_pins, drifts = unsaved
             for drift in drifts:
-                self._on_event(MCPToolDriftEvent.model_validate(drift.model_dump()))
+                # The pins already count these as reported, so report them all.
+                try:
+                    self._on_event(MCPToolDriftEvent.model_validate(drift.model_dump()))
+                except Exception:
+                    logger.exception("Could not report a changed MCP tool")
 
     def list_mcp_tool_states(self) -> list[MCPToolState]:
         return self._mcp_tool_pinner.states(

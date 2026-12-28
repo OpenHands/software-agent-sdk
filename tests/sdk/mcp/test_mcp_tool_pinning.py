@@ -18,7 +18,7 @@ from typing import Any, cast
 import mcp.types as mcp_types
 import pytest
 import uvicorn
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 from pydantic import SecretStr, ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import PlainTextResponse
@@ -57,7 +57,7 @@ class FakeClient:
         self._callbacks = (on_changed, on_reconciled)
         self._tools: list[MCPToolDefinition] = []
         self._withheld_tools: frozenset[str] = frozenset()
-        self._recheck_due = False
+        self._tool_list_handler = None
         self.closed = False
 
     def is_connected(self) -> bool:
@@ -139,6 +139,7 @@ def _open(
     llm: LLM | None = None,
     start: bool = True,
     conversation_id: uuid.UUID = CONVERSATION_ID,
+    callbacks: list[Callable[[Event], None]] | None = None,
 ) -> LocalConversation:
     """Open the test's conversation; opening it again resumes it."""
     conversation = LocalConversation(
@@ -154,6 +155,7 @@ def _open(
         workspace=str(tmp_path / "workspace"),
         persistence_dir=str(tmp_path / "persist"),
         conversation_id=conversation_id,
+        callbacks=callbacks,
         visualizer=None,
         delete_on_close=False,
         mcp_tool_provider=provider,
@@ -603,6 +605,28 @@ def test_a_conversation_saved_without_pins_can_turn_pinning_on(
 # --- threads and clean-up --------------------------------------------------
 
 
+@pytest.mark.parametrize("while_running", [False, True])
+def test_a_failing_callback_does_not_lose_the_other_changes(
+    tmp_path: Path, while_running: bool
+) -> None:
+    def fail(event: Event) -> None:
+        if isinstance(event, MCPToolDriftEvent):
+            raise RuntimeError("broken callback")
+
+    server = FakeServer(_tool("one"), _tool("two"))
+    conversation = _open(tmp_path, server, callbacks=[fail])
+    if not while_running:
+        conversation.close()
+    server.set(_tool("one", description="New"), _tool("two", description="New"))
+    if while_running:
+        server.notify()
+    else:
+        conversation = _open(tmp_path, server, callbacks=[fail])
+
+    assert _drifts(conversation) == [("one", ["description"]), ("two", ["description"])]
+    conversation.close()
+
+
 def test_a_change_during_a_step_is_handled_without_waiting_for_it(
     tmp_path: Path,
 ) -> None:
@@ -794,4 +818,30 @@ def test_no_call_is_made_while_the_tools_cannot_be_checked_again(
 
     flaky_server.fail = set()
     assert "pong" in call().text
+    conversation.close()
+
+
+@pytest.mark.parametrize("pinning", ["warn", "quarantine"])
+def test_no_call_is_made_while_an_announced_change_cannot_be_checked(
+    tmp_path: Path, flaky_server: FlakyServer, pinning: MCPToolPinning
+) -> None:
+    async def announce(ctx: Context) -> str:
+        await ctx.send_notification(mcp_types.ToolListChangedNotification())
+        return "announced"
+
+    flaky_server.mcp.tool(announce)
+    conversation, call = _connect(tmp_path, flaky_server, pinning)
+    announce_tool = conversation.agent.tools_map["announce"]
+    flaky_server.mcp.local_provider.remove_tool("ping")
+    flaky_server.publish("Changed")
+
+    flaky_server.fail = {"tools/list"}
+    assert "announced" in announce_tool(announce_tool.action_from_arguments({})).text
+    flaky_server.requests.clear()
+    assert call().is_error
+    assert "tools/call" not in flaky_server.requests
+
+    flaky_server.fail = set()
+    assert call().is_error is (pinning == "quarantine")
+    assert _drifts(conversation) == [("ping", ["description"])]
     conversation.close()

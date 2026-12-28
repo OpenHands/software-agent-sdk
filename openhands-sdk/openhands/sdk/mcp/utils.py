@@ -360,6 +360,16 @@ class _ToolListChangedHandler(MessageHandler):
         self._on_tools_changed = on_tools_changed
         self._refresh_lock = asyncio.Lock()
         self._refresh_tasks: set[asyncio.Task[None]] = set()
+        # Set while the tools may have changed and were not listed since. Each
+        # reason sets a new object, so a listing begun earlier cannot clear it.
+        self._stale: object | None = None
+
+    @property
+    def refresh_required(self) -> bool:
+        return self._stale is not None
+
+    def require_refresh(self) -> None:
+        self._stale = object()
 
     async def on_tool_list_changed(
         self,
@@ -369,25 +379,29 @@ class _ToolListChangedHandler(MessageHandler):
         if client._closed:
             return
         logger.debug("MCP tools/list_changed received; refreshing tools")
+        self.require_refresh()
         # Keep the receive loop free to process the list_tools response.
         task = asyncio.create_task(self._refresh_tools())
         self._refresh_tasks.add(task)
         task.add_done_callback(self._refresh_tasks.discard)
 
-    async def recheck_tools(self) -> None:
+    async def refresh_tools(self) -> None:
         client = self._client
         async with self._refresh_lock:
             if client._closed:
                 return
+            stale = self._stale
             await _refresh_tools(
                 client,
                 self._on_tools_changed,
                 client._tools_reconciled_callback,
             )
+            if self._stale is stale:
+                self._stale = None
 
     async def _refresh_tools(self) -> None:
         try:
-            await self.recheck_tools()
+            await self.refresh_tools()
         except Exception:
             logger.warning(
                 "Failed to refresh MCP tools after list_changed notification",
@@ -445,7 +459,7 @@ def create_mcp_tools(
     handler._client = client
     client._tools_reconciled_callback = on_tools_reconciled
     if any(server.tool_pinning != "off" for server in mcp_config.values()):
-        client._recheck_tools = handler.recheck_tools
+        client._tool_list_handler = handler
 
     try:
         client.call_async_from_sync(

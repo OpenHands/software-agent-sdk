@@ -6,7 +6,7 @@ import inspect
 import os
 import signal
 import time
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from types import CoroutineType
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -23,6 +23,7 @@ from openhands.sdk.utils.async_executor import AsyncExecutor
 
 if TYPE_CHECKING:
     from openhands.sdk.mcp.tool import MCPToolDefinition
+    from openhands.sdk.mcp.utils import _ToolListChangedHandler
 
 
 logger = get_logger(__name__)
@@ -61,10 +62,9 @@ class MCPClient(AsyncMCPClient):
     _tools_reconciled_callback: ToolsReconciledCallback | None
     # Tools, by server-side name, that must not be called until approved.
     _withheld_tools: frozenset[str] = frozenset()
-    # Set for servers with tool pinning: re-lists the tools, or raises.
-    _recheck_tools: Callable[[], Awaitable[None]] | None = None
-    # A lost session was replaced and the tools were not re-listed since.
-    _recheck_due: bool = False
+    # Set for servers with tool pinning: tells whether the tools must be listed
+    # again before the next call.
+    _tool_list_handler: "_ToolListChangedHandler | None" = None
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("mode", "auto")
