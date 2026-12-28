@@ -34,6 +34,7 @@ from openhands.sdk.hooks import HookConfig
 from openhands.sdk.io import FileStore, InMemoryFileStore, LocalFileStore
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.config import drop_mcp_servers_without_endpoint
+from openhands.sdk.mcp.pinning import MCPToolPins
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.confirmation_policy import (
     ConfirmationPolicyBase,
@@ -229,6 +230,15 @@ class ConversationState(OpenHandsModel):
             "conversation started. Their tools are named `<server>_<tool>`; "
             "recording them keeps those names, and the names of the other "
             "servers, when the conversation is reopened."
+        ),
+    )
+
+    mcp_tool_pins: MCPToolPins = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description=(
+            "Digests of the MCP tool definitions first seen in this conversation, "
+            "by server and tool name, for servers with tool_pinning on."
         ),
     )
 

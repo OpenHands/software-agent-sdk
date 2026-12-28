@@ -374,17 +374,20 @@ class _ToolListChangedHandler(MessageHandler):
         self._refresh_tasks.add(task)
         task.add_done_callback(self._refresh_tasks.discard)
 
-    async def _refresh_tools(self) -> None:
+    async def recheck_tools(self) -> None:
         client = self._client
+        async with self._refresh_lock:
+            if client._closed:
+                return
+            await _refresh_tools(
+                client,
+                self._on_tools_changed,
+                client._tools_reconciled_callback,
+            )
+
+    async def _refresh_tools(self) -> None:
         try:
-            async with self._refresh_lock:
-                if client._closed:
-                    return
-                await _refresh_tools(
-                    client,
-                    self._on_tools_changed,
-                    client._tools_reconciled_callback,
-                )
+            await self.recheck_tools()
         except Exception:
             logger.warning(
                 "Failed to refresh MCP tools after list_changed notification",
@@ -441,6 +444,8 @@ def create_mcp_tools(
     client = MCPClient(config, log_handler=log_handler, message_handler=handler)
     handler._client = client
     client._tools_reconciled_callback = on_tools_reconciled
+    if any(server.tool_pinning != "off" for server in mcp_config.values()):
+        client._recheck_tools = handler.recheck_tools
 
     try:
         client.call_async_from_sync(

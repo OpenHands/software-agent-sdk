@@ -22,6 +22,7 @@ from openhands.sdk.event.llm_convertible import (
     SystemPromptEvent,
     UserRejectObservation,
 )
+from openhands.sdk.event.mcp_tool_drift import MCPToolDriftEvent
 from openhands.sdk.event.message_edit import MessageEditEvent
 from openhands.sdk.event.reaction import (
     REACTION_EMOJI,
@@ -54,6 +55,7 @@ __all__ = [
     "RejectionSource",
     "InterruptEvent",
     "PauseEvent",
+    "MCPToolDriftEvent",
     "MessageEditEvent",
     "ReactionEvent",
     "ReactionEmoji",

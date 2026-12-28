@@ -554,8 +554,10 @@ COVERED_BY_EVERY_SCENARIO = frozenset(
 # Public members that are not compared, and why. Adding a member here is a
 # decision reviewers can see; leaving it out fails the coverage test.
 EXEMPT: dict[str, str] = {
+    "approve_mcp_tool": "Local only: the agent-server has no route for it yet.",
     "compose_callbacks": "Static helper shared by both implementations.",
     "get_persistence_dir": "Static helper shared by both implementations.",
+    "list_mcp_tool_states": "Local only: the agent-server has no route for it yet.",
     "load_plugin": "Needs a plugin source; not covered yet.",
 }
 
