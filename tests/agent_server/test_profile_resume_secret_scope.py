@@ -1,5 +1,6 @@
 """Profile scope remains authoritative across Codex credential attachment/resume."""
 
+import asyncio
 import json
 
 import pytest
@@ -160,3 +161,48 @@ async def test_update_secrets_extends_only_launched_profile_scope(
         launched = event_service.stored.launched_agent_profile
         assert launched is not None
         assert launched.secret_refs == ["INITIAL_TOKEN", "STATIC_TOKEN", "LOOKUP_TOKEN"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_secret_grants_keep_both_profile_refs_after_restart(
+    tmp_path, scoped_credentials
+):
+    stores, cipher = scoped_credentials
+    profile = ACPAgentProfile(
+        name="concurrent-scope", acp_server="codex", secret_refs=["INITIAL_TOKEN"]
+    )
+    stores.agent_profiles.save(profile)
+    request = StartConversationRequest(
+        agent_profile_id=profile.id,
+        workspace=LocalWorkspace(working_dir=tmp_path / "workspace"),
+    )
+    expected = {"INITIAL_TOKEN", "FIRST_TOKEN", "SECOND_TOKEN"}
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations", stores=stores, cipher=cipher
+    ) as service:
+        info, _ = await service.start_conversation(request)
+        event_service = await service.get_event_service(info.id)
+        assert event_service is not None
+        await asyncio.gather(
+            event_service.update_secrets(
+                {"FIRST_TOKEN": StaticSecret(value=SecretStr("first-value"))}
+            ),
+            event_service.update_secrets(
+                {"SECOND_TOKEN": StaticSecret(value=SecretStr("second-value"))}
+            ),
+        )
+        state = await event_service.get_state()
+        assert set(state.secret_registry.secret_sources) == expected - {"INITIAL_TOKEN"}
+        launched = event_service.stored.launched_agent_profile
+        assert launched is not None
+        assert set(launched.secret_refs or ()) == expected
+
+    async with ConversationService(
+        conversations_dir=tmp_path / "conversations", stores=stores, cipher=cipher
+    ) as service:
+        event_service = await service.get_event_service(info.id)
+        assert event_service is not None
+        launched = event_service.stored.launched_agent_profile
+        assert launched is not None
+        assert set(launched.secret_refs or ()) == expected
+    assert stores.agent_profiles.load(profile.name).secret_refs == ["INITIAL_TOKEN"]
