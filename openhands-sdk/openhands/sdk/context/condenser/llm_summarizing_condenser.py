@@ -1,9 +1,9 @@
 import os
 from collections.abc import Sequence
 from enum import Enum
-from typing import Final
+from typing import Any, Final
 
-from pydantic import Field, model_validator
+from pydantic import Field, SerializeAsAny, ValidationInfo, model_validator
 
 from openhands.sdk.context.condenser.base import (
     CondensationRequirement,
@@ -19,7 +19,7 @@ from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
 from openhands.sdk.event.condenser import Condensation, CondensationSummaryEvent
 from openhands.sdk.event.llm_convertible import SystemPromptEvent
-from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm import LLM, Message, RouterLLM, TextContent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import observe
 from openhands.sdk.utils import maybe_truncate
@@ -60,7 +60,7 @@ class LLMSummarizingCondenser(RollingCondenser):
     it is the same as the one defined in this condenser.
     """
 
-    llm: LLM
+    llm: SerializeAsAny[LLM]
     max_size: int = Field(default=240, gt=0)
     max_tokens: int | None = None
 
@@ -85,6 +85,19 @@ class LLMSummarizingCondenser(RollingCondenser):
     """When performing hard context reset, if the summarization fails, reduce the max
     size of each event string by this factor and retry.
     """
+
+    @model_validator(mode="before")
+    @classmethod
+    def _restore_routed_llm(cls, data: Any, info: ValidationInfo) -> Any:
+        if not isinstance(data, dict):
+            return data
+        llm = data.get("llm")
+        if isinstance(llm, dict) and "llms_for_routing" in llm:
+            return {
+                **data,
+                "llm": RouterLLM.model_validate_router(llm, context=info.context),
+            }
+        return data
 
     @model_validator(mode="after")
     def validate_keep_first_vs_max_size(self):
