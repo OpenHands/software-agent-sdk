@@ -223,6 +223,11 @@ def _seed_default_llm_profile(
             "Could not seed default LLM profile "
             f"'{SEED_PROFILE_NAME}': profile limit reached"
         )
+    except Unprocessable as e:
+        # The live LLM could not be loaded back as a profile (e.g. a
+        # subscription LLM with a model that is not an OpenAI model ID);
+        # leave the ref dangling, as for the limit case.
+        logger.warning(f"Could not seed default LLM profile: {e}")
     return SEED_PROFILE_NAME
 
 
