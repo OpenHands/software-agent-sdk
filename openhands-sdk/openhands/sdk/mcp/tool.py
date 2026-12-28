@@ -316,6 +316,8 @@ class MCPToolDefinition(ToolDefinition[MCPToolAction, MCPToolObservation]):
         self,
         action: Action,
         conversation: "LocalConversation | None" = None,  # noqa: ARG002
+        *,
+        parent_tool_use_id: str | None = None,  # noqa: ARG002
     ) -> Observation:
         """Execute the tool action using the MCP client.
 
