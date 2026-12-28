@@ -67,6 +67,49 @@ def test_get_sub_agents_includes_project_and_shadows_builtin(client, tmp_path: P
     assert gp["description"] == "Overridden"
 
 
+def test_get_sub_agents_preserves_condenser_tuning(client, tmp_path: Path):
+    directory = tmp_path / ".agents" / "agents"
+    _write_agent(directory, "default")
+    (directory / "tuned.md").write_text(
+        "---\nname: tuned\n"
+        "condenser: {max_size: 600, keep_first: 8, max_tokens: 5000}\n"
+        "---\n\nFocus."
+    )
+    (directory / "disabled.md").write_text(
+        "---\nname: disabled\ncondenser: {enabled: false}\n---\n\nFocus."
+    )
+
+    response = client.post(
+        "/api/sub-agents",
+        json={"load_builtin": False, "load_user": False, "project_dir": str(tmp_path)},
+    )
+    assert response.status_code == 200
+    configs = {a["name"]: a["condenser"] for a in response.json()["agents"]}
+    assert configs["default"] is None
+    assert configs["disabled"]["enabled"] is False
+    assert configs["tuned"] == {
+        "enabled": True,
+        "max_size": 600,
+        "keep_first": 8,
+        "max_tokens": 5000,
+    }
+
+
+def test_get_sub_agents_skips_a_bad_condenser(client, tmp_path: Path):
+    directory = tmp_path / ".agents" / "agents"
+    _write_agent(directory, "valid")
+    (directory / "bad.md").write_text(
+        "---\nname: bad\ncondenser: {max_tokens: -1}\n---\n\nFocus."
+    )
+
+    response = client.post(
+        "/api/sub-agents",
+        json={"load_builtin": False, "load_user": False, "project_dir": str(tmp_path)},
+    )
+    assert response.status_code == 200
+    assert [a["name"] for a in response.json()["agents"]] == ["valid"]
+
+
 def test_get_sub_agents_load_builtin_false(client):
     """Disabling built-ins with no other source yields an empty catalog."""
     response = client.post(

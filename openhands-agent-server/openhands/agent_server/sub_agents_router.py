@@ -14,7 +14,6 @@ from pydantic import BaseModel, Field
 from openhands.agent_server.config import Config
 from openhands.agent_server.dependencies import get_config
 from openhands.agent_server.launch import configured_browser_available
-from openhands.sdk.context.condenser import CondenserBase
 from openhands.sdk.hooks.config import HookConfig
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.subagent import (
@@ -22,6 +21,7 @@ from openhands.sdk.subagent import (
     AgentDefinitionLevel,
     discover_agents,
 )
+from openhands.sdk.subagent.schema import SubagentCondenser
 from openhands.tools.preset.default import discover_builtin_agents
 
 
@@ -85,7 +85,7 @@ class SubAgentInfo(BaseModel):
     )
     profile_store_dir: str | None = None
     hooks: HookConfig | None = None
-    condenser: CondenserBase | None = None
+    condenser: SubagentCondenser | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     level: AgentDefinitionLevel | None = None
     source: str | None = None

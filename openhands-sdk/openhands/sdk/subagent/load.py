@@ -35,11 +35,16 @@ Priority (highest to lowest):
   6. User-level `~/.openhands/agents/*.md`
 """
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 
 from openhands.sdk.logger import get_logger
-from openhands.sdk.subagent.schema import AgentDefinition
+from openhands.sdk.subagent.schema import (
+    AgentDefinition,
+    AgentDefinitionLevel,
+    InvalidCondenserConfigError,
+)
 from openhands.sdk.utils.path import get_user_persistence_dir, resolves_within
 
 
@@ -74,8 +79,11 @@ def load_project_agents(project_dir: str | Path) -> list[AgentDefinition]:
         A list of ``AgentDefinition`` objects, or an empty list if no
         directories exist.
     """
-    project_dir = Path(project_dir)
-    return _load_agents_from_dirs([project_dir / d for d in _FILE_BASED_AGENTS_DIR])
+    return [
+        entry
+        for _, entry in _file_agents(project_dir, include_user=False)
+        if isinstance(entry, AgentDefinition)
+    ]
 
 
 def load_user_agents() -> list[AgentDefinition]:
@@ -92,7 +100,9 @@ def load_user_agents() -> list[AgentDefinition]:
         A list of ``AgentDefinition`` objects, or an empty list if no
         directories exist.
     """
-    return _load_agents_from_dirs([_user_agents_dir(d) for d in _FILE_BASED_AGENTS_DIR])
+    return [
+        entry for _, entry in _file_agents(None) if isinstance(entry, AgentDefinition)
+    ]
 
 
 def _user_agents_dir(relative: str) -> Path:
@@ -107,24 +117,24 @@ def _user_agents_dir(relative: str) -> Path:
     return Path.home() / relative
 
 
-def _load_agents_from_dirs(dirs: list[Path]) -> list[AgentDefinition]:
-    """Load agents from multiple directories with first-wins deduplication.
+def _file_agents(
+    project_dir: str | Path | None, *, include_user: bool = True
+) -> Iterator[
+    tuple[AgentDefinitionLevel, AgentDefinition | InvalidCondenserConfigError]
+]:
+    """Keep the first definition by name, even when its condenser is invalid."""
+    dirs: list[tuple[AgentDefinitionLevel, Path]] = []
+    if project_dir is not None:
+        dirs.extend(("project", Path(project_dir) / d) for d in _FILE_BASED_AGENTS_DIR)
+    if include_user:
+        dirs.extend(("user", _user_agents_dir(d)) for d in _FILE_BASED_AGENTS_DIR)
 
-    Directories are scanned in order; if the same agent name appears in a
-    later directory it is silently skipped.
-    """
-    seen_names: set[str] = set()
-    result: list[AgentDefinition] = []
-    for agents_dir in dirs:
-        for agent_def in load_agents_from_dir(agents_dir):
-            if agent_def.name not in seen_names:
-                seen_names.add(agent_def.name)
-                result.append(agent_def)
-            else:
-                logger.debug(
-                    f"Skipping duplicate agent '{agent_def.name}' from {agents_dir}"
-                )
-    return result
+    seen: set[str] = set()
+    for level, directory in dirs:
+        for entry in _read_agents(directory):
+            if entry.name not in seen:
+                seen.add(entry.name)
+                yield level, entry
 
 
 def discover_agents(
@@ -151,25 +161,13 @@ def discover_agents(
     Returns:
         Definitions de-duplicated by name (first wins).
     """
-    discovered: list[AgentDefinition] = []
-    if include_project and project_dir is not None:
-        discovered.extend(
-            agent_def.model_copy(update={"level": "project"})
-            for agent_def in load_project_agents(project_dir)
+    return [
+        entry.model_copy(update={"level": level})
+        for level, entry in _file_agents(
+            project_dir if include_project else None, include_user=include_user
         )
-    if include_user:
-        discovered.extend(
-            agent_def.model_copy(update={"level": "user"})
-            for agent_def in load_user_agents()
-        )
-
-    seen_names: set[str] = set()
-    result: list[AgentDefinition] = []
-    for agent_def in discovered:
-        if agent_def.name not in seen_names:
-            seen_names.add(agent_def.name)
-            result.append(agent_def)
-    return result
+        if isinstance(entry, AgentDefinition)
+    ]
 
 
 def load_agents_from_dir(
@@ -195,10 +193,19 @@ def load_agents_from_dir(
         Failures to load individual files are logged as warnings with stack traces
         but do not halt the overall loading process.
     """
-    if not agents_dir.is_dir():
-        return []
+    return [
+        entry
+        for entry in _read_agents(agents_dir, root)
+        if isinstance(entry, AgentDefinition)
+    ]
 
-    definitions: list[AgentDefinition] = []
+
+def _read_agents(
+    agents_dir: Path, root: Path | None = None
+) -> Iterator[AgentDefinition | InvalidCondenserConfigError]:
+    if not agents_dir.is_dir():
+        return
+
     for md_file in sorted(agents_dir.iterdir()):
         # Only top-level .md files; skip subdirectories and README
         if (
@@ -212,11 +219,13 @@ def load_agents_from_dir(
 
         try:
             agent_def = AgentDefinition.load(md_file)
-            definitions.append(agent_def)
             logger.debug(f"Loaded agent definition '{agent_def.name}' from {md_file}")
+        except InvalidCondenserConfigError as exc:
+            logger.warning("Skipping agent '%s': %s", exc.name, exc, exc_info=True)
+            yield exc
         except Exception:
             logger.warning(
                 f"Failed to load agent definition from {md_file}", exc_info=True
             )
-
-    return definitions
+        else:
+            yield agent_def

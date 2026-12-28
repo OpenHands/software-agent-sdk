@@ -57,6 +57,11 @@ loading must:
 
 (See `load_agents_from_dir` in `load.py`.)
 
+A bad condenser skips just that definition. Its name still wins over lower-priority
+files in the same scan. If no factory is registered, looking it up in the scanning
+context reports the file and field. Listing the catalog does not register agents
+or change these diagnostics.
+
 ### Registration failures must be non-fatal
 
 If a parsed file-based or plugin definition cannot be registered (for example, its
@@ -135,7 +140,9 @@ Supported YAML frontmatter keys (see `AgentDefinition.load` in `schema.py`):
 - `permission_mode` (optional): `always_confirm`, `never_confirm`, or `confirm_risky`;
   omission inherits the parent confirmation policy
 - `condenser` (optional): omission uses the default summarizing condenser; `none` or
-  `false` disables condensation; a mapping configures a condenser
+  `false` disables condensation; a mapping without `kind` can override `max_size`,
+  `keep_first`, and `max_tokens` using the agent's LLM (`enabled: false` disables
+  it). A mapping with `kind` specifies a full condenser.
 
 **Unknown keys are preserved** in `AgentDefinition.metadata`.
 

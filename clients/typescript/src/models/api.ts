@@ -203,7 +203,7 @@ export interface SubAgentInfo {
   mcp_servers: Record<string, unknown> | null;
   profile_store_dir: string | null;
   hooks: HookConfig | null;
-  /** Context condenser spec (opaque discriminated union), or null for default. */
+  /** Full condenser spec, tuning options without a kind, or null for default. */
   condenser: unknown;
   metadata: Record<string, unknown>;
   level: SubAgentLevel | null;
