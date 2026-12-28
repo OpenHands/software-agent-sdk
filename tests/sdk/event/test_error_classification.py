@@ -109,6 +109,45 @@ def test_agent_error_event_preserves_explicit_classification() -> None:
     assert event.classification is explicit
 
 
+# A Cloudflare block page: HTTP 403 with an HTML body instead of provider JSON.
+CLOUDFLARE_BLOCK_PAGE = (
+    '<!DOCTYPE html>\n<html lang="en">\n<head>\n'
+    "<title>Attention Required! | Cloudflare</title>\n</head>\n<body>\n"
+    "<h1>Sorry, you have been blocked</h1>\n"
+    "<p>You are unable to access apinex.bond</p>\n"
+    "<p>Access denied</p>\n"
+    "<p>Unauthorized</p>\n"
+    "</body>\n</html>"
+)
+
+
+@pytest.mark.parametrize("code", ["PermissionDeniedError", "APIError", "OpenAIError"])
+def test_html_block_page_detail_is_transient_not_auth(code: str) -> None:
+    """#20948: gateway HTML is retried, and never sends users to key settings."""
+    event = ConversationErrorEvent(
+        source="environment", code=code, detail=CLOUDFLARE_BLOCK_PAGE
+    )
+
+    classification = event.model_dump(mode="json")["classification"]
+    assert classification["kind"] == "transient"
+    assert classification["retryable"] is True
+    assert classification["user_action"] == "retry"
+
+
+def test_genuine_auth_code_still_wins_over_html_detail() -> None:
+    """A real 401 keeps its auth classification, whatever the body looks like."""
+    event = ConversationErrorEvent(
+        source="environment",
+        code="LLMAuthenticationError",
+        detail=CLOUDFLARE_BLOCK_PAGE,
+    )
+
+    classification = event.model_dump(mode="json")["classification"]
+    assert classification["kind"] == "auth"
+    assert classification["retryable"] is False
+    assert classification["user_action"] == "settings"
+
+
 def test_exhausted_llm_timeout_points_to_settings_not_retry():
     """#6249: retrying a call that used the whole LLM timeout repeats it."""
     event = ConversationErrorEvent(

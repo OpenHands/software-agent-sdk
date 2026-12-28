@@ -15,12 +15,25 @@ from openhands.sdk.llm.exceptions import (
     LLMContentPolicyViolationError,
     LLMContextWindowExceedError,
     LLMMalformedConversationHistoryError,
+    LLMServiceUnavailableError,
     map_provider_exception,
 )
 
 
 MODEL = "test-model"
 PROVIDER = "test-provider"
+
+# A Cloudflare block page: HTTP 403 with an HTML body instead of provider JSON.
+CLOUDFLARE_BLOCK_PAGE = (
+    '<!DOCTYPE html>\n<html lang="en">\n<head>\n'
+    "<title>Attention Required! | Cloudflare</title>\n</head>\n<body>\n"
+    "<h1>Sorry, you have been blocked</h1>\n"
+    "<p>You are unable to access apinex.bond</p>\n"
+    "<p>Access denied</p>\n"
+    "</body>\n</html>"
+)
+
+GATEWAY_REQUEST = httpx.Request("POST", "http://127.0.0.1:31415/v1/chat/completions")
 
 
 def test_map_auth_error_from_bad_request():
@@ -52,6 +65,105 @@ def test_map_typed_permission_denied_error():
         request=httpx.Request("POST", "https://example.test"),
     )
     e = PermissionDeniedError("Region not allowed", PROVIDER, MODEL, response)
+    mapped = map_provider_exception(e)
+    assert isinstance(mapped, LLMAuthenticationError)
+
+
+def test_map_html_block_page_is_upstream_failure_not_auth():
+    """#20948: a Cloudflare 403 page must not become an API-key verdict."""
+    response = httpx.Response(
+        status_code=403,
+        headers={"content-type": "text/html; charset=UTF-8"},
+        text=CLOUDFLARE_BLOCK_PAGE,
+        request=GATEWAY_REQUEST,
+    )
+    e = PermissionDeniedError(CLOUDFLARE_BLOCK_PAGE, PROVIDER, MODEL, response)
+    mapped = map_provider_exception(e)
+
+    assert isinstance(mapped, LLMServiceUnavailableError)
+    assert not isinstance(mapped, LLMAuthenticationError)
+    # The upstream's own words are what the user needs to see.
+    assert "Cloudflare" in str(mapped)
+    assert "blocked" in str(mapped)
+
+
+def test_map_html_block_page_from_bad_request_is_upstream_failure():
+    # A flattened 400 whose HTML body contains auth-looking wording.
+    response = httpx.Response(
+        status_code=403,
+        headers={"content-type": "text/html"},
+        text=CLOUDFLARE_BLOCK_PAGE,
+        request=GATEWAY_REQUEST,
+    )
+    e = BadRequestError(
+        f"OpenAIException - {CLOUDFLARE_BLOCK_PAGE}",
+        PROVIDER,
+        MODEL,
+        response=response,
+    )
+    mapped = map_provider_exception(e)
+
+    assert isinstance(mapped, LLMServiceUnavailableError)
+    assert not isinstance(mapped, LLMAuthenticationError)
+
+
+def test_map_html_block_page_detail_is_truncated():
+    body = CLOUDFLARE_BLOCK_PAGE.replace("</body>", f"<p>{'x' * 5000}</p></body>")
+    e = PermissionDeniedError(
+        body,
+        PROVIDER,
+        MODEL,
+        httpx.Response(
+            status_code=403,
+            headers={"content-type": "text/html"},
+            text=body,
+            request=GATEWAY_REQUEST,
+        ),
+    )
+    mapped = map_provider_exception(e)
+
+    assert isinstance(mapped, LLMServiceUnavailableError)
+    assert len(str(mapped)) < 1200
+    assert str(mapped).endswith("(truncated)")
+    assert "Cloudflare" in str(mapped)
+
+
+def test_handle_error_reports_html_block_page_as_upstream_failure():
+    """The LLM error path maps the block page before the UI sees a code."""
+    error = PermissionDeniedError(
+        CLOUDFLARE_BLOCK_PAGE,
+        "openai",
+        "auto",
+        httpx.Response(
+            status_code=403,
+            headers={"content-type": "text/html"},
+            text=CLOUDFLARE_BLOCK_PAGE,
+            request=GATEWAY_REQUEST,
+        ),
+    )
+    llm = LLM(model="openai/auto", api_key="test-key", num_retries=0)
+
+    with pytest.raises(LLMServiceUnavailableError) as caught:
+        try:
+            raise error
+        except PermissionDeniedError as original:
+            llm._handle_error(original, lambda _llm: pytest.fail("No fallback"))
+
+    assert caught.value.__cause__ is error
+
+
+def test_map_html_body_with_401_is_still_an_auth_error():
+    e = AuthenticationError(
+        CLOUDFLARE_BLOCK_PAGE,
+        PROVIDER,
+        MODEL,
+        httpx.Response(
+            status_code=401,
+            headers={"content-type": "text/html"},
+            text=CLOUDFLARE_BLOCK_PAGE,
+            request=GATEWAY_REQUEST,
+        ),
+    )
     mapped = map_provider_exception(e)
     assert isinstance(mapped, LLMAuthenticationError)
 

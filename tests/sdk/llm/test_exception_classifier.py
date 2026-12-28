@@ -1,14 +1,18 @@
+import httpx
 import pytest
 from litellm.exceptions import (
     APIConnectionError,
+    AuthenticationError,
     BadRequestError,
     ContextWindowExceededError,
     InternalServerError,
+    PermissionDeniedError,
     RateLimitError,
 )
 
 from openhands.sdk.llm.exceptions import (
     is_context_window_exceeded,
+    is_html_error_body,
     is_prompt_cache_too_small,
     is_quota_exhaustion_error,
     looks_like_auth_error,
@@ -18,6 +22,25 @@ from openhands.sdk.llm.exceptions import (
 
 MODEL = "test-model"
 PROVIDER = "test-provider"
+
+# A Cloudflare block page: HTTP 403 with an HTML body instead of provider JSON.
+CLOUDFLARE_BLOCK_PAGE = (
+    '<!DOCTYPE html>\n<html lang="en">\n<head>\n'
+    "<title>Attention Required! | Cloudflare</title>\n</head>\n<body>\n"
+    "<h1>Sorry, you have been blocked</h1>\n"
+    "<p>You are unable to access apinex.bond</p>\n"
+    "<p>Access denied</p>\n"
+    "</body>\n</html>"
+)
+
+
+def _html_response(status_code: int = 403) -> httpx.Response:
+    return httpx.Response(
+        status_code=status_code,
+        headers={"content-type": "text/html; charset=UTF-8"},
+        text=CLOUDFLARE_BLOCK_PAGE,
+        request=httpx.Request("POST", "http://127.0.0.1:31415/v1/chat/completions"),
+    )
 
 
 def test_is_context_window_exceeded_direct_type():
@@ -164,6 +187,51 @@ def test_is_context_window_exceeded_negative():
 )
 def test_looks_like_auth_error(message: str, expected: bool):
     assert looks_like_auth_error(BadRequestError(message, MODEL, PROVIDER)) is expected
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(
+            PermissionDeniedError(
+                CLOUDFLARE_BLOCK_PAGE, PROVIDER, MODEL, _html_response(403)
+            ),
+            id="typed-403-permission-denied",
+        ),
+        pytest.param(
+            BadRequestError(
+                f"OpenAIException - {CLOUDFLARE_BLOCK_PAGE}",
+                MODEL,
+                PROVIDER,
+                response=_html_response(403),
+            ),
+            id="bad-request-with-html-body",
+        ),
+    ],
+)
+def test_html_block_page_is_not_an_auth_error(error: Exception):
+    """#20948: a gateway's HTML page says nothing about the API key."""
+    assert is_html_error_body(error) is True
+    assert looks_like_auth_error(error) is False
+
+
+def test_html_block_page_with_status_401_is_still_an_auth_error():
+    # A 401 is authoritative even when the body is not JSON.
+    error = AuthenticationError(
+        CLOUDFLARE_BLOCK_PAGE, PROVIDER, MODEL, _html_response(401)
+    )
+    assert looks_like_auth_error(error) is True
+
+
+def test_typed_permission_denied_with_json_body_is_still_an_auth_error():
+    response = httpx.Response(
+        status_code=403,
+        json={"error": {"message": "Region not allowed"}},
+        request=httpx.Request("POST", "https://example.test/v1/chat/completions"),
+    )
+    error = PermissionDeniedError("Region not allowed", PROVIDER, MODEL, response)
+    assert is_html_error_body(error) is False
+    assert looks_like_auth_error(error) is True
 
 
 def test_is_prompt_cache_too_small_positive():
