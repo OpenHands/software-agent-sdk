@@ -160,6 +160,35 @@ def test_get_combined_metrics_keeps_default_when_child_rollup_is_mixed(
     assert len(combined.costs) == 2
 
 
+@pytest.mark.parametrize(
+    "cost_models, usage_models, expected",
+    [
+        # The second call reported no tokens, or its model has no known price.
+        (["gpt-4o", "gpt-4o-mini"], ["gpt-4o"], "default"),
+        (["gpt-4o"], ["gpt-4o", "gpt-4o-mini"], "default"),
+        # Another model served every call.
+        (["gpt-4o-mini"], ["gpt-4o-mini"], "gpt-4o-mini"),
+    ],
+)
+def test_get_combined_metrics_names_the_models_that_served_an_entry(
+    conversation_stats, cost_models, usage_models, expected
+):
+    """After an LLM switch or a fallback, an entry named after its first LLM
+    holds calls to other models.
+    """
+    metrics = Metrics(model_name="gpt-4o")
+    for model in cost_models:
+        metrics.add_cost(0.05, model_name=model)
+    for model in usage_models:
+        metrics.add_token_usage(100, 50, 0, 0, 8000, "resp", model_name=model)
+    conversation_stats.usage_to_metrics["agent"] = metrics
+
+    combined = conversation_stats.get_combined_metrics()
+
+    assert combined.model_name == expected
+    assert combined.accumulated_token_usage.model == expected
+
+
 def test_get_combined_metrics_snapshot_preserves_model_attribution(
     conversation_stats,
 ):

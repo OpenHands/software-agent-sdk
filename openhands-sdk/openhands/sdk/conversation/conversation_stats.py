@@ -57,17 +57,20 @@ class ConversationStats(BaseModel):
 
     def get_combined_metrics(self) -> Metrics:
         total_metrics = Metrics()
+        models: set[str] = set()
         for metrics in self.usage_to_metrics.values():
             total_metrics.merge(metrics)
+            # model_name can be stale: an entry keeps it across LLM switches and
+            # fallbacks. The recorded calls name the models that served them.
+            called = {r.model for r in (*metrics.costs, *metrics.token_usages)}
+            models |= called or {metrics.model_name}
+        models.discard("")
         # merge() never populates model_name; attribute the aggregate when
         # the rolled-up usage is single-model, and keep "default" otherwise
         # so mixed usage (e.g. a condenser on another model) isn't misattributed.
         # A child's mixed rollup is already "default", so counting it as
         # non-model-bearing would let a parent attribute the child's usage
         # to the parent's model — treat it as unidentified instead.
-        models = {
-            m.model_name for m in self.usage_to_metrics.values() if m.model_name != ""
-        }
         if len(models) == 1:
             model_name = models.pop()
             if model_name != "default":
