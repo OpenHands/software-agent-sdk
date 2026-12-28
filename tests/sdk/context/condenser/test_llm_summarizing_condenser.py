@@ -17,10 +17,15 @@ from openhands.sdk.context.condenser.base import (
 from openhands.sdk.context.condenser.llm_summarizing_condenser import (
     LLMSummarizingCondenser,
     Reason,
+    default_condenser,
 )
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import Event, LLMConvertibleEvent
-from openhands.sdk.event.condenser import Condensation, CondensationRequest
+from openhands.sdk.event.condenser import (
+    Condensation,
+    CondensationRequest,
+    CondensationSummaryEvent,
+)
 from openhands.sdk.event.llm_convertible import MessageEvent, SystemPromptEvent
 from openhands.sdk.llm import (
     LLM,
@@ -1115,6 +1120,7 @@ async def test_token_condensation_resets_when_only_a_summary_can_be_forgotten(
     reset = await condense(View.from_events(history))
     assert isinstance(reset, Condensation)
     assert reset.summary_offset == 1
+    assert history[-2].id not in reset.forgotten_event_ids
     assert first_user_message.id in reset.forgotten_event_ids
     assert prompt.id not in reset.forgotten_event_ids
     history.append(reset)
@@ -1234,3 +1240,72 @@ def test_llm_summarizing_condenser_requires_llm() -> None:
     """LLMSummarizingCondenser raises ValidationError when llm is missing."""
     with pytest.raises(ValidationError):
         LLMSummarizingCondenser()  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("first", "latest", "answered"),
+    [(600, 10, False), (10, 600, False), (400, 400, False), (10, 600, True)],
+)
+async def test_token_pressure_preserves_unanswered_message(
+    mock_llm: LLM, asynchronous: bool, first: int, latest: int, answered: bool
+) -> None:
+    condenser = default_condenser(mock_llm)
+    cast(Any, mock_llm).set_mock_response_content("Summary")
+    agent_llm = MagicMock(spec=LLM)
+    agent_llm.effective_max_input_tokens = 1000
+    agent_llm.get_token_count.side_effect = lambda messages, **kw: sum(
+        len(c.text) for m in messages for c in m.content if isinstance(c, TextContent)
+    )
+    request = message_event("x" * latest)
+    history: list[Event] = [
+        _system_prompt_event("sys"),
+        message_event("a" * first),
+        *[message_event("b" * 100) for _ in range(6)],
+        request,
+    ]
+    if answered:
+        history.append(
+            MessageEvent(
+                source="agent",
+                llm_message=Message(role="assistant", content=[TextContent(text="OK")]),
+            )
+        )
+    view = View.from_events(history)
+    result = (
+        await condenser.acondense(view, agent_llm)
+        if asynchronous
+        else condenser.condense(view, agent_llm)
+    )
+    assert isinstance(result, Condensation)
+    assert result.summary_offset == condenser.keep_first
+    assert result.forgotten_event_ids
+    if answered:
+        assert request.id in result.forgotten_event_ids
+    else:
+        assert request.id not in result.forgotten_event_ids
+        assert View.from_events([*history, result]).events[-1] == request
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("with_summary", [False, True])
+async def test_hard_reset_cannot_forget_only_request(
+    mock_llm: LLM, asynchronous: bool, with_summary: bool
+) -> None:
+    condenser = default_condenser(mock_llm)
+    cast(Any, mock_llm).set_mock_response_content("Summary")
+    agent_llm = MagicMock(spec=LLM)
+    agent_llm.effective_max_input_tokens = 100
+    agent_llm.get_token_count.return_value = 200
+    history: list[Event] = [_system_prompt_event()]
+    if with_summary:
+        history.append(CondensationSummaryEvent(summary="Previous summary"))
+    history.append(message_event("x" * 800))
+    view = View.from_events(history)
+    with pytest.raises(NoCondensationAvailableException):
+        if asynchronous:
+            await condenser.acondense(view, agent_llm)
+        else:
+            condenser.condense(view, agent_llm)
+    cast(MagicMock, mock_llm).generate.assert_not_called()
+    cast(AsyncMock, mock_llm.agenerate).assert_not_called()
