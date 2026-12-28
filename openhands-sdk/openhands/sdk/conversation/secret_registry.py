@@ -180,13 +180,55 @@ class SecretRegistry(OpenHandsModel):
 
     secret_sources: dict[str, SecretSource] = Field(default_factory=dict)
     _exported_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    # In-memory masking history (exported + rotated values); not persisted across
+    # conversation save/resume.
+    _masked_values: set[str] = PrivateAttr(default_factory=set)
     _exported_values_lock: RLock = PrivateAttr(default_factory=RLock)
     _failed_lookups: dict[str, float] = PrivateAttr(default_factory=dict)
 
     def track_exported_values(self, values: Mapping[str, str]) -> None:
-        """Track values for output masking."""
+        """Track values for output masking, retaining prior rotated values."""
         with self._exported_values_lock:
-            self._exported_values.update({k: v for k, v in values.items() if v})
+            for k, v in values.items():
+                if not v:
+                    continue
+                prev = self._exported_values.get(k)
+                if prev:
+                    self._masked_values.add(prev)
+                self._exported_values[k] = v
+                self._masked_values.add(v)
+
+    def get_masked_values(self) -> frozenset[str]:
+        """Return all non-empty secret values currently tracked for output masking.
+
+        Includes exported and rotated values tracked in memory for this registry
+        instance; rotated history is not persisted across conversation save/resume.
+        """
+        with self._exported_values_lock:
+            values = {v for v in self._masked_values if v}
+            values.update(v for v in self._exported_values.values() if v)
+            return frozenset(values)
+
+    def track_masked_values(self, values: Collection[str]) -> None:
+        """Record historical secret values that must remain masked in output."""
+        with self._exported_values_lock:
+            self._masked_values.update(v for v in values if v)
+
+    def _record_resolved_value(
+        self, name: str, source: SecretSource, value: str
+    ) -> None:
+        """Cache ``value`` under ``name`` only if ``source`` is still current,
+        and always retain ``value`` in ``_masked_values``.
+        """
+        if not value:
+            return
+        with self._exported_values_lock:
+            if self.secret_sources.get(name) == source:
+                prev = self._exported_values.get(name)
+                if prev:
+                    self._masked_values.add(prev)
+                self._exported_values[name] = value
+            self._masked_values.add(value)
 
     def update_secrets(
         self,
@@ -199,7 +241,14 @@ class SecretRegistry(OpenHandsModel):
                     or callable functions that return string values
         """
         secret_sources = {name: _wrap_secret(value) for name, value in secrets.items()}
-        self.secret_sources.update(secret_sources)
+        with self._exported_values_lock:
+            for name, new_source in secret_sources.items():
+                if self.secret_sources.get(name) != new_source:
+                    prev = self._exported_values.pop(name, None)
+                    if prev:
+                        self._masked_values.add(prev)
+                    self._failed_lookups.pop(name, None)
+            self.secret_sources.update(secret_sources)
 
     def find_secrets_in_text(self, text: str) -> set[str]:
         """Find all secret keys mentioned in the given text.
@@ -235,11 +284,14 @@ class SecretRegistry(OpenHandsModel):
         env_vars = {}
         for key in found_secrets:
             try:
-                source = self.secret_sources[key]
+                with self._exported_values_lock:
+                    source = self.secret_sources.get(key)
+                if source is None:
+                    continue
                 value = source.get_value()
                 if value:
                     env_vars[key] = value
-                    self.track_exported_values({key: value})
+                    self._record_resolved_value(key, source, value)
             except Exception as e:
                 logger.error(f"Failed to retrieve secret for key '{key}': {e}")
                 continue
@@ -292,14 +344,24 @@ class SecretRegistry(OpenHandsModel):
         finds every value cached and does no lookup there.
         """
         now = time.monotonic()
-        for key in list(self.secret_sources):
-            if key in self._exported_values:
-                continue
-            failed_at = self._failed_lookups.get(key)
-            if failed_at is not None and now - failed_at < FAILED_LOOKUP_RETRY_SECONDS:
-                continue
-            if not self.get_secret_value(key):
-                self._failed_lookups[key] = now
+        with self._exported_values_lock:
+            pending = [
+                (key, source)
+                for key, source in self.secret_sources.items()
+                if key not in self._exported_values
+                and not (
+                    (failed_at := self._failed_lookups.get(key)) is not None
+                    and now - failed_at < FAILED_LOOKUP_RETRY_SECONDS
+                )
+            ]
+        for key, source in pending:
+            if not self._resolve_source_value(key, source):
+                with self._exported_values_lock:
+                    if (
+                        self.secret_sources.get(key) == source
+                        and key not in self._exported_values
+                    ):
+                        self._failed_lookups[key] = now
 
     def mask_secrets_in_output(self, text: str) -> str:
         """Mask secret values in the given text.
@@ -322,9 +384,7 @@ class SecretRegistry(OpenHandsModel):
 
         self.resolve_uncached_values()
 
-        with self._exported_values_lock:
-            exported_values = {v for v in self._exported_values.values() if v}
-        return _mask_occurrences(text, exported_values)
+        return _mask_occurrences(text, self.get_masked_values())
 
     def compile_stream_mask(self) -> StreamOutputMask:
         """Return a streaming masker over the values resolved *so far*.
@@ -334,8 +394,7 @@ class SecretRegistry(OpenHandsModel):
         I/O, and on the sync agent path that runs under the state lock. Masks
         less in exchange: use it for progress, not for the durable record.
         """
-        with self._exported_values_lock:
-            values = {value for value in self._exported_values.values() if value}
+        values = self.get_masked_values()
         if not values:
             return StreamOutputMask(None, 0)
         # Longest first so an overlapping shorter value cannot mask half of a
@@ -398,13 +457,20 @@ class SecretRegistry(OpenHandsModel):
             Returns None for both missing secrets and retrieval failures.
             Retrieval errors (network, auth, etc.) are logged as warnings.
         """
-        source = self.secret_sources.get(name)
+        with self._exported_values_lock:
+            source = self.secret_sources.get(name)
         if source is None:
             return None
+        return self._resolve_source_value(name, source)
+
+    def _resolve_source_value(self, name: str, source: SecretSource) -> str | None:
+        """Resolve ``source`` for ``name``, recording its value only if ``source``
+        is still current while always retaining it in ``_masked_values``.
+        """
         try:
             value = source.get_value()
             if value:
-                self.track_exported_values({name: value})
+                self._record_resolved_value(name, source, value)
             return value
         except (OSError, TimeoutError) as e:
             # Network/IO errors - likely transient, log and return None
