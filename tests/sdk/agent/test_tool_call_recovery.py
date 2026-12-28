@@ -216,18 +216,33 @@ def test_control_chars_in_string_values_still_sanitized():
 # ── Fix 2: Corrective feedback on empty response ────────────────────────
 
 
-def test_reasoning_only_response_injects_nudge():
-    """When LLM returns reasoning but no tool call / content, inject nudge."""
-    agent = _make_agent(with_tool=False)
+def test_reasoning_only_response_is_retried_not_nudged():
+    """Reasoning-only provider responses are retried inside the LLM boundary,
+    not surfaced as empty agent turns with corrective nudges."""
+    llm = LLM(
+        model="test-model",
+        usage_id="test-llm",
+        api_key=SecretStr("test-key"),
+        base_url="http://test",
+        num_retries=2,
+        retry_min_wait=0,
+        retry_max_wait=0,
+        temperature=0.0,
+    )
+    agent = Agent(llm=llm, tools=[])
     conv = Conversation(agent=agent)
 
-    resp = _model_response(
+    reasoning_resp = _model_response(
         content="",
         reasoning_content="Let me think about this...",
     )
+    good_resp = _model_response(content="Working on it.")
 
     events: list[object] = []
-    with patch("openhands.sdk.llm.llm.litellm_completion", return_value=resp):
+    with patch(
+        "openhands.sdk.llm.llm.litellm_completion",
+        side_effect=[reasoning_resp, good_resp],
+    ):
         conv.send_message(
             Message(
                 role="user",
@@ -236,18 +251,18 @@ def test_reasoning_only_response_injects_nudge():
         )
         agent.step(conv, on_event=events.append)
 
-    agent_msgs = [
-        e for e in events if isinstance(e, MessageEvent) and e.source == "agent"
-    ]
     corrective_nudges = [
         e for e in events if isinstance(e, MessageEvent) and e.source == "environment"
     ]
+    assert len(corrective_nudges) == 0
+
+    agent_msgs = [
+        e for e in events if isinstance(e, MessageEvent) and e.source == "agent"
+    ]
     assert len(agent_msgs) == 1
-    assert len(corrective_nudges) == 1
-    assert corrective_nudges[0].llm_message.role == "user"
-    nudge_text = corrective_nudges[0].llm_message.content[0]
-    assert isinstance(nudge_text, TextContent)
-    assert "function call" in nudge_text.text
+    content = agent_msgs[0].llm_message.content[0]
+    assert isinstance(content, TextContent)
+    assert content.text == "Working on it."
 
 
 def test_content_response_does_not_inject_nudge():
