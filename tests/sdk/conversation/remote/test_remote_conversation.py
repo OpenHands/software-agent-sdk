@@ -2828,3 +2828,30 @@ class TestRemoteConversation:
             missed_2.id,
             after.id,
         ]
+
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_create_passes_title_options_to_server(self, mock_ws_client):
+        """Title-generation options are forwarded when creating a remote conversation."""
+        mock_client = self.setup_mock_client()
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(
+            agent=self.agent,
+            workspace=self.workspace,
+            autotitle=False,
+            title_llm_profile="cheap-title-model",
+            visualizer=None,
+        )
+
+        create_call = next(
+            call
+            for call in mock_client.request.call_args_list
+            if call.args[0] == "POST" and call.args[1] == "/api/conversations"
+        )
+        payload = create_call.kwargs["json"]
+        assert payload["autotitle"] is False
+        assert payload["title_llm_profile"] == "cheap-title-model"
+        conversation.close()

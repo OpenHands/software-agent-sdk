@@ -850,6 +850,8 @@ class RemoteConversation(BaseConversation):
         observability_tags: list[str] | None = None,
         observability_span_name: str = "conversation",
         observability_parent_span_context: str | None = None,
+        autotitle: bool = True,
+        title_llm_profile: str | None = None,
         token_callbacks: list[ConversationTokenCallbackType] | None = None,
         **_: object,
     ) -> None:
@@ -992,6 +994,8 @@ class RemoteConversation(BaseConversation):
                 "observability_span_name": observability_span_name,
                 "observability_parent_span_context": observability_parent_span_context,
                 "user_id": user_id,
+                "autotitle": autotitle,
+                "title_llm_profile": title_llm_profile,
             }
             if user_id:
                 payload["user_id"] = user_id
