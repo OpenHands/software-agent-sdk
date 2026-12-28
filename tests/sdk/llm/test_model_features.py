@@ -162,6 +162,7 @@ def test_extended_thinking_support(model, expected_extended_thinking):
         ("openrouter/anthropic/claude-sonnet-4.6", "manual", True),
         ("openrouter/anthropic/claude-haiku-4.5", "manual", True),
         ("openrouter/anthropic/claude-sonnet-5.5", "adaptive", True),
+        ("openrouter/anthropic/claude-sonnet-5.6", "adaptive", True),
         ("openrouter/anthropic/claude-haiku-5.5", "none", True),
     ],
 )
@@ -200,6 +201,8 @@ def test_openrouter_dotted_claude_versions(model, thinking_mode, prompt_cache):
         ("claude-opus-5-5", True),
         ("anthropic/claude-opus-5-5", True),
         ("litellm_proxy/anthropic/claude-opus-5-5", True),
+        ("claude-opus-5-6", True),
+        ("litellm_proxy/anthropic/claude-opus-5-6", True),
         # Claude Opus 5 supports prompt caching across raw, direct-provider,
         # and proxy-prefixed forms.
         ("claude-opus-5", True),
@@ -215,6 +218,8 @@ def test_openrouter_dotted_claude_versions(model, thinking_mode, prompt_cache):
         ("claude-sonnet-5-5", True),
         ("anthropic/claude-sonnet-5-5", True),
         ("litellm_proxy/anthropic/claude-sonnet-5-5", True),
+        ("claude-sonnet-5-6", True),
+        ("litellm_proxy/anthropic/claude-sonnet-5-6", True),
         # User-facing model names (no provider prefix)
         ("anthropic.claude-3-5-sonnet-20241022", True),
         ("anthropic.claude-3-haiku-20240307", True),
@@ -359,8 +364,8 @@ def test_metadata_drives_adaptive_thinking_and_sampling():
     assert features.supports_prompt_cache is True
 
 
-def test_claude_sonnet_5_5_uses_adaptive_thinking():
-    """Claude Sonnet 5.5 runs adaptive thinking by default and must not be
+def test_claude_sonnet_5_5_and_later_use_adaptive_thinking():
+    """Claude Sonnet 5.5 and later run adaptive thinking by default and must not be
     forced onto the manual extended-thinking path used by Sonnet 4.5/4.6."""
     for model in (
         "claude-sonnet-5-5",
@@ -368,6 +373,9 @@ def test_claude_sonnet_5_5_uses_adaptive_thinking():
         "claude-sonnet-5-5-20250929",
         "vertex_ai/claude-sonnet-5-5",
         "bedrock/anthropic.claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+        "openhands/claude-sonnet-5-6",
+        "bedrock/us.anthropic.claude-sonnet-5-6",
     ):
         features = get_features(model)
         assert features.thinking_mode == "adaptive", model

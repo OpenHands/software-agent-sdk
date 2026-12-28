@@ -228,10 +228,14 @@ _MODEL_CAPABILITIES: tuple[tuple[str, dict[str, bool | str]], ...] = (
     ("claude-haiku-4-5*", {"thinking_mode": "manual", "supports_prompt_cache": True}),
     ("claude-haiku-5-5*", {"supports_prompt_cache": True}),
     ("claude-opus-5*", {"supports_prompt_cache": True}),
-    # Claude Sonnet 5.5 runs adaptive thinking by default; treat it as adaptive
+    # Claude Sonnet 5.5+ runs adaptive thinking by default; treat it as adaptive
     # so the SDK does not force the manual extended-thinking path on it.
     (
         "claude-sonnet-5-5*",
+        {"thinking_mode": "adaptive", "supports_prompt_cache": True},
+    ),
+    (
+        "claude-sonnet-5-6*",
         {"thinking_mode": "adaptive", "supports_prompt_cache": True},
     ),
     ("claude-sonnet-5*", {"supports_prompt_cache": True}),
