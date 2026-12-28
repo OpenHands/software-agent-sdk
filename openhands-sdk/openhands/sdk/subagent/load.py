@@ -39,11 +39,45 @@ from pathlib import Path
 from typing import Final
 
 from openhands.sdk.logger import get_logger
-from openhands.sdk.subagent.schema import AgentDefinition
+from openhands.sdk.subagent.schema import AgentDefinition, AgentDefinitionError
 from openhands.sdk.utils.path import get_user_persistence_dir, resolves_within
 
 
 logger = get_logger(__name__)
+
+
+# Load failures keyed by agent name, so a lookup can raise the real cause instead
+# of only "Unknown agent '<name>'".
+_definition_errors: dict[str, AgentDefinitionError] = {}
+
+
+def record_definition_errors(errors: list[AgentDefinitionError]) -> None:
+    """Record the load failures of one scan, in scan (priority) order.
+
+    The scan order is the registration precedence, so the earliest error for a
+    name is the file that would have won. It is written last, and replaces what
+    an earlier scan recorded for that name.
+    """
+    for error in reversed(errors):
+        if error.name:
+            _definition_errors[error.name] = error
+
+
+def get_definition_error(name: str) -> AgentDefinitionError | None:
+    error = _definition_errors.get(name)
+    if error is None:
+        return None
+    # A diagnostic must not outlive its file: if the definition was deleted (or
+    # renamed) since the scan, fall back to "Unknown agent".
+    if error.source and not Path(error.source).exists():
+        _definition_errors.pop(name, None)
+        return None
+    return error
+
+
+def clear_definition_errors() -> None:
+    """Forget recorded load failures (tests)."""
+    _definition_errors.clear()
 
 
 # Directories to scan for agent definitions, in priority order.
@@ -56,7 +90,9 @@ _FILE_BASED_AGENTS_DIR: Final[list[str]] = [
 _SKIP_FILES: Final[set[str]] = {"README.md", "readme.md"}
 
 
-def load_project_agents(project_dir: str | Path) -> list[AgentDefinition]:
+def load_project_agents(
+    project_dir: str | Path, *, errors: list[AgentDefinitionError] | None = None
+) -> list[AgentDefinition]:
     """Load agent definitions from project-level directories.
 
     Searches for
@@ -69,16 +105,22 @@ def load_project_agents(project_dir: str | Path) -> list[AgentDefinition]:
 
     Args:
         project_dir: project directory
+        errors: Collects ``AgentDefinitionError`` for invalid definitions
+            (see ``load_agents_from_dir``).
 
     Returns:
         A list of ``AgentDefinition`` objects, or an empty list if no
         directories exist.
     """
     project_dir = Path(project_dir)
-    return _load_agents_from_dirs([project_dir / d for d in _FILE_BASED_AGENTS_DIR])
+    return _load_agents_from_dirs(
+        [project_dir / d for d in _FILE_BASED_AGENTS_DIR], errors=errors
+    )
 
 
-def load_user_agents() -> list[AgentDefinition]:
+def load_user_agents(
+    *, errors: list[AgentDefinitionError] | None = None
+) -> list[AgentDefinition]:
     """Load agent definitions from user-level directories.
 
     Searches for
@@ -86,13 +128,15 @@ def load_user_agents() -> list[AgentDefinition]:
         - ~/.openhands/agents (in that order).
     Note that `.agents/agents` definitions take precedence for duplicate names.
 
-    Same file-level rules as `load_project_agents`.
+    Same file-level rules and ``errors`` as `load_project_agents`.
 
     Returns:
         A list of ``AgentDefinition`` objects, or an empty list if no
         directories exist.
     """
-    return _load_agents_from_dirs([_user_agents_dir(d) for d in _FILE_BASED_AGENTS_DIR])
+    return _load_agents_from_dirs(
+        [_user_agents_dir(d) for d in _FILE_BASED_AGENTS_DIR], errors=errors
+    )
 
 
 def _user_agents_dir(relative: str) -> Path:
@@ -107,23 +151,31 @@ def _user_agents_dir(relative: str) -> Path:
     return Path.home() / relative
 
 
-def _load_agents_from_dirs(dirs: list[Path]) -> list[AgentDefinition]:
+def _load_agents_from_dirs(
+    dirs: list[Path], *, errors: list[AgentDefinitionError] | None = None
+) -> list[AgentDefinition]:
     """Load agents from multiple directories with first-wins deduplication.
 
-    Directories are scanned in order; if the same agent name appears in a
-    later directory it is silently skipped.
+    Directories are scanned in order. If the same agent name appears again in
+    a later directory it is silently skipped -- including when the earlier,
+    higher-priority directory's file for that name was invalid, so a lower-
+    priority directory's valid file never shadows a higher-priority error.
     """
-    seen_names: set[str] = set()
+    decided_names: set[str] = set()
     result: list[AgentDefinition] = []
     for agents_dir in dirs:
-        for agent_def in load_agents_from_dir(agents_dir):
-            if agent_def.name not in seen_names:
-                seen_names.add(agent_def.name)
+        dir_errors: list[AgentDefinitionError] = []
+        for agent_def in load_agents_from_dir(agents_dir, errors=dir_errors):
+            if agent_def.name not in decided_names:
+                decided_names.add(agent_def.name)
                 result.append(agent_def)
             else:
                 logger.debug(
                     f"Skipping duplicate agent '{agent_def.name}' from {agents_dir}"
                 )
+        decided_names.update(e.name for e in dir_errors if e.name)
+        if errors is not None:
+            errors.extend(dir_errors)
     return result
 
 
@@ -136,10 +188,10 @@ def discover_agents(
     """Discover project/user file-based agents without registering them.
 
     Non-mutating counterpart to ``register_file_agents``: returns the discovered
-    definitions with ``level``/``source`` set, leaving the global registry
-    untouched (registry mutation stays conversation-scoped). Built-ins live in
-    ``openhands-tools`` (not an SDK dependency), so callers wanting them add
-    ``discover_builtin_agents`` separately.
+    definitions with ``level``/``source`` set, leaving the global registry and
+    recorded load errors untouched (mutation stays conversation-scoped).
+    Built-ins live in ``openhands-tools`` (not an SDK dependency), so callers
+    wanting them add ``discover_builtin_agents`` separately.
 
     Precedence matches ``register_file_agents``: project wins over user.
 
@@ -173,7 +225,10 @@ def discover_agents(
 
 
 def load_agents_from_dir(
-    agents_dir: Path, root: Path | None = None
+    agents_dir: Path,
+    root: Path | None = None,
+    *,
+    errors: list[AgentDefinitionError] | None = None,
 ) -> list[AgentDefinition]:
     """Scans a directory for Markdown-based agent definitions.
 
@@ -185,6 +240,10 @@ def load_agents_from_dir(
         agents_dir: The filesystem path to the directory containing agent files.
         root: If given, files that resolve outside this directory (e.g. through
             a symlink) are skipped. Plugins pass their root here.
+        errors: If given, invalid ``condenser:`` mappings are appended here so
+            the caller can pass them to ``record_definition_errors`` and a later
+            ``get_agent_factory`` lookup raises the cause. Only registration does
+            this; read-only callers such as ``discover_agents`` leave it unset.
 
     Returns:
         A list of successfully instantiated AgentDefinition objects.
@@ -192,8 +251,9 @@ def load_agents_from_dir(
         no valid agents.
 
     Note:
-        Failures to load individual files are logged as warnings with stack traces
-        but do not halt the overall loading process.
+        Failures to load individual files do not halt loading. Most are logged as
+        warnings; invalid ``condenser:`` mappings are logged as errors and, if
+        ``errors`` is given, collected for a later lookup.
     """
     if not agents_dir.is_dir():
         return []
@@ -214,6 +274,10 @@ def load_agents_from_dir(
             agent_def = AgentDefinition.load(md_file)
             definitions.append(agent_def)
             logger.debug(f"Loaded agent definition '{agent_def.name}' from {md_file}")
+        except AgentDefinitionError as e:
+            if errors is not None:
+                errors.append(e)
+            logger.error(f"Invalid agent definition in {md_file}: {e}")
         except Exception:
             logger.warning(
                 f"Failed to load agent definition from {md_file}", exc_info=True
