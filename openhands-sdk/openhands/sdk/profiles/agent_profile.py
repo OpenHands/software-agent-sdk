@@ -155,6 +155,13 @@ class AgentProfileBase(BaseModel):
         ge=0,
         description="Monotonic revision counter, bumped on each saved edit.",
     )
+    load_memory: bool | None = Field(
+        default=None,
+        description=(
+            "Whether to inject persistent memory for conversations launched "
+            "from this profile. null inherits the server preference."
+        ),
+    )
     # null = all of the user's MCP servers; [] = none; a non-null list filters
     # to the named keys. null and [] are deliberately distinct. MCP servers are
     # user-configured and persisted, so this reference is safe: every name that

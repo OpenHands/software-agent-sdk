@@ -96,6 +96,7 @@ def finalize(
         except (TypeError, ValueError) as exc:
             raise AgentLaunchError(str(exc)) from exc
         profile = source.profile
+        load_memory = source.effective_load_memory(load_memory)
     else:
         agent = source
         profile = None

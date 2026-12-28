@@ -45,6 +45,8 @@ export interface ProfileToolSpec {
 
 interface AgentProfileBase {
   schema_version?: number;
+  /** null or absent inherits the global persistent memory preference. */
+  load_memory?: boolean | null;
   /** Stable UUID handle — never changes on rename. */
   id: string;
   /** Human-facing, renameable key. */
