@@ -51,6 +51,90 @@ def test_create_modify_delete(tmp_ws: Path):
     assert not fp.exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX symlinks")
+def test_delete_symlink_removes_link_not_target(tmp_ws: Path):
+    target = tmp_ws / "AGENTS.md"
+    target.write_text("keep me\n")
+    link = tmp_ws / "CLAUDE.md"
+    link.symlink_to("AGENTS.md")
+    patch = "*** Begin Patch\n*** Delete File: CLAUDE.md\n*** End Patch"
+
+    obs = run_exec(tmp_ws, patch)
+
+    assert not obs.is_error, obs.text
+    assert target.is_file(), "Delete File removed the symlink target"
+    assert target.read_text() == "keep me\n"
+    assert not link.is_symlink()
+    assert not link.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX symlinks")
+def test_replace_deleted_symlink_with_moved_file(tmp_ws: Path):
+    target = tmp_ws / "AGENTS.md"
+    target.write_text("keep me\n")
+    (tmp_ws / "CLAUDE.md").symlink_to("AGENTS.md")
+    (tmp_ws / "source.txt").write_text("before\n")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Delete File: CLAUDE.md\n"
+        "*** Update File: source.txt\n"
+        "*** Move to: CLAUDE.md\n"
+        "@@\n-before\n+after\n"
+        "*** End Patch"
+    )
+
+    obs = run_exec(tmp_ws, patch)
+
+    assert not obs.is_error, obs.text
+    assert target.read_text() == "keep me\n"
+    assert not (tmp_ws / "CLAUDE.md").is_symlink()
+    assert (tmp_ws / "CLAUDE.md").read_text() == "after\n"
+    assert not (tmp_ws / "source.txt").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX symlinks")
+def test_delete_symlink_to_outside_workspace_is_rejected(tmp_path: Path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep me\n")
+    link = workspace / "link.txt"
+    link.symlink_to(outside)
+    patch = (
+        "*** Begin Patch\n"
+        "*** Add File: earlier.txt\n"
+        "+queued\n"
+        "*** Delete File: link.txt\n"
+        "*** End Patch"
+    )
+
+    obs = run_exec(workspace, patch)
+
+    assert obs.is_error
+    assert "Absolute or escaping paths" in obs.text
+    assert link.readlink() == outside
+    assert outside.read_text() == "keep me\n"
+    assert not (workspace / "earlier.txt").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX symlinks")
+@pytest.mark.parametrize("path", ["linkdir/file.txt", "linkdir/sub/../file.txt"])
+def test_delete_file_through_symlinked_parent(tmp_ws: Path, path: str):
+    realdir = tmp_ws / "realdir"
+    (realdir / "sub").mkdir(parents=True)
+    target = realdir / "file.txt"
+    target.write_text("delete me\n")
+    linkdir = tmp_ws / "linkdir"
+    linkdir.symlink_to("realdir", target_is_directory=True)
+    patch = f"*** Begin Patch\n*** Delete File: {path}\n*** End Patch"
+
+    obs = run_exec(tmp_ws, patch)
+
+    assert not obs.is_error, obs.text
+    assert not target.exists()
+    assert linkdir.is_symlink()
+
+
 def test_reject_absolute_path(tmp_ws: Path):
     # refuse escape/absolute paths
     patch = (
