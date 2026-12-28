@@ -62,6 +62,10 @@ class MessageEvent(LLMConvertibleEvent):
     )
 
     @property
+    def llm_attempt_id(self) -> EventID | None:
+        return self.llm_message.attempt_id if self.source == "agent" else None
+
+    @property
     def reasoning_content(self) -> str:
         return self.llm_message.reasoning_content or ""
 

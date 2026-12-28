@@ -17,6 +17,9 @@ Usage: condense.py MODE
             leaves the run alone; an explicit request resets hard.
   empty-summary  size pressure while the summary LLM answers with no text
             (""), then with only whitespace (" ").
+  summary-input  what the summary LLM is sent for forgotten actions (their
+            arguments) and for a previous summary longer than an event
+            preview.
   reasons   condensation reasons and their combination, on a View taken from
             a real conversation (the API a custom condenser author uses).
   pipeline  PipelineCondenser and NoOpCondenser inside conversations.
@@ -385,6 +388,40 @@ elif mode == "empty-summary":
             "summaries": [c.summary for c in conds],
         }
         conversation.close()
+
+elif mode == "summary-input":
+    # Every action has an empty thought and a marker only in its arguments
+    # (the command's output does not repeat it); the first summary is longer
+    # than an event preview and ends with a marker of its own.
+    head, tail = "SUMMARY-1-HEAD ", " SUMMARY-1-TAIL"
+    first_summary = head + "read files a, b and c; " * 60 + tail
+    condenser = summarizer([first_summary, "SUMMARY-2.", "SUMMARY-3."])
+    script = echo_steps(9, "true ARG-MARKER-{i}") + [{"finish": "done"}]
+    conversation = conversation_for(script, condenser)
+    out["error"] = run(conversation)
+    summary_calls = calls("condenser")
+    inputs = [text(c["messages"][-1]) for c in summary_calls]
+    conds = condensations(conversation)
+    forgotten_actions = [
+        e
+        for e in conversation.state.events
+        if isinstance(e, ActionEvent) and conds and e.id in conds[0].forgotten_event_ids
+    ]
+    out["status"] = conversation.state.execution_status.value
+    out["summary_calls"] = len(summary_calls)
+    out["first_summary_chars"] = len(first_summary)
+    out["first_forgotten_actions"] = len(forgotten_actions)
+    # Arguments of each action the first summary forgot, found in its input.
+    markers = [
+        a.action.command.split()[-1] for a in forgotten_actions if a.action is not None
+    ]
+    out["first_input_args_missing"] = [
+        m for m in markers if m not in (inputs[0] if inputs else "")
+    ]
+    out["second_input_has_summary_head"] = len(inputs) > 1 and head.strip() in inputs[1]
+    out["second_input_has_summary_tail"] = len(inputs) > 1 and tail.strip() in inputs[1]
+    out["first_input_excerpt"] = inputs[0][:600] if inputs else None
+    conversation.close()
 
 elif mode == "reasons":
     script = echo_steps(12) + [{"finish": "done"}]

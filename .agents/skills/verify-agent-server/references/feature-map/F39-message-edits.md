@@ -34,7 +34,7 @@ Routes: none of its own (the flag's routes are F18's).
 - `F39.tool`: a real model that asked the user a question, then got the answer, edits the question: one agent `MessageEditEvent` targets its earlier message, its `text` strikes the question with `~~` and carries an `[Edit:` note, and the stored message is unchanged.
 - `F39.agent-sees`: with an `llm-stub` recorder, the requests after an edit carry the message as first written plus the `edit_message` call and its `Edited.` result, and nothing else for the edit.
 - `F39.miss`: an `old_str` the agent never wrote answers an error observation (`old_str is not in any of your messages`) and records no `MessageEditEvent`.
-- `F39.reaction-quotes-edit`: with `conversation_reactions` also on, a user's reaction on the edited message keeps the edited text in `target_text_ending`.
+- `F39.reaction-quotes-edit`: a user's reaction on the edited message keeps the edited text in `target_text_ending`.
 
 ## How to get to it (agent POV)
 
@@ -59,7 +59,7 @@ Preconditions:
 - **The feature flag (`F39.flag-gates`).**
   ```sh
   control-agent-server api GET /api/settings/experimental \
-    --check 3.key eq message_edits --check 3.enabled eq false --save F39.flag-gates/list
+    --check 1.key eq message_edits --check 1.enabled eq false --save F39.flag-gates/list
   OFF=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
   control-agent-server api PATCH /api/settings/experimental/message_edits --json '{"enabled": true}' \
     --expect 200 --check enabled eq true
@@ -130,13 +130,12 @@ Preconditions:
 - **A reaction quotes the edited text (`F39.reaction-quotes-edit`).**
   Requires: `F39.agent-sees`
   ```sh
-  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' --expect 200
   ASK=$(control-agent-server api GET "/api/conversations/$SC/events/search" --query kind=MessageEditEvent --field items.0.target_event_id)
   control-agent-server api POST "/api/conversations/$SC/reactions" --json "{\"emoji\": \"+1\", \"target_event_id\": \"$ASK\"}" \
     --expect 200 --check target_text_ending eq 'QA_F39_ASK ~~Should I use port 8080?~~ [Edit: Using 8080.]' \
     --save F39.reaction-quotes-edit/reaction
   ```
-  The reactions route follows its own flag; the edit decides the text.
+  The reactions route needs no switch; the edit decides the text.
 
 ## Gotchas
 

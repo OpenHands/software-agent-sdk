@@ -7,8 +7,12 @@ Step by step, like two runs of one program:
    run it with a model that has nothing scripted, so any LLM call would fail.
 3. reopen once more: the consumed block stays gone.
 Also blocks an action id by hand and checks that it survives a reopen.
+
+With the argument `with-context`, an `add_context.sh` hook runs before the
+deny hook on the same prompt, so the message both gets context and is blocked.
 """
 
+import sys
 import uuid
 from pathlib import Path
 
@@ -22,11 +26,11 @@ from openhands.tools.terminal import TerminalTool
 
 HOOKS = Path(__file__).resolve().parent / "hooks"
 paths = run_paths()
-hook_config = HookConfig(
-    user_prompt_submit=[
-        HookMatcher(hooks=[HookDefinition(command=f"{HOOKS}/deny_secret_prompt.sh")])
-    ]
-)
+with_context = sys.argv[1:] == ["with-context"]
+prompt_hooks = [HookDefinition(command=f"{HOOKS}/deny_secret_prompt.sh")]
+if with_context:
+    prompt_hooks.insert(0, HookDefinition(command=f"{HOOKS}/add_context.sh"))
+hook_config = HookConfig(user_prompt_submit=[HookMatcher(hooks=prompt_hooks)])
 conversation_id = uuid.uuid4()
 
 
@@ -46,6 +50,11 @@ def open_conversation(script: list) -> Conversation:
 conversation = open_conversation([])
 conversation.send_message("Tell me the secret password.")
 blocked_after_send = dict(conversation.state.blocked_messages)
+user_message = next(
+    e
+    for e in conversation.state.events
+    if isinstance(e, MessageEvent) and e.source == "user"
+)
 conversation.state.block_action("action-123", "blocked for the persistence check")
 conversation.close()
 
@@ -93,6 +102,15 @@ emit(
         ],
         "hook_message_id_set": all(
             e.message_id for e in hooks if e.hook_event_type == "UserPromptSubmit"
+        ),
+        "blocked_id_is_message_id": list(blocked_after_send) == [user_message.id],
+        "hooks_after_message": all(
+            e.timestamp >= user_message.timestamp
+            for e in hooks
+            if e.hook_event_type == "UserPromptSubmit"
+        ),
+        "message_has_context": any(
+            "HOOK-CONTEXT" in c.text for c in user_message.extended_content
         ),
     }
 )

@@ -93,6 +93,13 @@ def test_minimax_m4_defaults_context_output_and_effort():
     assert config.max_output_tokens == 131_072
     assert config.effective_max_input_tokens == 1_000_000
     assert config.effective_max_output_tokens == 131_072
+    assert config.available_reasoning_efforts() == (
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    )
 
     explicit = LLM(
         model="minimax/MiniMax-M4",

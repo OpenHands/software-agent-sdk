@@ -68,11 +68,10 @@ def server(tmp_path, monkeypatch) -> Iterator[TestClient]:
             )
         )
     )
-    ServerStores.from_config(Config()).llm_profiles.save(
+    ServerStores.from_config(config).llm_profiles.save(
         "default",
         LLM(model="parity-model", api_key=SecretStr("sk-parity")),
         include_secrets=True,
-        cipher=config.cipher,
     )
     with (
         patch("openhands.agent_server.launch.discover_profile_skills", lambda: CATALOG),

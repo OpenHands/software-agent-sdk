@@ -25,6 +25,11 @@ Steps (one per request):
   {"delay": 2.0, ...}                               wait before answering
   {"stall": 2.0, ...}                               (stream) pause after two events
   {"thinking": "...", "redacted": "..."}           Anthropic thinking blocks
+  {"reasoning_details": [{...}, ...]}               chat: OpenRouter-style
+                                                    `reasoning_details` on the
+                                                    message (stream: one delta
+                                                    per block, beside its
+                                                    `reasoning` text)
   {"usage": {"prompt_tokens": 10, "completion_tokens": 5, "cached": 0}}
   {"encrypted": "..."}                              Responses: encrypted reasoning
   {"incomplete": true}                              Responses stream: no completed event
@@ -248,6 +253,8 @@ class FakeProvider:
         message: dict[str, Any] = {"role": "assistant", "content": step.get("text", "")}
         if step.get("reasoning"):
             message["reasoning_content"] = step["reasoning"]
+        if step.get("reasoning_details"):
+            message["reasoning_details"] = step["reasoning_details"]
         if calls:
             message["tool_calls"] = [
                 {
@@ -294,6 +301,13 @@ class FakeProvider:
         reasoning = step.get("reasoning", "")
         for i in range(0, len(reasoning), 4):
             out.append((None, chunk({"reasoning_content": reasoning[i : i + 4]})))
+        for k, detail in enumerate(step.get("reasoning_details", [])):
+            # OpenRouter sends each detail beside its `reasoning` text.
+            delta = {
+                "reasoning": detail.get("text", ""),
+                "reasoning_details": [{"index": k, **detail}],
+            }
+            out.append((None, chunk(delta)))
         text = step.get("text", "")
         for i in range(0, len(text), 4):
             out.append((None, chunk({"content": text[i : i + 4]})))

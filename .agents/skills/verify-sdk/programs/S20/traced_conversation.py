@@ -190,9 +190,12 @@ result["status"] = str(conversation.state.execution_status.value)
 if mode == "model":
     result["title"] = conversation.generate_title(llm=fake.llm(usage_id="title"))
     result["answer"] = conversation.ask_agent("What did you run?")
-    result["metrics_cost"] = (
-        conversation.state.stats.get_combined_metrics().accumulated_cost
-    )
+    combined = conversation.state.stats.get_combined_metrics()
+    result["metrics_cost"] = combined.accumulated_cost
+    result["metrics_cost_by_currency"] = {
+        k: round(v, 6) for k, v in combined.cost_by_currency.items()
+    }
+    result["metrics_currency"] = combined.currency
 conversation.close()
 
 if mode != "off":

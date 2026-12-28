@@ -541,6 +541,11 @@
           "client/http-client.d.ts::function:isHttpError/parameter:value::unknown",
           "unknown",
           "unknown"
+        ],
+        [
+          "client/http-client.d.ts::function:isRunNotStartedError/parameter:value::unknown",
+          "unknown",
+          "unknown"
         ]
       ]
     },

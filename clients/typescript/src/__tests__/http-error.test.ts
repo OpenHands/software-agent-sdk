@@ -246,7 +246,13 @@ describe('isHttpError', () => {
     const brand = Symbol.for('@openhands/typescript-client/HttpError');
 
     expect(Object.prototype.propertyIsEnumerable.call(error, brand)).toBe(false);
-    expect(Object.keys(error).sort()).toEqual(['name', 'response', 'status', 'statusText']);
+    expect(Object.keys(error).sort()).toEqual([
+      'headers',
+      'name',
+      'response',
+      'status',
+      'statusText',
+    ]);
     expect(isHttpError({ ...error })).toBe(false);
   });
 });

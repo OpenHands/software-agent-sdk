@@ -500,26 +500,21 @@ Preconditions:
   ```
   Both are 200 with `valid: false` and a typed `error`; the provider's
   message is passed through redacted and does not contain the posted key.
-- **DeepSeek 401 type (`F20.validate-bad-key-type`), known bug.** The invalid
-  DeepSeek key should be classified like any provider 401.
+- **DeepSeek 401 type (`F20.validate-bad-key-type`).** The invalid
+  DeepSeek key is classified like any provider 401.
   ```sh
   control-agent-server api POST /api/profiles/qa-draft/validate --timeout 120 --expect 200 \
     --json '{"llm": {"model": "deepseek/deepseek-flash", "api_key": "sk-qa-f20-invalid-key", "num_retries": 0}}' \
     --check valid eq false --check error.message contains authentication_error --check error.message not-contains sk-qa-f20-invalid-key \
     --save F20.validate-bad-key-type/deepseek-401 | tee "$F20/bad-key.json"
-  control-agent-server assert --json "$F20/bad-key.json" --check response.body.error.type eq LLMAuthenticationError  # bug: value.status eq 200 && value.response.body.error.type eq LLMBadRequestError
+  control-agent-server assert --json "$F20/bad-key.json" --check response.body.error.type eq LLMAuthenticationError
   ```
   The call itself proves the case: `valid: false`, and the provider's error
   passed through in `error.message` is DeepSeek's typed
-  `"type":"authentication_error"`. Expected `error.type`
-  `LLMAuthenticationError` (what an OpenAI-compatible 401 gives in
-  `F20.validate-provider-errors`). Today it is `LLMBadRequestError`, so the
-  check marked `# bug` fails: DeepSeek answers HTTP 401 with
-  `Authentication Fails, Your api key: ... is invalid`, LiteLLM raises it as
-  `BadRequestError`, and the SDK's auth heuristics (`AUTH_PATTERNS` in
-  `openhands-sdk/openhands/sdk/llm/exceptions/classifier.py`) match neither
-  that text nor the `authentication_error` type, so clients cannot tell a bad
-  key from a bad request.
+  `Authentication Fails, Your api key: ... is invalid`, and `error.type` is
+  `LLMAuthenticationError` (LiteLLM raises it as `AuthenticationError`), as
+  an OpenAI-compatible 401 gives in `F20.validate-provider-errors`, so a
+  client can tell a bad key from a bad request.
 - **Provider failures (`F20.validate-provider-errors`).** Script an
   `llm-stub` to answer 401, 500, a transient 429 and to hang, and point a
   draft with retries off at it and at a closed port.
@@ -1008,9 +1003,6 @@ Preconditions:
 - Rate limits and timeouts count as transient and answer `valid: true`; a
   provider 503 or a refused connection is `valid: false`. A `valid: true` is
   therefore not proof that the provider answered.
-- A real DeepSeek bad key is `LLMBadRequestError`, not
-  `LLMAuthenticationError` (`F20.validate-bad-key-type`); match on `valid`,
-  not on `error.type`, when the provider is DeepSeek.
 - The list's `api_key_set` is computed from the raw file without decrypting
   (any non-empty value except `**********` counts), while `GET` by name
   decrypts; they disagree when a token cannot be decrypted
@@ -1060,3 +1052,9 @@ Preconditions:
   `GET /api/settings`, the list and the files on disk.
 - The closed port `127.0.0.1:9` stands in for an unreachable provider; if
   something listens there on your machine, pick another closed port.
+- Profile fallbacks (`LLM.fallback_strategy`, whose `fallback_llms` name
+  profiles) are SDK-only: the field is excluded from serialization, so a
+  conversation started over REST with one in its `llm` shows
+  `fallback_strategy: null` and never falls back (a failing primary ends the
+  run in `error`). That the fallback decrypts an encrypted profile is an SDK
+  `LocalConversation` behavior, verified with verify-sdk, not here.

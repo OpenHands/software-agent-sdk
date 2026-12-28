@@ -6,7 +6,7 @@
  * `search()` or `getEvents()` which hit the server on demand.
  */
 
-import { HttpClient, HttpError } from '../client/http-client';
+import { HttpClient, HttpError, type CallOptions } from '../client/http-client';
 import type { HttpClientOptions } from '../client/http-client';
 import { Event, ConversationCallbackType } from '../types/base';
 import { EventPage } from '../types/base';
@@ -51,7 +51,7 @@ export class RemoteEventsList {
    * Search events with optional filters.
    * Queries the server directly.
    */
-  async search(options: EventSearchOptions = {}): Promise<EventPage> {
+  async search(options: EventSearchOptions = {}, callOptions?: CallOptions): Promise<EventPage> {
     const params: Record<string, unknown> = {
       limit: options.limit ?? 100,
     };
@@ -66,7 +66,7 @@ export class RemoteEventsList {
 
     const response = await this.client.get<EventPage>(
       `/api/conversations/${this.conversationId}/events/search`,
-      { params }
+      { params, ...callOptions }
     );
 
     return response.data;
@@ -76,7 +76,8 @@ export class RemoteEventsList {
    * Count events matching the given filters.
    */
   async count(
-    options: Omit<EventSearchOptions, 'limit' | 'page_id' | 'sort_order'> = {}
+    options: Omit<EventSearchOptions, 'limit' | 'page_id' | 'sort_order'> = {},
+    callOptions?: CallOptions
   ): Promise<number> {
     const params: Record<string, unknown> = {};
 
@@ -88,7 +89,7 @@ export class RemoteEventsList {
 
     const response = await this.client.get<number>(
       `/api/conversations/${this.conversationId}/events/count`,
-      { params }
+      { params, ...callOptions }
     );
 
     return response.data;
@@ -97,9 +98,10 @@ export class RemoteEventsList {
   /**
    * Get a server event by ID.
    */
-  async getEventById(eventId: string): Promise<Event> {
+  async getEventById(eventId: string, callOptions?: CallOptions): Promise<Event> {
     const response = await this.client.get<Event>(
-      `/api/conversations/${this.conversationId}/events/${eventId}`
+      `/api/conversations/${this.conversationId}/events/${eventId}`,
+      callOptions
     );
     return response.data;
   }
@@ -107,11 +109,11 @@ export class RemoteEventsList {
   /**
    * Batch get server events by ID.
    */
-  async getEventsById(eventIds: string[]): Promise<Array<Event | null>> {
+  async getEventsById(eventIds: string[], callOptions?: CallOptions): Promise<Array<Event | null>> {
     return Promise.all(
       eventIds.map(async (eventId) => {
         try {
-          return await this.getEventById(eventId);
+          return await this.getEventById(eventId, callOptions);
         } catch (error) {
           if (error instanceof HttpError && error.status === 404) {
             return null;
@@ -158,7 +160,7 @@ export class RemoteEventsList {
    * Fetch all events from the server, merged with any locally cached
    * events received via WebSocket.
    */
-  async getEvents(start?: number, end?: number): Promise<Event[]> {
+  async getEvents(start?: number, end?: number, callOptions?: CallOptions): Promise<Event[]> {
     const remote: Event[] = [];
     let pageId: string | undefined;
 
@@ -168,7 +170,7 @@ export class RemoteEventsList {
 
       const response = await this.client.get<EventPage>(
         `/api/conversations/${this.conversationId}/events/search`,
-        { params }
+        { params, ...callOptions }
       );
 
       const data = response.data;

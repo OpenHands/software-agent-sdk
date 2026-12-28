@@ -67,6 +67,8 @@ Routes: `POST /api/canvas-extensions/install`, `GET /api/canvas-extensions/insta
 - `F28.status-probe-latch`: a backend that missed one status health probe (it answered slower than the 1 s probe timeout) is reported `ready` again once it answers its health check.
 - `F28.status-exit-hang`: when a backend's leader process exits while a child it forked still holds its stdout, `GET .../backend` answers promptly with `unhealthy` and `stop` reaps the child.
 - `F28.hard-restart-orphan`: a backend that was running when the server was SIGKILLed does not survive the server's restart.
+- `F28.backend-additional-artifacts`: a backend manifest may add `additional_artifacts` keyed by platform (`darwin-amd64`, `darwin-arm64`, `windows-amd64`; other keys are ignored): the install answers 200 with them in the manifest, a Linux host prepares and starts its `artifacts` entry without reading them, a non-Linux key under `artifacts` and an invalid entry under `additional_artifacts` are 422 and install nothing.
+- `F28.backend-archive-symlinks`: symlinks in a backend archive that resolve to a regular file inside it (also through another link, or listed before their target) are extracted as regular read-only copies of that file, no symlink is written, and the backend starts through one; a link that escapes the archive, an absolute link, a cycle and a link to a directory are 409 `backend artifact contains an unsafe archive entry`, with no approval or artifact kept.
 - `F28.backend-secret-grant`: `POST .../backend/secret-grant` with the installed revision and exactly the manifest's declared `secret_refs` answers the status with `secret_grant_revision` set (a backend that declares secrets refuses `start` before it); a wrong revision, a missing, extra, different or duplicated name is 409, an extra field or a missing or empty field is 422, and none of them grants; `DELETE` clears `secret_grant_revision`, stops a running backend, disables the app and removes the grant, and no response, grant file or log holds a credential value.
 
 ## How to get to it (agent POV)
@@ -131,7 +133,14 @@ Preconditions:
   and `qa-f28-env-dup` (asking for `OH_SECRET_KEY`, and for `TZ` twice) and
   `qa-f28-remote` (a remote `url` artifact on a closed loopback HTTPS port) and
   `qa-f28-secret` (the same server, declaring `secret_refs` `QA_F28_SECRET_A`
-  and `QA_F28_SECRET_B`).
+  and `QA_F28_SECRET_B`), `qa-f28-links` (the same server reached through
+  contained symlinks: `bin/alias -> run -> ../srv/run.py`, plus
+  `docs/notes.txt -> ../notes.txt` listed before its target, with
+  `additional_artifacts` for `darwin-amd64`, `darwin-arm64`, `windows-amd64`
+  and an unknown `qa-f28-plan9-mips` whose files do not exist) and four
+  archives with one bad link each: `qa-f28-link-escape` (`../../`),
+  `qa-f28-link-absolute` (`/etc/hostname`), `qa-f28-link-cycle` (`a -> b ->
+  a`) and `qa-f28-link-dir` (a link to a directory inside the archive).
   The family launches with `TZ=UTC` (`Launch:`), so the server has a `TZ` to
   pass on. `node` runs the TypeScript client from `clients/typescript/dist`
   (a checkout without it builds it with `npm ci && npm run build`, which
@@ -152,10 +161,14 @@ Preconditions:
       with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
           for name, data in members:
               info = tarfile.TarInfo(name)
+              if isinstance(data, str):  # a symlink member whose target is `data`
+                  info.type, info.linkname, info.mode = tarfile.SYMTYPE, data, 0o777
+                  tar.addfile(info)
+                  continue
               info.size, info.mode = len(data), 0o755
               tar.addfile(info, io.BytesIO(data))
       return buffer.getvalue()
-  def app(name, archive, argv=("{artifact_dir}/run.sh", "{port}"), inherit=None, secret_refs=None):
+  def app(name, archive, argv=("{artifact_dir}/run.sh", "{port}"), inherit=None, secret_refs=None, additional=None):
       pkg = root / name
       (pkg / "dist").mkdir(parents=True, exist_ok=True)
       (pkg / "backend").mkdir(exist_ok=True)
@@ -172,6 +185,8 @@ Preconditions:
           manifest["backend"]["inherit_environment"] = list(inherit)
       if secret_refs is not None:
           manifest["backend"]["secret_refs"] = list(secret_refs)
+      if additional is not None:
+          manifest["backend"]["additional_artifacts"] = additional
       (pkg / "canvas-extension.json").write_text(json.dumps(manifest, indent=2))
   app("qa-f28-logs", targz(("run.sh", b"#!/bin/sh\necho qa-f28-out\necho qa-f28-err >&2\nexec /bin/sleep 120\n")))
   app("qa-f28-unsafe", targz(("run.sh", b"#!/bin/sh\n"), ("../qa-f28-escape", b"x\n")))
@@ -204,6 +219,18 @@ Preconditions:
           inherit=names)
   app("qa-f28-secret", targz(("run.py", f"#!{sys.executable}\n{FLAKY}".encode())), argv=("{artifact_dir}/run.py", "{port}"),
       secret_refs=["QA_F28_SECRET_A", "QA_F28_SECRET_B"])
+  NATIVE = {"darwin-amd64": {"path": "backend/macos-amd64.tar.gz", "sha256": "1" * 64},
+            "darwin-arm64": {"path": "backend/macos-arm64.tar.gz", "sha256": "2" * 64},
+            "windows-amd64": {"path": "backend/windows-amd64.tar.gz", "sha256": "3" * 64},
+            "qa-f28-plan9-mips": {"url": "https://127.0.0.1:9/qa-f28-plan9.tar.gz", "sha256": "4" * 64}}
+  FLAKY_PY = f"#!{sys.executable}\n{FLAKY}".encode()
+  app("qa-f28-links", targz(("bin/alias", "run"), ("bin/run", "../srv/run.py"), ("srv/run.py", FLAKY_PY),
+                            ("docs/notes.txt", "../notes.txt"), ("notes.txt", b"qa-f28-notes\n")),
+      argv=("{artifact_dir}/bin/alias", "{port}"), additional=NATIVE)
+  app("qa-f28-link-escape", targz(("run.sh", b"#!/bin/sh\n"), ("evil", "../../qa-f28-outside")))
+  app("qa-f28-link-absolute", targz(("run.sh", b"#!/bin/sh\n"), ("host", "/etc/hostname")))
+  app("qa-f28-link-cycle", targz(("run.sh", b"#!/bin/sh\n"), ("a", "b"), ("b", "a")))
+  app("qa-f28-link-dir", targz(("lib/run.sh", b"#!/bin/sh\n"), ("libs", "lib")))
   remote = root / "qa-f28-remote"
   (remote / "dist").mkdir(parents=True, exist_ok=True)
   (remote / "dist" / "index.js").write_text("export const app = 'qa-f28-remote';\n")
@@ -220,6 +247,7 @@ Preconditions:
   BHEAD=$(git -C "$BX" rev-parse HEAD)
   BSHA=$(sha256sum "$BX/backend/linux.tar.gz" | cut -d' ' -f1)
   test -f "$F28FX/qa-f28-notgz/canvas-extension.json" && test -f "$F28FX/qa-f28-flaky/canvas-extension.json"
+  test -f "$F28FX/qa-f28-links/canvas-extension.json" && test ! -e "$F28FX/qa-f28-links/backend/macos-arm64.tar.gz"
   GX="$F28FX/qa-f28-git"
   if [ ! -d "$GX/.git" ]; then
     mkdir -p "$GX/dist" && printf 'export const v = 1;\n' > "$GX/dist/index.js"
@@ -1144,6 +1172,73 @@ Preconditions:
   DELETE is a harmless 200. No response, grant file or server log holds either
   credential value. The app is uninstalled and the secrets deleted, so the
   catalog counts above are unchanged.
+- **Native-platform artifacts (`F28.backend-additional-artifacts`).**
+  Install the app that also declares macOS, Windows and an unknown platform,
+  then two manifests the schema refuses.
+  ```sh
+  control-agent-server api POST /api/canvas-extensions/install --json "{\"source\": \"$F28FX/qa-f28-links\"}" --expect 200 \
+    --check manifest.backend.additional_artifacts.darwin-arm64.path eq backend/macos-arm64.tar.gz \
+    --check manifest.backend.additional_artifacts.windows-amd64.sha256 eq 3333333333333333333333333333333333333333333333333333333333333333 \
+    --check manifest.backend.additional_artifacts.qa-f28-plan9-mips.url eq https://127.0.0.1:9/qa-f28-plan9.tar.gz \
+    --save F28.backend-additional-artifacts/install
+  LREV=$(control-agent-server api GET /api/canvas-extensions/installed/qa-f28-links/backend --check state eq stopped --field revision)
+  LSHA=$(sha256sum "$F28FX/qa-f28-links/backend/linux.tar.gz" | cut -d' ' -f1)
+  control-agent-server api POST /api/canvas-extensions/installed/qa-f28-links/backend/prepare --json "{\"revision\": \"$LREV\"}" \
+    --expect 200 --check prepared_revision eq "$LREV" --save F28.backend-additional-artifacts/prepare
+  control-agent-server state cat home/.openhands/canvas-extensions/backends/approvals/qa-f28-links.json \
+    --check platform matches '^linux-(amd64|arm64)$' --check artifact_sha256 eq "$LSHA"
+  rm -rf "$F28FX/qa-f28-native-bad" && cp -r "$F28FX/qa-f28-links" "$F28FX/qa-f28-native-bad"
+  for EDIT in '.name = "qa-f28-native-bad" | .backend.artifacts["darwin-arm64"] = .backend.artifacts["linux-amd64"]' \
+    '.name = "qa-f28-native-bad" | .backend.additional_artifacts["windows-amd64"].sha256 = "NOT-A-SHA"'; do
+    jq "$EDIT" "$F28FX/qa-f28-links/canvas-extension.json" > "$F28FX/qa-f28-native-bad/canvas-extension.json"
+    control-agent-server api POST /api/canvas-extensions/install --json "{\"source\": \"$F28FX/qa-f28-native-bad\"}" --expect 422 --quiet
+  done
+  control-agent-server api GET /api/canvas-extensions/installed/qa-f28-native-bad --expect 404
+  ```
+  The manifest keeps all four extra entries (none of their files exists, and
+  the install does not look for them); `prepare` verifies and extracts the
+  Linux archive and records a `linux-*` platform. A `darwin-arm64` key under
+  `artifacts` (which takes only `linux-amd64` and `linux-arm64`) and a bad
+  `sha256` under `additional_artifacts` are both 422, and nothing named
+  `qa-f28-native-bad` is installed. On macOS or Windows the server would pick
+  the matching extra entry; this host cannot show that.
+- **Symlinks in a backend archive (`F28.backend-archive-symlinks`).**
+  Look at what the prepare above extracted, start the backend through its
+  linked entrypoint, then prepare the four archives with a bad link.
+
+  Requires: `F28.backend-additional-artifacts`
+  ```sh
+  LDIR="$BK/artifacts/qa-f28-links/$LSHA"
+  test -z "$(find "$LDIR" -type l)"
+  for F in bin/alias bin/run srv/run.py docs/notes.txt notes.txt; do test -f "$LDIR/$F"; test "$(stat -c %a "$LDIR/$F")" = 555; done
+  cmp "$LDIR/bin/alias" "$LDIR/srv/run.py" && cmp "$LDIR/bin/run" "$LDIR/srv/run.py" && cmp "$LDIR/docs/notes.txt" "$LDIR/notes.txt"
+  control-agent-server api POST /api/canvas-extensions/installed/qa-f28-links/backend/start --json "{\"revision\": \"$LREV\"}" \
+    --expect 200 --timeout 60 --check state eq ready --save F28.backend-archive-symlinks/start
+  LPORT=$(control-agent-server api GET /api/canvas-extensions/installed/qa-f28-links/backend --check state eq ready --field port)
+  test "$(curl -s "http://127.0.0.1:$LPORT/health")" = ok
+  control-agent-server api POST /api/canvas-extensions/installed/qa-f28-links/backend/stop --expect 200 --check state eq stopped --quiet
+  for BAD in qa-f28-link-escape qa-f28-link-absolute qa-f28-link-cycle qa-f28-link-dir; do
+    control-agent-server api POST /api/canvas-extensions/install --json "{\"source\": \"$F28FX/$BAD\"}" --expect 200 --quiet
+    BREV2=$(control-agent-server api GET "/api/canvas-extensions/installed/$BAD/backend" --field revision)
+    control-agent-server api POST "/api/canvas-extensions/installed/$BAD/backend/prepare" --json "{\"revision\": \"$BREV2\"}" \
+      --expect 409 --check detail eq 'backend artifact contains an unsafe archive entry' --save "F28.backend-archive-symlinks/$BAD"
+    control-agent-server api GET "/api/canvas-extensions/installed/$BAD/backend" --check prepared_revision eq null --quiet
+    test ! -e "$BK/approvals/$BAD.json" && test -z "$(find "$BK/artifacts/$BAD" -mindepth 1 2>/dev/null)"
+    control-agent-server api DELETE "/api/canvas-extensions/installed/$BAD" --expect 200 --quiet
+  done
+  test -z "$(find "$P" -name 'qa-f28-outside*')"
+  control-agent-server api DELETE /api/canvas-extensions/installed/qa-f28-links --expect 200 --quiet
+  control-agent-server api DELETE /api/canvas-extensions/installed/qa-f28-links/backend/data --expect 200 --quiet
+  ```
+  The extracted tree has no symlink: `bin/alias` (a link to the link
+  `bin/run`) and `bin/run` are `r-xr-xr-x` copies of `srv/run.py`, and
+  `docs/notes.txt`, listed before `notes.txt`, is a copy of it. The backend
+  started through `bin/alias` answers its health check. Each bad link is
+  refused at `prepare` with 409, leaves no approval and nothing under
+  `artifacts/<name>/` (the empty per-app directory may stay),
+  and nothing named `qa-f28-outside` appears; a link to a directory is
+  refused too, even inside the archive. All five apps are uninstalled, so
+  the catalog counts above are unchanged.
 
 ## Gotchas
 
@@ -1231,3 +1326,11 @@ Disable stops the process and active bridge sessions while retaining same-revisi
 secret consent. Explicit secret-grant DELETE also disables and clears consent.
 Install and ordinary mounts never start code. Browser-only toggles are unchanged.
 The prepare/start endpoints remain diagnostic APIs, not normal Canvas controls.
+
+Agent Canvas pins Agent Server 1.69.0 (`config/defaults.json`), which predates
+`additional_artifacts` and the materialized archive links
+(`F28.backend-additional-artifacts`, `F28.backend-archive-symlinks`). Until its
+pin moves to a later release, enabling the VS Code catalog app in Canvas still
+answers 409 `backend artifact contains an unsafe archive entry`
+([#7527](https://github.com/OpenHands/software-agent-sdk/issues/7527)); on this
+server it enables and its backend is `ready`.

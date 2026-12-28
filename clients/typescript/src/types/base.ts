@@ -138,6 +138,25 @@ export enum ConversationExecutionStatus {
   DELETING = 'deleting',
 }
 
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
+  ConversationExecutionStatus.FINISHED,
+  ConversationExecutionStatus.ERROR,
+  ConversationExecutionStatus.STUCK,
+]);
+
+/**
+ * Whether a run in this status is over: `finished`, `error` or `stuck`, as in
+ * the SDK's `ConversationExecutionStatus.is_terminal()`. `idle` is not
+ * terminal: it is also the status before a run starts, and after one when a
+ * newer message still waits for a run. `paused` and
+ * `waiting_for_confirmation` wait for the caller.
+ */
+export function isTerminalStatus(
+  status: ConversationExecutionStatus | string | null | undefined
+): boolean {
+  return status != null && TERMINAL_STATUSES.has(status);
+}
+
 /**
  * @deprecated Use ConversationExecutionStatus instead. This alias is kept for backward compatibility.
  */

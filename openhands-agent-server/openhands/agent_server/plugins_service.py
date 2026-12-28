@@ -15,12 +15,13 @@ counterparts (``skills_service.py``) so the router stays focused on HTTP:
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from time import monotonic
 
 from pydantic import BaseModel, ValidationError
 
+from openhands.agent_server.config import WebhookSpec
 from openhands.sdk.logger import get_logger
 from openhands.sdk.marketplace import Marketplace
 from openhands.sdk.marketplace.catalog import is_plugin_source
@@ -37,7 +38,7 @@ from openhands.sdk.plugin import (
     update_plugin,
 )
 from openhands.sdk.plugin.strict_fetch import fetch_plugin_strict
-from openhands.sdk.secret import SecretValue
+from openhands.sdk.secret import LookupSecret, SecretValue
 from openhands.sdk.skills.skill import (
     DEFAULT_MARKETPLACE_PATH,
     PUBLIC_SKILLS_REF,
@@ -74,6 +75,29 @@ def service_install_plugin(
         force=force,
         installed_dir=installed_dir,
     )
+
+
+def with_webhook_headers(
+    secrets: Mapping[str, SecretValue], webhooks: Sequence[WebhookSpec]
+) -> dict[str, SecretValue]:
+    """Let a ``LookupSecret`` served by a webhook's server carry that webhook's headers.
+
+    The webhook headers hold this sandbox's own credential (e.g. the callback
+    key), which the server that issued it checks. A ``LookupSecret`` under the
+    webhook's ``base_url`` goes to that same server, so the credential goes
+    nowhere new. Headers the secret already sets win.
+    """
+    resolved: dict[str, SecretValue] = {}
+    for name, secret in secrets.items():
+        if isinstance(secret, LookupSecret):
+            for webhook in webhooks:
+                if secret.url.startswith(webhook.base_url.rstrip("/") + "/"):
+                    secret = secret.model_copy(
+                        update={"headers": {**webhook.headers, **secret.headers}}
+                    )
+                    break
+        resolved[name] = secret
+    return resolved
 
 
 def service_fetch_plugin(

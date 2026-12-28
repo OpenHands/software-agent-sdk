@@ -1,6 +1,7 @@
 """Tests for emoji reactions: the event, the tools and LocalConversation.react."""
 
 import json
+from datetime import datetime
 from unittest.mock import patch
 
 import pytest
@@ -285,9 +286,17 @@ def test_execute_tool_returns_the_reaction_without_recording_it(conversation):
     assert not [e for e in conversation.state.events if isinstance(e, ReactionEvent)]
 
 
-def test_reaction_tools_are_not_offered_in_agent_settings():
-    assert ReactTool.user_selectable is False
-    assert UnreactTool.user_selectable is False
+def test_users_pick_the_reaction_tools_for_an_agent_profile():
+    """Selectable in the catalog, but not in the standard set: off by default."""
+    from openhands.sdk.tool.registry import list_tool_catalog
+
+    catalog = {entry.name: entry for entry in list_tool_catalog(check_usable=False)}
+
+    for tool_class in (ReactTool, UnreactTool):
+        entry = catalog[tool_class.name]
+        assert entry.user_selectable
+        assert entry.description
+        assert not entry.in_default_set
 
 
 # What the agent sees of reactions
@@ -364,6 +373,7 @@ def test_a_reaction_during_a_pending_tool_call_waits_for_its_result(conversation
     first, second = conversation.state.events[-2:]
     assert (first.id, first.removed, second.removed) == (held.id, False, True)
     assert first.timestamp >= conversation.state.events[-3].timestamp
+    assert datetime.fromisoformat(first.timestamp).tzinfo is not None
     assert (
         kinds(conversation.state.view.events)[-4:]
         == kinds(conversation.state.events)[-4:]

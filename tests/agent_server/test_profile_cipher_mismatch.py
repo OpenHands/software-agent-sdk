@@ -55,13 +55,13 @@ def client_b(dirs: Path):
 def _seed_profile_under_key_a(dirs: Path) -> bytes:
     store = LLMProfileStore(base_dir=dirs / "profiles")
     llm = LLM(usage_id="rotate", model="openai/qa-rotate", api_key=SecretStr("sk-a"))
-    store.save(PROFILE, llm, include_secrets=True, cipher=Cipher(KEY_A))
+    store.with_cipher(Cipher(KEY_A)).save(PROFILE, llm, include_secrets=True)
     return (dirs / "profiles" / f"{PROFILE}.json").read_bytes()
 
 
 def _profile_key_under_key_a(dirs: Path) -> str | None:
-    llm = LLMProfileStore(base_dir=dirs / "profiles").load(
-        PROFILE, cipher=Cipher(KEY_A)
+    llm = LLMProfileStore(base_dir=dirs / "profiles", cipher=Cipher(KEY_A)).load(
+        PROFILE
     )
     return (
         llm.api_key.get_secret_value() if isinstance(llm.api_key, SecretStr) else None

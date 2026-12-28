@@ -1,4 +1,4 @@
-import { HttpError } from './http-client';
+import { HttpError, type CallOptions } from './http-client';
 import { createRuntimeHttpClients } from './runtime-transport';
 import type { RuntimeServiceClientOptions } from './runtime-transport';
 import type { HttpClient } from './http-client';
@@ -26,23 +26,30 @@ export class BashClient {
     this.client = runtimeClient;
   }
 
-  async searchEvents(options: BashEventSearchOptions = {}): Promise<BashEventPage> {
+  async searchEvents(
+    options: BashEventSearchOptions = {},
+    callOptions?: CallOptions
+  ): Promise<BashEventPage> {
     const response = await this.client.get<BashEventPage>('/api/bash/bash_events/search', {
       params: options as Record<string, unknown>,
+      ...callOptions,
     });
     return response.data;
   }
 
-  async getEvent(eventId: string): Promise<BashEvent> {
-    const response = await this.client.get<BashEvent>(`/api/bash/bash_events/${eventId}`);
+  async getEvent(eventId: string, callOptions?: CallOptions): Promise<BashEvent> {
+    const response = await this.client.get<BashEvent>(
+      `/api/bash/bash_events/${eventId}`,
+      callOptions
+    );
     return response.data;
   }
 
-  async getEvents(eventIds: string[]): Promise<Array<BashEvent | null>> {
+  async getEvents(eventIds: string[], callOptions?: CallOptions): Promise<Array<BashEvent | null>> {
     return Promise.all(
       eventIds.map(async (eventId) => {
         try {
-          return await this.getEvent(eventId);
+          return await this.getEvent(eventId, callOptions);
         } catch (error) {
           if (error instanceof HttpError && error.status === 404) {
             return null;
@@ -60,9 +67,13 @@ export class BashClient {
    * server-side batch endpoint and returns one entry per requested id, with
    * `null` in the slots of any missing event — preserving input order.
    */
-  async batchGetEvents(eventIds: string[]): Promise<Array<BashEvent | null>> {
+  async batchGetEvents(
+    eventIds: string[],
+    callOptions?: CallOptions
+  ): Promise<Array<BashEvent | null>> {
     const response = await this.client.get<(BashEvent | null)[]>('/api/bash/bash_events/', {
       data: eventIds,
+      ...callOptions,
     });
     return response.data;
   }
@@ -70,27 +81,37 @@ export class BashClient {
   async startCommand(
     request: string | ExecuteBashRequest,
     cwd?: string,
-    timeout?: number
+    timeout?: number,
+    callOptions?: CallOptions
   ): Promise<BashCommand> {
     const payload = this.normalizeRequest(request, cwd, timeout);
-    const response = await this.client.post<BashCommand>('/api/bash/start_bash_command', payload);
+    const response = await this.client.post<BashCommand>(
+      '/api/bash/start_bash_command',
+      payload,
+      callOptions
+    );
     return response.data;
   }
 
   async executeCommand(
     request: string | ExecuteBashRequest,
     cwd?: string,
-    timeout?: number
+    timeout?: number,
+    callOptions?: CallOptions
   ): Promise<BashOutput> {
     const payload = this.normalizeRequest(request, cwd, timeout);
     const response = await this.client.post<BashOutput>('/api/bash/execute_bash_command', payload, {
       timeout: ((payload.timeout || 30) + 10) * 1000,
+      ...callOptions,
     });
     return response.data;
   }
 
-  async clearEvents(): Promise<ClearBashEventsResponse> {
-    const response = await this.client.delete<ClearBashEventsResponse>('/api/bash/bash_events');
+  async clearEvents(callOptions?: CallOptions): Promise<ClearBashEventsResponse> {
+    const response = await this.client.delete<ClearBashEventsResponse>(
+      '/api/bash/bash_events',
+      callOptions
+    );
     return response.data;
   }
 
@@ -98,9 +119,9 @@ export class BashClient {
    * Stop a running bash command by id. Unknown or already-finished ids
    * resolve successfully, matching the server's idempotency contract.
    */
-  async stopCommand(commandId: string): Promise<void> {
+  async stopCommand(commandId: string, callOptions?: CallOptions): Promise<void> {
     try {
-      await this.client.post(`/api/bash/bash_commands/${commandId}/stop`, {});
+      await this.client.post(`/api/bash/bash_commands/${commandId}/stop`, {}, callOptions);
     } catch (error) {
       if (error instanceof HttpError && error.status === 404) {
         return;

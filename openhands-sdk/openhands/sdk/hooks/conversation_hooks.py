@@ -1,5 +1,6 @@
 """Hook integration for conversations."""
 
+import asyncio
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -301,15 +302,9 @@ class HookEventProcessor:
             new_extended_content = list(event.extended_content) + [
                 TextContent(text=additional_context)
             ]
-            # MessageEvent is frozen, so create a new one
-            event = MessageEvent(
-                source=event.source,
-                llm_message=event.llm_message,
-                llm_response_id=event.llm_response_id,
-                activated_skills=event.activated_skills,
-                extended_content=new_extended_content,
-                sender=event.sender,
-            )
+            # The block decision, the hook receipts and a sender-chosen message_id
+            # are all keyed by this message ID, so the copy keeps it.
+            event = event.model_copy(update={"extended_content": new_extended_content})
 
         return event
 
@@ -394,13 +389,36 @@ class HookEventProcessor:
             if result.error:
                 logger.warning(f"SessionEnd hook error: {result.error}")
 
+    def has_stop_hooks(self) -> bool:
+        return self.hook_manager.has_hooks(HookEventType.STOP)
+
     def run_stop(self, reason: str | None = None) -> tuple[bool, str | None]:
         """Run Stop hooks. Returns (should_stop, feedback)."""
-        if not self.hook_manager.has_hooks(HookEventType.STOP):
+        if not self.has_stop_hooks():
             return True, None
 
-        hooks = self.hook_manager.config.get_hooks_for_event(HookEventType.STOP)
         should_stop, results = self.hook_manager.run_stop(reason=reason)
+        return self.handle_stop_results(should_stop, results, reason)
+
+    async def arun_stop_hooks(
+        self, reason: str | None = None
+    ) -> tuple[bool, list[HookResult]]:
+        """Execute Stop hooks in a worker thread so the event loop stays free.
+
+        Only runs the hook processes; it does not touch conversation state.
+        Pass the result to :meth:`handle_stop_results` on the thread that owns
+        the state lock.
+        """
+        return await asyncio.to_thread(self.hook_manager.run_stop, reason=reason)
+
+    def handle_stop_results(
+        self,
+        should_stop: bool,
+        results: list[HookResult],
+        reason: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Emit events for executed Stop hooks. Returns (should_stop, feedback)."""
+        hooks = self.hook_manager.config.get_hooks_for_event(HookEventType.STOP)
 
         # Emit events and log errors
         for hook, result in zip(hooks, results, strict=False):

@@ -184,15 +184,21 @@ Preconditions:
     --duration 5 --expect-frames 4 --expect-open --save "F07.error-frame/invalid-$CID"
   control-agent-server state cat "evidence/F07.error-frame/invalid-$CID.json" \
     --check frames.1.direction eq sent --check frames.2.direction eq sent \
-    --check frames.5.frame.type eq error --check frames.5.frame.code eq ValidationError --check frames.5.frame.detail contains role \
-    --check frames.6.frame.type eq error --check frames.6.frame.code eq ValidationError
+    --check frames.3.kind eq sync --check frames.4.kind eq transient:ConversationStateUpdateEvent \
+    --check frames.5.kind eq error --check frames.6.kind eq error --check summary.kinds.error eq 2
+  python3 -c 'import json, sys; print(json.dumps([f["frame"] for f in json.load(open(sys.argv[1]))["frames"] if f.get("kind") == "error"]))' \
+    "$AGENT_SERVER_VERIFY_RUN/evidence/F07.error-frame/invalid-$CID.json" \
+    | control-agent-server assert --check . len-eq 2 --check 0.code eq ValidationError --check 0.detail contains role --check 1.code eq ValidationError
   control-agent-server api GET "/api/conversations/$CID/events/count" --check . eq 5
   ```
-  Exactly four frames in five seconds: after `sync` and the snapshot come two
-  `error` frames (`ValidationError`, the first naming the missing `role`),
-  and nothing else; the second `error` shows the socket survived the first,
+  Exactly four frames in five seconds: `sync`, the snapshot and two `error`
+  frames (`ValidationError`, the first naming the missing `role`), and
+  nothing else; the second `error` shows the socket survived the first,
   it is still open at the end, and nothing was persisted. The saved capture
-  lists the two sent frames first, right after the `opened` entry (`frames.1` and `frames.2`).
+  lists the two sent frames first, right after the `opened` entry (`frames.1` and `frames.2`),
+  then the replies in arrival order: `sync`, the snapshot, then both `error`
+  frames. The server holds error replies until `sync` (and any replay and the
+  snapshot) has been sent, so an `error` never precedes `sync`.
 - **Non-JSON and binary frames (`F07.error-non-json`).** The CLI's `--send`
   only takes JSON, so a short `websockets` program sends the raw frames.
   ```sh
@@ -211,6 +217,7 @@ Preconditions:
   types = [f["type"] for f in frames]
   codes = [f.get("code") for f in frames if f["type"] == "error"]
   print("types", types, "codes", codes)
+  # Arrival order: sync and the snapshot always come before any error reply.
   assert types == ["sync", "transient", "error", "error", "error"], types
   assert codes[0] == "JSONDecodeError" and codes[2] == "ValidationError", codes
   print("QA_OK")
@@ -218,20 +225,23 @@ Preconditions:
   control-agent-server exec --expect-output QA_OK --save "F07.error-non-json/raw-$CID" -- .venv/bin/python "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f07-raw-frames.py" "$CID"
   control-agent-server api GET "/api/conversations/$CID/events/count" --check . eq 5
   ```
-  Three `error` frames in order: `JSONDecodeError` for the text, one for the
-  binary frame (today `KeyError` `'text'`), and `ValidationError` for `{}`,
-  which also proves the socket survived the first two.
+  Exactly `sync`, the snapshot and three `error` frames, in that order:
+  `JSONDecodeError` for the text, one for the binary frame (today `KeyError`
+  `'text'`), and `ValidationError` for `{}`, which also proves the socket
+  survived the first two. The errors were all sent before `sync` was ready,
+  and still arrive after it.
 - **Non-user role (`F07.reject-non-user`).** Send an `assistant` message.
   ```sh
   control-agent-server ws listen "/sockets/session/$CID" --send '{"role":"assistant","content":[{"type":"text","text":"QA_F07_ROLE"}]}' \
     --duration 5 --expect-frames 3 --expect-open --save "F07.reject-non-user/assistant-$CID"
   control-agent-server state cat "evidence/F07.reject-non-user/assistant-$CID.json" \
+    --check frames.1.direction eq sent --check frames.2.kind eq sync --check frames.3.kind eq transient:ConversationStateUpdateEvent \
     --check frames.4.frame.type eq error --check frames.4.frame.detail contains 'Only user messages are allowed'
   control-agent-server api GET "/api/conversations/$CID/events/count" --check . eq 5
   control-agent-server api GET "/api/conversations/$CID" --check execution_status eq idle
   ```
   `sync`, the snapshot and one `error` frame (code `AssertionError` today),
-  nothing more; no new event, and the agent does not run (the conversation
+  in that order, nothing more; no new event, and the agent does not run (the conversation
   is still `idle`).
 - **Redundant auth frame (`F07.auth-frame-ignored`).** Authenticate with the
   header, then also send an auth frame, as a client that does both would,
@@ -242,13 +252,16 @@ Preconditions:
     --send '{"content":"QA_F07_AFTER_AUTH"}' --duration 5 --expect-frames 3 --expect-kind error --expect-open \
     --save "F07.auth-frame-ignored/redundant-$CID"
   control-agent-server state cat "evidence/F07.auth-frame-ignored/redundant-$CID.json" \
-    --check frames.3.frame.type eq sync --check frames.4.frame.type eq transient \
-    --check frames.5.frame.type eq error --check frames.5.frame.code eq ValidationError \
-    --check frames.5.frame.detail contains QA_F07_AFTER_AUTH --check frames.6.direction ne received
+    --check frames.1.direction eq sent --check frames.2.direction eq sent \
+    --check frames.3.kind eq sync --check frames.4.kind eq transient:ConversationStateUpdateEvent \
+    --check frames.5.kind eq error --check summary.kinds.error eq 1
+  python3 -c 'import json, sys; print(json.dumps([f["frame"] for f in json.load(open(sys.argv[1]))["frames"] if f.get("kind") == "error"]))' \
+    "$AGENT_SERVER_VERIFY_RUN/evidence/F07.auth-frame-ignored/redundant-$CID.json" \
+    | control-agent-server assert --check . len-eq 1 --check 0.code eq ValidationError --check 0.detail contains QA_F07_AFTER_AUTH
   control-agent-server api GET "/api/conversations/$CID/events/count" --check . eq 5
   ```
   `sync`, the snapshot and exactly one `error` frame (`ValidationError`,
-  quoting `QA_F07_AFTER_AUTH`) arrive: the reply to the invalid frame, which
+  quoting `QA_F07_AFTER_AUTH`) arrive, in that order: the reply to the invalid frame, which
   the server reads after the auth frame. The auth frame itself got no reply
   (the same frame is a `ValidationError` if it reaches `Message`
   validation, as in `F07.error-frame`, which would make two `error`
@@ -718,32 +731,33 @@ Preconditions:
   arrived by the time the capture is stopped. The legacy events socket is
   closed the same way (`F06.ws-delete-close`).
 
-- **Sync first while a run holds the lock (`F07.sync-first-during-run`), known bug #6745.**
-  Start a run whose agent sits in a 25 s `sleep`, connect while the tool
-  call is in flight, and send an `assistant` message at once.
+- **Sync first while a run holds the lock (`F07.sync-first-during-run`).**
+  The loopback fixture requests a fixed seven-second terminal step. Send
+  an invalid message while that step holds the state lock and record both
+  replies before checking which arrived first.
 
   Needs: `tmux`
   ```sh
-  RUNC=$(control-agent-server conversation start --no-autotitle --prompt 'Run exactly this terminal command and nothing else: sleep 25 && echo QA_F07_LOCK' --print-id)
-  control-agent-server conversation wait "$RUNC" --until running --timeout 60
-  control-agent-server api GET "/api/conversations/$RUNC/events/search" --query kind=ActionEvent --check items len-ge 1 --until-ok 60 --quiet
-  control-agent-server ws listen "/sockets/session/$RUNC" --send '{"role":"assistant","content":[{"type":"text","text":"QA_F07_LOCK_ROLE"}]}' \
-    --until-kind sync --duration 90 --expect-kind error --save "F07.sync-first-during-run/order-$RUNC"
-  control-agent-server state cat "evidence/F07.sync-first-during-run/order-$RUNC.json" --check frames.2.kind eq sync  # bug: checks.0.actual eq error
-  control-agent-server conversation wait "$RUNC" --until finished,idle --timeout 120
+  STEP=$(control-agent-server fixture llm-stub --name qa-f07-order --step 'tool:terminal:{"command":"sleep 7 && echo step-finished"}' --step 'reply:done' --print-path)
+  AGENT=$(jq -nc --arg url "$STEP/v1" '{agent:{llm:{model:"openai/qa-stub",api_key:"fixture",base_url:$url,num_retries:0},tools:[{name:"terminal"}]}}')
+  RUNC=$(control-agent-server conversation start --body-json "$AGENT" --no-autotitle --prompt 'Run the one local step.' --print-id)
+  control-agent-server conversation wait "$RUNC" --until running --timeout 40
+  control-agent-server api GET "/api/conversations/$RUNC/events/search" --query kind=ActionEvent --check items len-ge 1 --until-ok 40 --quiet
+  control-agent-server ws listen "/sockets/session/$RUNC" --send '{"role":"assistant","content":[{"type":"text","text":"fixture"}]}' --duration 12 --expect-kind error --save "F07.sync-first-during-run/order-$RUNC"
+  control-agent-server state cat "evidence/F07.sync-first-during-run/order-$RUNC.json" \
+    --check frames.1.direction eq sent --check frames.2.kind eq sync \
+    --check frames.3.kind eq transient:ConversationStateUpdateEvent --check frames.4.kind eq error
   ```
-  Expected: `sync` arrives first (when the step ends and the lock frees),
-  then the `error` frame (`AssertionError`, `Only user messages are allowed
-  to be sent to the agent.`). Today the socket reads client frames from the
-  moment it connects, before subscribing (which waits for the lock), so the
-  `error` frame is sent at once and `sync` only when the step ends, about
-  25 s later (#6745). A valid user message sent during the step is saved
-  either way.
+  The capture records opening and sending first. The first received frame
+  is `sync`, then the snapshot, then the rejection: the invalid frame is
+  read (and its `error` ready) at once, but subscribing waits for the state
+  lock until the step ends, and the server holds every error reply until
+  `sync` and the snapshot are sent. An `error` before `sync` is a defect.
 
 ## Gotchas
 
 - The 4 MiB frame cap of `F07.frame-too-large` applies to live delivery too, not only to replay: a socket open while a 5 MiB event is appended receives the events before it and then closes with 1013 `frame_too_large`, so later events never arrive on that socket; reconnecting with `after_seq` past the big event resumes. A client that does not reconnect past it loses the live stream ([#6934](https://github.com/OpenHands/software-agent-sdk/issues/6934), open).
-- `F07.reject-non-user`, `F07.error-frame`, `F07.error-non-json` and `F07.auth-frame-ignored` read the `error` frames at fixed positions after `sync` and the snapshot. While #6745 lasts, an `error` can overtake `sync` when the server is slow to subscribe, on an idle machine as well as under load (for `F07.auth-frame-ignored` as `frames.3.frame.type` `error`, for `F07.error-non-json` as an `error` frame ahead of `sync`), and the bullet then fails on its first position check. A fail of one of these four whose transcript shows that order is #6745, not a new defect; another attempt often passes. `F07.sync-first-during-run` reproduces that order deterministically.
+- The server reads a client's frames from the moment the socket is authenticated, before it has subscribed (which waits for the state lock), but it holds every `error` reply until `sync`, any replay and the snapshot have been sent. So `sync` is strictly the first frame on every connection, and `F07.error-frame`, `F07.error-non-json`, `F07.reject-non-user`, `F07.auth-frame-ignored` and `F07.sync-first-during-run` read frames at fixed positions; an `error` ahead of `sync` is a defect.
 - Neither the SDK nor the TypeScript client uses this socket yet, so a
   regression here breaks no shipped consumer's tests; only these recipes and
   `tests/agent_server/test_session_socket.py` notice.

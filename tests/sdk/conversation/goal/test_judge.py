@@ -50,6 +50,8 @@ class _StreamGuardLLM(TestLLM):
     [
         # exact-JSON verdict
         ('{"score": 0.9, "complete": true, "missing": ""}', 0.9, True, ""),
+        ('{"complete": true}', 0.0, True, ""),
+        ('{"complete": true, "score": null}', 0.0, True, ""),
         # incomplete verdict surfaces the missing work
         (
             '{"score": 0.1, "complete": false, "missing": "tests not run"}',
@@ -70,7 +72,15 @@ class _StreamGuardLLM(TestLLM):
         # out-of-range score is clamped into [0, 1]
         ('{"score": 1.5, "complete": true, "missing": ""}', 1.0, True, ""),
     ],
-    ids=["complete", "incomplete", "json-in-fence", "unparseable", "clamped-score"],
+    ids=[
+        "complete",
+        "missing-score",
+        "null-score",
+        "incomplete",
+        "json-in-fence",
+        "unparseable",
+        "clamped-score",
+    ],
 )
 def test_judge_goal_parses_verdict(response, score, complete, missing):
     verdict = judge_goal(_judge(response), "build it", [])
@@ -141,3 +151,17 @@ def test_judge_goal_sends_system_then_user():
     assert "{{" not in system_text
     assert "<objective>" in user_text
     assert "build it" in user_text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"score": 1, "complete": "false"}',
+        '{"score": 1}',
+        '{"score": true, "complete": true}',
+        '{"score": "NaN", "complete": true}',
+        '{"score": "invalid", "complete": true}',
+    ],
+)
+def test_malformed_verdict_cannot_pass(text):
+    assert not judge_goal(_judge(text), "test", []).complete

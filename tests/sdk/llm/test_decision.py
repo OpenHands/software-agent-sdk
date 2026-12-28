@@ -5,6 +5,7 @@ from collections import deque
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from uuid import uuid4
 
 import pytest
 from litellm import exceptions as litellm_exceptions
@@ -34,6 +35,12 @@ from openhands.sdk.llm.exceptions import (
     LLMServiceUnavailableError,
     LLMTimeoutError,
 )
+from openhands.sdk.trajectory.capture import (
+    TrajectoryCapture,
+    bind_capture,
+    record_request,
+)
+from openhands.sdk.trajectory.journal import SPOOL_ENV, iter_rows
 
 
 MODEL = "typesafe/jev-latest"
@@ -183,6 +190,32 @@ async def test_decide_sends_questions_and_returns_typed_answers(provider, use_as
     assert (usage.prompt_tokens, usage.completion_tokens) == (1000, 3)
     assert result.metrics.accumulated_cost > 0
     assert model.metrics.accumulated_cost == result.metrics.accumulated_cost
+
+
+def test_decision_usage_is_journaled_without_promoting_estimates(
+    provider, monkeypatch, tmp_path
+):
+    monkeypatch.setenv(SPOOL_ENV, str(tmp_path))
+    base_url, replies, _ = provider
+    replies.append((200, REPLY))
+    model = _model(base_url)
+    conversation_id = uuid4()
+    capture = TrajectoryCapture.for_conversation(str(conversation_id), resumed=False)
+    assert capture is not None
+    try:
+        with bind_capture(capture):
+            result = model.decide({"ticket": "question"}, QUESTIONS)
+    finally:
+        capture.close()
+    (path,) = (tmp_path / conversation_id.hex).glob("*.sqlite3")
+    recorded = [json.loads(row) for row in iter_rows(path)]
+    (end,) = [r["data"] for r in recorded if r["kind"] == "attempt_end"]
+    assert end["usage"]["prompt_tokens"] == 1000
+    assert end["usage"]["completion_tokens"] == 3
+    assert end["response_model"] == result.model
+    assert end["cost"] == result.metrics.accumulated_cost
+    assert end["cost_basis"] == "litellm_response_cost"
+    assert end["reported_usage_cost"] is None
 
 
 def test_structured_instructions_and_criteria_are_sent_as_given(provider):
@@ -369,6 +402,26 @@ def test_answer_accessor_rejects_wrong_type_and_unknown_name(provider):
         result.noul("nope")
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_negative_decision_usage_keeps_answer_and_valid_counters(
+    provider, use_async
+):
+    base_url, replies, requests = provider
+    usage = {"input_tokens": 1000, "output_tokens": -1, "cached_tokens": -5}
+    replies.append((200, {**REPLY, "usage": usage}))
+    model = _model(base_url, num_retries=0)
+    result = (
+        await model.adecide({}, QUESTIONS) if use_async else model.decide({}, QUESTIONS)
+    )
+    assert len(requests) == 1
+    assert result.noul("urgent").probability == 0.93
+    assert result.raw_response.usage.output_tokens == -1
+    counts = result.metrics.accumulated_token_usage
+    assert counts is not None
+    assert counts.prompt_tokens == 1000
+    assert counts.completion_tokens == counts.cache_read_tokens == 0
+
+
 def test_missing_answer_raises_without_retry_and_keeps_usage(provider):
     base_url, replies, requests = provider
     answers = {k: v for k, v in REPLY["answers"].items() if k != "team"}
@@ -515,6 +568,7 @@ class ScriptedDecisionModel(DecisionModel):
         return self._next("asend", state, questions)
 
     def _next(self, method, state, questions):
+        record_request({"model": self.model}, "decision")
         self._calls.append((method, state, dict(questions)))
         step = self._script.popleft()
         if isinstance(step, Exception):
@@ -1098,15 +1152,31 @@ def test_unknown_answer_type_from_litellm_is_rejected():
 
 
 @pytest.mark.parametrize("cost", [0.0, -1.0])
-def test_zero_or_negative_cost_is_not_added_to_metrics(lmnr_exporter, cost):
+def test_zero_or_negative_cost_is_not_recorded(
+    lmnr_exporter, monkeypatch, tmp_path, cost
+):
     from lmnr import Laminar
 
     model = _scripted(CUSTOM_REPLY.model_copy(update={"cost": cost}))
+    monkeypatch.setenv(SPOOL_ENV, str(tmp_path))
+    cid = uuid4()
+    capture = TrajectoryCapture.for_conversation(str(cid), resumed=False)
+    assert capture is not None
+    try:
+        with bind_capture(capture), Laminar.start_as_current_span(name="agent-step"):
+            model.decide("x", QUESTIONS)
+    finally:
+        capture.close()
 
-    with Laminar.start_as_current_span(name="agent-step"):
-        result = model.decide("x", QUESTIONS)
-
-    assert result.metrics.accumulated_cost == 0
+    assert not model.metrics.costs
+    (path,) = (tmp_path / cid.hex).glob("*.sqlite3")
+    (end,) = [
+        row["data"]
+        for row in map(json.loads, iter_rows(path))
+        if row["kind"] == "attempt_end"
+    ]
+    assert end["cost"] is None
+    assert end["cost_basis"] is None
     (span,) = _decision_spans(lmnr_exporter, "decision.acme-decider")
     assert "gen_ai.usage.cost" not in _attrs(span)
 

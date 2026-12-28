@@ -17,7 +17,7 @@ from openhands.sdk.tool.builtins.finish import FinishObservation
 from openhands.sdk.utils.masking import SkipSecretMasking
 
 
-TIMESTAMP = "2026-10-27T12:34:56.123456"
+TIMESTAMP = "2026-10-27T12:34:56.123456+00:00"
 SECRET = TIMESTAMP[:10]
 MASK = "<secret-hidden>"
 

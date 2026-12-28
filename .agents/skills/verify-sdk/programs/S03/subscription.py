@@ -1,6 +1,7 @@
 """The parts of ChatGPT-subscription access a program can reach without an
 interactive login: cached credentials, the LLM `subscription_login` returns,
-the parameters it sends, serialization and env rehydration.
+the parameters it sends (with and without a configured `reasoning_effort`),
+serialization and env rehydration.
 
 Usage: subscription.py
 
@@ -45,14 +46,38 @@ out["login_error"] = err
 if llm is not None:
     out |= {
         "is_subscription": llm.is_subscription,
+        "reasoning_effort": llm.reasoning_effort,
         "model": llm.model,
         "base_url": llm.base_url,
         "stream": llm.stream,
         "uses_responses_api": llm.uses_responses_api(),
     }
-_, out["unsupported_model_error"] = attempt(
-    lambda: LLM.subscription_login(vendor="openai", model="gpt-4o")
-)
+# Any OpenAI model ID is accepted, bare or with `openai/` (OpenAI decides what
+# the account may use); an empty or other-provider ID is refused.
+out["custom_model"] = {}
+for label, model in (
+    ("bare", "custom-codex-preview"),
+    ("prefixed", "openai/custom-codex-preview"),
+):
+    custom, err = attempt(
+        lambda model=model: LLM.subscription_login(vendor="openai", model=model)
+    )
+    out["custom_model"][label] = (
+        {
+            "model": custom.model,
+            "api_mode": custom.api_mode,
+            "uses_responses_api": custom.uses_responses_api(),
+            "base_url": custom.base_url,
+        }
+        if custom is not None
+        else {"error": err}
+    )
+out["invalid_model_errors"] = {
+    label: attempt(
+        lambda model=model: LLM.subscription_login(vendor="openai", model=model)
+    )[1]
+    for label, model in (("empty", ""), ("other_provider", "anthropic/claude-x"))
+}
 # A fresh login needs consent; without a terminal and without a prior consent
 # marker it refuses instead of opening a browser.
 _, out["forced_login_error"] = attempt(
@@ -105,6 +130,74 @@ if llm is not None:
             == "Bearer cached-access-token",
             "originator": headers.get("originator"),
         }
+
+    # A configured reasoning effort is forwarded; a reasoning summary is not.
+    effort_llm, err = attempt(
+        lambda: LLM.subscription_login(
+            vendor="openai",
+            model="gpt-5.5",
+            reasoning_effort="high",
+            reasoning_summary="detailed",
+        )
+    )
+    out["effort"] = {"login_error": err}
+    if effort_llm is not None:
+        with FakeProvider([{"text": "codex reply"}]) as server:
+            local = effort_llm.model_copy(update={"base_url": server.url})
+            _, err = attempt(
+                lambda: local.responses(messages, on_token=lambda _e: None)
+            )
+            body = server.requests[-1]["body"] if server.requests else {}
+        out["effort"] |= {
+            "configured": effort_llm.reasoning_effort,
+            "error": err,
+            "reasoning": body.get("reasoning"),
+            "include_sent": "include" in body,
+        }
+    # A saved subscription config is rebuilt with the effort it was given, and
+    # with none when it set none.
+    from openhands.sdk.llm.auth.openai import create_subscription_llm_from_config
+
+    out["restored_effort"] = {}
+    for label, extra in (("set", {"reasoning_effort": "xhigh"}), ("unset", {})):
+        restored, err = attempt(
+            lambda extra=extra: create_subscription_llm_from_config(
+                LLM(model="openai/gpt-5.5", auth_type="subscription", **extra)
+            )
+        )
+        out["restored_effort"][label] = (
+            restored.reasoning_effort if restored is not None else err
+        )
+    restored, err = attempt(
+        lambda: create_subscription_llm_from_config(
+            LLM(model="openai/custom-codex-preview", auth_type="subscription")
+        )
+    )
+    out["restored_custom"] = (
+        {
+            "model": restored.model,
+            "uses_responses_api": restored.uses_responses_api(),
+        }
+        if restored is not None
+        else {"error": err}
+    )
+    # The custom ID goes to the Responses endpoint like a listed one.
+    custom, _ = attempt(
+        lambda: LLM.subscription_login(vendor="openai", model="custom-codex-preview")
+    )
+    if custom is not None:
+        with FakeProvider([{"text": "custom reply"}]) as server:
+            local = custom.model_copy(update={"base_url": server.url})
+            reply, err = attempt(
+                lambda: local.responses(messages, on_token=lambda _e: None)
+            )
+            out["custom_request"] = {
+                "error": err,
+                "paths": [q["path"] for q in server.requests],
+                "model": server.requests[-1]["body"].get("model")
+                if server.requests
+                else None,
+            }
 
     dumped = llm.model_dump_json()
     restored = LLM.model_validate_json(dumped)

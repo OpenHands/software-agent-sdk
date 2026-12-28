@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from openhands.sdk.critic.base import CriticBase, CriticResult
     from openhands.sdk.event import ActionEvent
     from openhands.sdk.llm import MessageToolCall, ReasoningItemModel
+    from openhands.sdk.llm.chat_replay import ChatReplay
     from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 
 logger = get_logger(__name__)
@@ -71,6 +72,10 @@ def classify_response(message: Message) -> LLMResponseType:
 
     if (
         message.responses_reasoning_item is not None
+        or (
+            message.chat_replay is not None
+            and bool(message.chat_replay.reasoning_details)
+        )
         or message.reasoning_content is not None
         or message.thinking_blocks
     ):
@@ -103,6 +108,7 @@ class ResponseDispatchMixin:
             on_event: ConversationCallbackType,
             security_analyzer: SecurityAnalyzerBase | None = None,
             thought: list[TextContent] | None = None,
+            chat_replay: ChatReplay | None = None,
             reasoning_content: str | None = None,
             thinking_blocks: (
                 list[ThinkingBlock | RedactedThinkingBlock] | None
@@ -174,12 +180,13 @@ class ResponseDispatchMixin:
         assert message.tool_calls, "classify_response guarantees tool_calls"
         for i, tool_call in enumerate(message.tool_calls):
             action_event = self._get_action_event(
-                tool_call,
+                tool_call.model_copy(update={"attempt_id": llm_response.attempt_id}),
                 conversation=conversation,
                 llm_response_id=llm_response.id,
                 on_event=on_event,
                 security_analyzer=state.security_analyzer,
                 thought=thought_content if i == 0 else [],
+                chat_replay=message.chat_replay if i == 0 else None,
                 reasoning_content=(message.reasoning_content if i == 0 else None),
                 thinking_blocks=(list(message.thinking_blocks) if i == 0 else []),
                 responses_reasoning_item=(
@@ -228,12 +235,13 @@ class ResponseDispatchMixin:
         assert message.tool_calls, "classify_response guarantees tool_calls"
         for i, tool_call in enumerate(message.tool_calls):
             action_event = self._get_action_event(
-                tool_call,
+                tool_call.model_copy(update={"attempt_id": llm_response.attempt_id}),
                 conversation=conversation,
                 llm_response_id=llm_response.id,
                 on_event=on_event,
                 security_analyzer=state.security_analyzer,
                 thought=thought_content if i == 0 else [],
+                chat_replay=message.chat_replay if i == 0 else None,
                 reasoning_content=(message.reasoning_content if i == 0 else None),
                 thinking_blocks=(list(message.thinking_blocks) if i == 0 else []),
                 responses_reasoning_item=(
@@ -334,12 +342,14 @@ class ResponseDispatchMixin:
         minted: dict[str, Any] = {}
         if stream is not None and (item_id := stream.claim()):
             minted["id"] = item_id
+        if mask_secrets:
+            message = self._mask_secrets(message, conversation)
         msg_event = MessageEvent(
             **minted,
             source="agent",
-            llm_message=self._mask_secrets(message, conversation)
-            if mask_secrets
-            else message,
+            llm_message=message.model_copy(
+                update={"attempt_id": llm_response.attempt_id}
+            ),
             llm_response_id=llm_response.id,
         )
         if self.critic is not None and self.critic.mode == "finish_and_message":
@@ -375,6 +385,12 @@ class ResponseDispatchMixin:
                 if masked != tb.thinking:
                     tb = tb.model_copy(update={"thinking": masked, "signature": None})
             masked_thinking_blocks.append(tb)
+        replay = message.chat_replay
+        if replay and replay.reasoning_details:
+            masked = conversation.state.secret_registry.mask_secrets_in_model(replay)
+            if masked != replay:
+                # Never persist the secret or replay a modified signed block.
+                replay = replay.model_copy(update={"reasoning_details": []})
         return message.model_copy(
             update={
                 "content": [
@@ -383,6 +399,7 @@ class ResponseDispatchMixin:
                     else part
                     for part in message.content
                 ],
+                "chat_replay": replay,
                 "reasoning_content": mask(reasoning) if reasoning else reasoning,
                 "thinking_blocks": masked_thinking_blocks,
             }

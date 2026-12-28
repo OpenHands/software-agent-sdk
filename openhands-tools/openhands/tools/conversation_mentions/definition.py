@@ -68,9 +68,9 @@ class ConversationMentionsObservation(Observation):
 CONVERSATION_MENTIONS_GUIDANCE = """\
 When you refer to another conversation, write its mention link,
 [Title](conversation:<id>), with the conversation's title and id: the user
-sees it as a link that opens that conversation. find_conversations gives the
-link for each conversation it lists; for a conversation you started, use the
-title and id you got back."""
+sees it as a link that opens that conversation. Take them from a mention the
+user wrote, from a tool that listed the conversation, or from a conversation
+you started."""
 
 _FIND_DESCRIPTION = """\
 Find the user's other conversations on this server by title, newest activity
@@ -78,7 +78,7 @@ first. Each line gives the conversation's mention link, its status and when it
 was last active. Use it when the user talks about another conversation ("the
 one that fixed the export button") and you need to know which one, or to link
 to it in your answer. It only reads titles; to see what a conversation said,
-use read_conversation."""
+use read_conversation if you have it."""
 
 _READ_DESCRIPTION = """\
 Read the latest messages of another conversation: what the user and its agent
@@ -101,8 +101,10 @@ class FindConversationsTool(
 ):
     """Tool that finds the user's conversations by title."""
 
-    # Given by the conversation_mentions feature, not picked in agent settings.
-    user_selectable: ClassVar[bool] = False
+    # Off by default: the user picks it for an agent profile.
+    catalog_description: ClassVar[str] = (
+        "Find your other conversations by title and link to them."
+    )
 
     @classmethod
     def create(
@@ -136,8 +138,11 @@ class ReadConversationTool(
 ):
     """Tool that reads the latest messages of another conversation."""
 
-    # Given by the conversation_mentions feature, not picked in agent settings.
-    user_selectable: ClassVar[bool] = False
+    # Off by default: the user picks it for an agent profile. Projects give
+    # it to their coordinator and workers.
+    catalog_description: ClassVar[str] = (
+        "Read another conversation you mention or link."
+    )
 
     @classmethod
     def create(

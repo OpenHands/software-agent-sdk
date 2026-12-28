@@ -31,6 +31,7 @@ from openhands.sdk.subagent import (
     register_file_agents,
     register_plugin_agents,
 )
+from openhands.tools.preset.default import get_default_agent
 from openhands.tools.terminal import TerminalTool  # registers "terminal"
 
 
@@ -159,6 +160,8 @@ built = agent_definition_to_factory(
 default_condenser = agent_definition_to_factory(
     AgentDefinition(name="d", tools=["terminal"]), work_dir=ws
 )(parent_llm)
+# The default agent's condenser, for comparison with the sub-agent default.
+preset_condenser = get_default_agent(parent_llm, cli_mode=True).condenser
 unknown_tool = raises(
     lambda: agent_definition_to_factory(
         AgentDefinition(name="t", tools=["no_such_tool"])
@@ -236,6 +239,15 @@ emit(
             "default_condenser": type(default_condenser.condenser).__name__,
             "default_condenser_usage_id": default_condenser.condenser.llm.usage_id
             if isinstance(default_condenser.condenser, LLMSummarizingCondenser)
+            else None,
+            "default_condenser_max_size": default_condenser.condenser.max_size
+            if isinstance(default_condenser.condenser, LLMSummarizingCondenser)
+            else None,
+            "default_condenser_keep_first": default_condenser.condenser.keep_first
+            if isinstance(default_condenser.condenser, LLMSummarizingCondenser)
+            else None,
+            "preset_condenser_max_size": preset_condenser.max_size
+            if isinstance(preset_condenser, LLMSummarizingCondenser)
             else None,
         },
         "noop_is_noop": isinstance(built.condenser, NoOpCondenser),
