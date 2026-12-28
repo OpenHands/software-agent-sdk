@@ -1901,27 +1901,29 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 reasoning. Raising here, inside the retry boundary, ensures
                 both cases are retried.
         """
-        raw_resp: ModelResponse | None = None
-        if use_mock_tools:
-            raw_resp = copy.deepcopy(resp)
-            resp = self.post_response_prompt_mock(
-                resp,
-                nonfncall_msgs=formatted_messages,
-                tools=cc_tools,
-                include_security_params=add_security_risk_prediction,
-                include_summary_param=add_summary,
-            )
-
-        # 6) telemetry
         if session is None:
             session = self.session
-        session.telemetry.on_response(
-            resp,
-            raw_resp=raw_resp,
-            attempt_id=attempt_id,
-            provider_usage=provider_usage,
-            provider_info=self._provider_info,
-        )
+        raw_resp: ModelResponse | None = None
+        try:
+            if use_mock_tools:
+                pre_mock = copy.deepcopy(resp)
+                resp = self.post_response_prompt_mock(
+                    resp,
+                    nonfncall_msgs=formatted_messages,
+                    tools=cc_tools,
+                    include_security_params=add_security_risk_prediction,
+                    include_summary_param=add_summary,
+                )
+                raw_resp = pre_mock
+        finally:
+            # 6) telemetry
+            session.telemetry.on_response(
+                resp,
+                raw_resp=raw_resp,
+                attempt_id=attempt_id,
+                provider_usage=provider_usage,
+                provider_info=self._provider_info,
+            )
 
         # Ensure at least one choice.
         # Gemini sometimes returns empty choices; we raise LLMNoResponseError here

@@ -1,12 +1,14 @@
 """Tests for LLM completion functionality, configuration, and metrics tracking."""
 
 import asyncio
+import json
 from collections.abc import Sequence
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from litellm import ChatCompletionMessageToolCall, CustomStreamWrapper
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
     Choices,
     Delta,
@@ -18,14 +20,18 @@ from litellm.types.utils import (
     StreamingChoices,
     Usage,
 )
+from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 from pydantic import SecretStr
 
 import openhands.sdk.llm.llm as llm_module
+from openhands.sdk.agent import Agent
+from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.llm import (
     LLM,
     Message,
     TextContent,
 )
+from openhands.sdk.llm.exceptions import FunctionCallValidationError
 from openhands.sdk.tool.schema import Action
 from openhands.sdk.tool.tool import ToolDefinition
 
@@ -1176,3 +1182,239 @@ async def test_streaming_accepts_sync_generator_in_async_path(
     assert received == chunks
     mock_stream_builder.assert_called_once()
     assert response.message.role == "assistant"
+
+
+def _priced_chat_response(
+    *,
+    content: str | None = None,
+    tool_calls: list[ChatCompletionMessageToolCall] | None = None,
+    response_id: str = "resp-1",
+    prompt_tokens: int = 100,
+    completion_tokens: int = 20,
+) -> ModelResponse:
+    return ModelResponse(
+        id=response_id,
+        model="gpt-4o",
+        object="chat.completion",
+        created=1,
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="tool_calls" if tool_calls else "stop",
+                message=LiteLLMMessage(
+                    role="assistant",
+                    content=content,
+                    tool_calls=tool_calls,
+                ),
+            )
+        ],
+        usage=Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        ),
+    )
+
+
+def _priced_llm(
+    *,
+    native_tool_calling: bool,
+    model: str = "gpt-4o",
+    log_completions_to_file: bool = False,
+) -> LLM:
+    return LLM(
+        model=model,
+        api_key=SecretStr("x"),
+        native_tool_calling=native_tool_calling,
+        num_retries=0,
+        input_cost_per_token=0.001,
+        output_cost_per_token=0.002,
+        log_completions_to_file=log_completions_to_file,
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        pytest.param(
+            "<function=no_such_tool><parameter=x>1</parameter></function>",
+            id="unknown_tool",
+        ),
+        pytest.param(
+            "<function=test_tool><parameter=bad_param>1</parameter></function>",
+            id="invalid_parameter",
+        ),
+    ],
+)
+def test_non_native_malformed_tool_call_records_metrics_sync(bad_content: str):
+    llm = _priced_llm(native_tool_calling=False)
+    bad_response = _priced_chat_response(content=bad_content, response_id="bad-sync")
+    messages = [
+        Message(role="system", content=[TextContent(text="sys")]),
+        Message(role="user", content=[TextContent(text="hi")]),
+    ]
+
+    with (
+        patch("openhands.sdk.llm.llm.litellm_completion", return_value=bad_response),
+        pytest.raises(FunctionCallValidationError),
+    ):
+        llm.completion(messages=messages, tools=list(_MockTool.create()))
+
+    assert len(llm.metrics.token_usages) == 1
+    assert llm.metrics.token_usages[0].prompt_tokens == 100
+    assert llm.metrics.token_usages[0].completion_tokens == 20
+    assert llm.metrics.accumulated_cost == pytest.approx(0.14)
+    assert len(llm.metrics.response_latencies) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        pytest.param(
+            "<function=no_such_tool><parameter=x>1</parameter></function>",
+            id="unknown_tool",
+        ),
+        pytest.param(
+            "<function=test_tool><parameter=bad_param>1</parameter></function>",
+            id="invalid_parameter",
+        ),
+    ],
+)
+async def test_non_native_malformed_tool_call_records_metrics_async(bad_content: str):
+    llm = _priced_llm(native_tool_calling=False)
+    bad_response = _priced_chat_response(content=bad_content, response_id="bad-async")
+    messages = [
+        Message(role="system", content=[TextContent(text="sys")]),
+        Message(role="user", content=[TextContent(text="hi")]),
+    ]
+
+    with (
+        patch(
+            "openhands.sdk.llm.llm.litellm_acompletion",
+            new_callable=AsyncMock,
+            return_value=bad_response,
+        ),
+        pytest.raises(FunctionCallValidationError),
+    ):
+        await llm.acompletion(messages=messages, tools=list(_MockTool.create()))
+
+    assert len(llm.metrics.token_usages) == 1
+    assert llm.metrics.token_usages[0].prompt_tokens == 100
+    assert llm.metrics.token_usages[0].completion_tokens == 20
+    assert llm.metrics.accumulated_cost == pytest.approx(0.14)
+    assert len(llm.metrics.response_latencies) == 1
+
+
+def test_non_native_valid_tool_call_records_metrics_once():
+    llm = _priced_llm(native_tool_calling=False, log_completions_to_file=True)
+    logged: list[dict[str, Any]] = []
+    llm.telemetry.set_log_completions_callback(
+        lambda _name, payload: logged.append(json.loads(payload))
+    )
+    good_response = _priced_chat_response(
+        content="<function=test_tool><parameter=param>value</parameter></function>",
+        response_id="good-non-native",
+    )
+    messages = [
+        Message(role="system", content=[TextContent(text="sys")]),
+        Message(role="user", content=[TextContent(text="hi")]),
+    ]
+
+    with patch("openhands.sdk.llm.llm.litellm_completion", return_value=good_response):
+        result = llm.completion(messages=messages, tools=list(_MockTool.create()))
+
+    assert result.message.tool_calls
+    assert result.message.tool_calls[0].name == "test_tool"
+    assert len(llm.metrics.token_usages) == 1
+    assert llm.metrics.accumulated_cost == pytest.approx(0.14)
+    assert len(llm.metrics.response_latencies) == 1
+    assert len(logged) == 1
+    assert "raw_response" in logged[0]
+
+
+def test_native_tool_calling_and_responses_api_record_metrics_once():
+    messages = [
+        Message(role="system", content=[TextContent(text="sys")]),
+        Message(role="user", content=[TextContent(text="hi")]),
+    ]
+
+    native_llm = _priced_llm(native_tool_calling=True)
+    native_resp = _priced_chat_response(
+        tool_calls=[
+            ChatCompletionMessageToolCall(
+                id="call-1",
+                type="function",
+                function=Function(name="test_tool", arguments='{"param": "ok"}'),
+            )
+        ],
+        response_id="native-1",
+    )
+    with patch("openhands.sdk.llm.llm.litellm_completion", return_value=native_resp):
+        native_llm.completion(messages=messages, tools=list(_MockTool.create()))
+
+    assert len(native_llm.metrics.token_usages) == 1
+    assert native_llm.metrics.accumulated_cost == pytest.approx(0.14)
+    assert len(native_llm.metrics.response_latencies) == 1
+
+    responses_llm = _priced_llm(native_tool_calling=True, model="gpt-5-mini")
+    responses_resp = ResponsesAPIResponse(
+        id="resp-api-1",
+        created_at=1,
+        output=[
+            ResponseOutputMessage(
+                id="m1",
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[
+                    ResponseOutputText(type="output_text", text="hello", annotations=[])
+                ],
+            )
+        ],
+        parallel_tool_calls=False,
+        tool_choice="auto",
+        top_p=None,
+        tools=[],
+        usage=ResponseAPIUsage(input_tokens=100, output_tokens=20, total_tokens=120),
+        instructions="",
+        status="completed",
+    )
+    with patch("openhands.sdk.llm.llm.litellm_responses", return_value=responses_resp):
+        responses_llm.responses(messages=messages)
+
+    assert len(responses_llm.metrics.token_usages) == 1
+    assert responses_llm.metrics.accumulated_cost == pytest.approx(0.14)
+    assert len(responses_llm.metrics.response_latencies) == 1
+
+
+def test_conversation_records_malformed_and_valid_non_native_tool_calls(tmp_path):
+    llm = _priced_llm(native_tool_calling=False)
+    malformed = _priced_chat_response(
+        content="<function=no_such_tool><parameter=x>1</parameter></function>",
+        response_id="conv-bad",
+    )
+    finish = _priced_chat_response(
+        content="<function=finish><parameter=message>done</parameter></function>",
+        response_id="conv-good",
+    )
+    agent = Agent(llm=llm, tools=[])
+    conversation = LocalConversation(
+        agent=agent,
+        workspace=tmp_path,
+        visualizer=None,
+        delete_on_close=False,
+    )
+    try:
+        with patch(
+            "openhands.sdk.llm.llm.litellm_completion",
+            side_effect=[malformed, finish],
+        ):
+            conversation.send_message("hi")
+            conversation.run()
+        combined = conversation.conversation_stats.get_combined_metrics()
+        assert len(combined.token_usages) == 2
+        assert len(combined.response_latencies) == 2
+        assert combined.accumulated_cost == pytest.approx(0.28)
+    finally:
+        conversation.close()
