@@ -34,6 +34,7 @@ from openhands.sdk.hooks.config import HookConfig
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import detached_delegate_context
 from openhands.sdk.security import ConfirmationPolicyBase
+from openhands.sdk.subagent.capabilities import prepare_subagent
 from openhands.sdk.subagent.registry import AgentFactory, get_agent_factory
 from openhands.sdk.subagent.scope import (
     SubAgentScope,
@@ -419,7 +420,13 @@ class TaskManager:
                 "tools": scope_delegation_tools(sub_agent.tools, self._sub_agent_scope),
             }
         )
-        return sub_agent
+        # Seal the configuration that will actually run. Child-declared MCP
+        # servers are ignored and delegation tools now carry the parent's scope.
+        return prepare_subagent(
+            parent=parent.agent,
+            child=sub_agent,
+            limits=parent.agent.subagent_capability_limits,
+        )
 
     def _run_task(self, task: Task, prompt: str) -> Task:
         """Run a task synchronously."""

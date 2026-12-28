@@ -62,6 +62,7 @@ def test_unset_tools_get_the_default_set_with_browser_when_usable(browser, expec
     assert _tool_names(launched) == expected
     assert isinstance(launched.agent, Agent)
     assert "SwitchLLMTool" in launched.agent.include_default_tools
+    assert launched.agent.subagent_capability_limits is None
 
 
 @pytest.mark.parametrize(
@@ -75,6 +76,9 @@ def test_an_explicit_tool_list_keeps_the_browser_only_when_usable(browser, expec
     )
 
     assert _tool_names(launched) == expected
+    limits = launched.agent.subagent_capability_limits
+    assert limits is not None
+    assert limits.tool_names == tuple(expected)
 
 
 def test_an_acp_agent_never_gets_the_browser():
