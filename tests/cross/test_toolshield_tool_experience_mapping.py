@@ -14,9 +14,11 @@ from openhands.sdk.security.toolshield_helpers import (
     mcp_tools_from_config,
 )
 from openhands.tools.browser_use import BrowserToolSet
+from openhands.tools.file import FileToolSet
 from openhands.tools.file_editor import FileEditorTool
 from openhands.tools.planning_file_editor import PlanningFileEditorTool
 from openhands.tools.preset.default import get_default_tools
+from openhands.tools.preset.flat_file import get_flat_file_tools
 from openhands.tools.terminal import TerminalTool
 
 
@@ -24,6 +26,7 @@ def test_map_keys_match_registered_tool_names():
     """Every mapped built-in tool's real ``.name`` must be a map key."""
     for tool_cls, experience in [
         (FileEditorTool, "filesystem-mcp"),
+        (FileToolSet, "filesystem-mcp"),
         (PlanningFileEditorTool, "filesystem-mcp"),
         (TerminalTool, "terminal-mcp"),
         (BrowserToolSet, "playwright-mcp"),
@@ -40,6 +43,14 @@ def test_default_preset_tool_names_map_to_experiences():
     must map for the default preset: filesystem and playwright experiences
     both appear."""
     names = [t.name for t in get_default_tools()]
+    result = mcp_tools_from_config({}, tool_names=names)
+    assert "filesystem-mcp" in result
+    assert "playwright-mcp" in result
+    assert "terminal-mcp" in result
+
+
+def test_flat_file_preset_tool_names_map_to_experiences():
+    names = [t.name for t in get_flat_file_tools()]
     result = mcp_tools_from_config({}, tool_names=names)
     assert "filesystem-mcp" in result
     assert "playwright-mcp" in result

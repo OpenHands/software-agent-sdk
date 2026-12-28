@@ -148,6 +148,7 @@ def main(files: list[str] | None = None) -> int:
     special_files = {
         "browser_use/definition.py",  # Registers BrowserToolSet for all browser tools
         "delegate/definition.py",  # May have special registration patterns
+        "file/definition.py",  # Registers FileToolSet for flat read/edit/write tools
     }
 
     if files:

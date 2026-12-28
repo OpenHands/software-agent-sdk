@@ -151,11 +151,13 @@ _EXPERIENCE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 # class names are accepted as aliases for hand-authored configs.
 SDK_TOOL_EXPERIENCE_MAP: dict[str, str] = {
     "file_editor": "filesystem-mcp",
+    "file_tool_set": "filesystem-mcp",
     "planning_file_editor": "filesystem-mcp",
     "terminal": "terminal-mcp",
     "browser_tool_set": "playwright-mcp",
     # CamelCase class-name aliases.
     "FileEditorTool": "filesystem-mcp",
+    "FileToolSet": "filesystem-mcp",
     "PlanningFileEditorTool": "filesystem-mcp",
     "TerminalTool": "terminal-mcp",
     "BrowserToolSet": "playwright-mcp",

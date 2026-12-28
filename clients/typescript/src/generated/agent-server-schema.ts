@@ -1130,6 +1130,15 @@ export type Action =
       kind: 'openhands__tools__delegate__definition__DelegateAction-Output__1';
     } & DelegateAction)
   | ({
+      kind: 'openhands__tools__file__definition__FileEditAction-Output__1';
+    } & FileEditAction)
+  | ({
+      kind: 'openhands__tools__file__definition__FileReadAction-Output__1';
+    } & FileReadAction)
+  | ({
+      kind: 'openhands__tools__file__definition__FileWriteAction-Output__1';
+    } & FileWriteAction)
+  | ({
       kind: 'openhands__tools__file_editor__definition__FileEditorAction-Output__1';
     } & FileEditorAction)
   | ({
@@ -6334,6 +6343,125 @@ export type FileBrowserEntry = {
 };
 
 /**
+ * FileEditAction
+ *
+ * Schema for targeted exact string replacement inside an existing file.
+ */
+export type FileEditAction = {
+  /**
+   * Kind
+   */
+  kind: 'FileEditAction';
+  /**
+   * New String
+   *
+   * Replacement text (must differ from old_string).
+   */
+  new_string: string;
+  /**
+   * Old String
+   *
+   * Exact text to find in the file, including indentation and whitespace. Must be non-empty.
+   */
+  old_string: string;
+  /**
+   * Path
+   *
+   * Path to the file to edit (absolute or relative to the current working directory).
+   */
+  path: string;
+  /**
+   * Replace All
+   *
+   * If true, replace every occurrence of old_string. When false (default), old_string must match exactly once.
+   */
+  replace_all?: boolean;
+};
+
+/**
+ * FileEditObservation
+ *
+ * Observation from editing an existing file.
+ */
+export type FileEditObservation = {
+  /**
+   * Content
+   *
+   * Content returned from the tool as a list of TextContent/ImageContent objects. When there is an error, it should be written in this field.
+   */
+  content?: Array<TextContent | ImageContent>;
+  /**
+   * Is Error
+   *
+   * Whether the observation indicates an error
+   */
+  is_error?: boolean;
+  /**
+   * Kind
+   */
+  kind: 'FileEditObservation';
+  /**
+   * New Content
+   *
+   * File content after the edit.
+   */
+  new_content?: string | null;
+  /**
+   * Old Content
+   *
+   * File content before the edit.
+   */
+  old_content?: string | null;
+  /**
+   * Path
+   *
+   * The resolved path that was edited.
+   */
+  path?: string | null;
+  /**
+   * Replacements Made
+   *
+   * Number of occurrences replaced.
+   */
+  replacements_made?: number;
+};
+
+/**
+ * FileEditTool
+ *
+ * Flat tool for targeted string replacement in an existing file.
+ */
+export type FileEditTool = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'FileEditTool';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+  /**
+   * Title
+   */
+  readonly title: string;
+};
+
+/**
  * FileEditorAction
  *
  * Schema for file editor operations.
@@ -6515,6 +6643,176 @@ export type FileEntry = {
 };
 
 /**
+ * FileReadAction
+ *
+ * Schema for reading a file or listing a directory.
+ */
+export type FileReadAction = {
+  /**
+   * Kind
+   */
+  kind: 'FileReadAction';
+  /**
+   * Limit
+   *
+   * Optional maximum number of lines (default 2000) or directory entries (default 200) to return.
+   */
+  limit?: number | null;
+  /**
+   * Offset
+   *
+   * Optional 1-based line number (for files) or entry index (for directories) to start reading from.
+   */
+  offset?: number | null;
+  /**
+   * Path
+   *
+   * Path to the file or directory to read (absolute or relative to the current working directory).
+   */
+  path: string;
+};
+
+/**
+ * FileReadObservation
+ *
+ * Observation from reading a file or listing a directory.
+ */
+export type FileReadObservation = {
+  /**
+   * Content
+   *
+   * Content returned from the tool as a list of TextContent/ImageContent objects. When there is an error, it should be written in this field.
+   */
+  content?: Array<TextContent | ImageContent>;
+  /**
+   * Is Directory
+   *
+   * Whether the target path was a directory.
+   */
+  is_directory?: boolean;
+  /**
+   * Is Error
+   *
+   * Whether the observation indicates an error
+   */
+  is_error?: boolean;
+  /**
+   * Is Truncated
+   *
+   * Whether additional lines or entries remain beyond this slice.
+   */
+  is_truncated?: boolean;
+  /**
+   * Kind
+   */
+  kind: 'FileReadObservation';
+  /**
+   * Lines Shown
+   *
+   * 1-based inclusive range (start, end) of lines/entries shown.
+   */
+  lines_shown?: [number, number] | null;
+  /**
+   * Path
+   *
+   * The resolved path that was read.
+   */
+  path?: string | null;
+  /**
+   * Total Lines
+   *
+   * Total lines in the file (or total entries in the directory).
+   */
+  total_lines?: number | null;
+};
+
+/**
+ * FileReadTool
+ *
+ * Flat tool for reading files and listing directories.
+ */
+export type FileReadTool = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'FileReadTool';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+  /**
+   * Title
+   */
+  readonly title: string;
+};
+
+/**
+ * FileToolSet
+ *
+ * Flat, single-purpose file toolset.
+ *
+ * Expands to dedicated ``read``, ``edit``, and ``write`` tools (plus ``glob``
+ * and ``grep`` when ``include_search=True``) as a drop-in alternative to the
+ * polymorphic ``FileEditorTool``.
+ *
+ * Usage:
+ * from openhands.tools.file import FileToolSet
+ *
+ * agent = Agent(
+ * llm=llm,
+ * tools=[
+ * Tool(name=TerminalTool.name),
+ * Tool(name=FileToolSet.name),
+ * Tool(name=TaskTrackerTool.name),
+ * ],
+ * )
+ */
+export type FileToolSet = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'FileToolSet';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+  /**
+   * Title
+   */
+  readonly title: string;
+};
+
+/**
  * FileUploadResult
  */
 export type FileUploadResult = {
@@ -6528,6 +6826,113 @@ export type FileUploadResult = {
    * Success
    */
   success?: boolean;
+};
+
+/**
+ * FileWriteAction
+ *
+ * Schema for creating or overwriting a file with complete content.
+ */
+export type FileWriteAction = {
+  /**
+   * Content
+   *
+   * Complete content to write to the file.
+   */
+  content: string;
+  /**
+   * Kind
+   */
+  kind: 'FileWriteAction';
+  /**
+   * Path
+   *
+   * Path to the file to create or overwrite (absolute or relative to the current working directory).
+   */
+  path: string;
+};
+
+/**
+ * FileWriteObservation
+ *
+ * Observation from creating or overwriting a file.
+ */
+export type FileWriteObservation = {
+  /**
+   * Content
+   *
+   * Content returned from the tool as a list of TextContent/ImageContent objects. When there is an error, it should be written in this field.
+   */
+  content?: Array<TextContent | ImageContent>;
+  /**
+   * Is Error
+   *
+   * Whether the observation indicates an error
+   */
+  is_error?: boolean;
+  /**
+   * Is New File
+   *
+   * Whether a new file was created.
+   */
+  is_new_file?: boolean;
+  /**
+   * Kind
+   */
+  kind: 'FileWriteObservation';
+  /**
+   * New Content
+   *
+   * New content written to the file.
+   */
+  new_content?: string | null;
+  /**
+   * Old Content
+   *
+   * Previous content of the file if it existed.
+   */
+  old_content?: string | null;
+  /**
+   * Path
+   *
+   * The resolved path that was written.
+   */
+  path?: string | null;
+};
+
+/**
+ * FileWriteTool
+ *
+ * Flat tool for creating or overwriting complete files.
+ */
+export type FileWriteTool = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'FileWriteTool';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+  /**
+   * Title
+   */
+  readonly title: string;
 };
 
 /**
@@ -11762,6 +12167,15 @@ export type Observation =
       kind: 'openhands__tools__delegate__definition__DelegateObservation-Output__1';
     } & DelegateObservation)
   | ({
+      kind: 'openhands__tools__file__definition__FileEditObservation-Output__1';
+    } & FileEditObservation)
+  | ({
+      kind: 'openhands__tools__file__definition__FileReadObservation-Output__1';
+    } & FileReadObservation)
+  | ({
+      kind: 'openhands__tools__file__definition__FileWriteObservation-Output__1';
+    } & FileWriteObservation)
+  | ({
       kind: 'openhands__tools__file_editor__definition__FileEditorObservation-Output__1';
     } & FileEditorObservation)
   | ({
@@ -16952,6 +17366,18 @@ export type ToolDefinition =
       kind: 'openhands__tools__conversation_mentions__definition__ReadConversationTool-Output__1';
     } & ReadConversationTool)
   | ({
+      kind: 'openhands__tools__file__definition__FileEditTool-Output__1';
+    } & FileEditTool)
+  | ({
+      kind: 'openhands__tools__file__definition__FileReadTool-Output__1';
+    } & FileReadTool)
+  | ({
+      kind: 'openhands__tools__file__definition__FileToolSet-Output__1';
+    } & FileToolSet)
+  | ({
+      kind: 'openhands__tools__file__definition__FileWriteTool-Output__1';
+    } & FileWriteTool)
+  | ({
       kind: 'openhands__tools__file_editor__definition__FileEditorTool-Output__1';
     } & FileEditorTool)
   | ({
@@ -21175,6 +21601,37 @@ export type FetchPluginRequestWritable = {
 };
 
 /**
+ * FileEditTool
+ *
+ * Flat tool for targeted string replacement in an existing file.
+ */
+export type FileEditToolWritable = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'FileEditTool';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+};
+
+/**
  * FileEditorTool
  *
  * A ToolDefinition subclass that automatically initializes a FileEditorExecutor.
@@ -21193,6 +21650,115 @@ export type FileEditorToolWritable = {
    * Kind
    */
   kind: 'FileEditorTool';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+};
+
+/**
+ * FileReadTool
+ *
+ * Flat tool for reading files and listing directories.
+ */
+export type FileReadToolWritable = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'FileReadTool';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+};
+
+/**
+ * FileToolSet
+ *
+ * Flat, single-purpose file toolset.
+ *
+ * Expands to dedicated ``read``, ``edit``, and ``write`` tools (plus ``glob``
+ * and ``grep`` when ``include_search=True``) as a drop-in alternative to the
+ * polymorphic ``FileEditorTool``.
+ *
+ * Usage:
+ * from openhands.tools.file import FileToolSet
+ *
+ * agent = Agent(
+ * llm=llm,
+ * tools=[
+ * Tool(name=TerminalTool.name),
+ * Tool(name=FileToolSet.name),
+ * Tool(name=TaskTrackerTool.name),
+ * ],
+ * )
+ */
+export type FileToolSetWritable = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'FileToolSet';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+};
+
+/**
+ * FileWriteTool
+ *
+ * Flat tool for creating or overwriting complete files.
+ */
+export type FileWriteToolWritable = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'FileWriteTool';
   /**
    * Meta
    */
@@ -24672,6 +25238,18 @@ export type ToolDefinitionWritable =
   | ({
       kind: 'openhands__tools__conversation_mentions__definition__ReadConversationTool-Output__1';
     } & ReadConversationToolWritable)
+  | ({
+      kind: 'openhands__tools__file__definition__FileEditTool-Output__1';
+    } & FileEditToolWritable)
+  | ({
+      kind: 'openhands__tools__file__definition__FileReadTool-Output__1';
+    } & FileReadToolWritable)
+  | ({
+      kind: 'openhands__tools__file__definition__FileToolSet-Output__1';
+    } & FileToolSetWritable)
+  | ({
+      kind: 'openhands__tools__file__definition__FileWriteTool-Output__1';
+    } & FileWriteToolWritable)
   | ({
       kind: 'openhands__tools__file_editor__definition__FileEditorTool-Output__1';
     } & FileEditorToolWritable)
