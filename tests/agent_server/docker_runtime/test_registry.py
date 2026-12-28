@@ -597,7 +597,7 @@ async def test_shutdown_cancels_eviction_and_stops_containers(tmp_path, monkeypa
     assert stopped == [active.container_id]
 
 
-def _build_container(runtime, monkeypatch, conversation_id):
+def _build_container(runtime, monkeypatch, conversation_id, *, rootless=False):
     """Run ``_build_container`` with docker mocked out; return the result and
     the recorded ``docker run`` command with its environment."""
     if runtime.provisioning.load_optional(conversation_id) is None:
@@ -623,6 +623,11 @@ def _build_container(runtime, monkeypatch, conversation_id):
     )
     monkeypatch.setattr(runtime, "_wait_until_ready", lambda container: None)
 
+    monkeypatch.setattr(
+        runtime,
+        "_is_rootless_docker",
+        lambda env: rootless,
+    )
     result = runtime._build_container(conversation_id)
     command, env = commands[0]
     return result, command, env
@@ -650,6 +655,106 @@ def test_container_command_is_hardened_and_mounts_only_its_state(tmp_path, monke
         command.index("HOME") - 1 : command.index("HOME") + 1
     ]
     assert env["OH_SECRET_KEY"] != "outer-key"
+
+
+@pytest.mark.parametrize(
+    ("security_options", "expected"),
+    [
+        ('["name=seccomp","name=rootless"]', True),
+        ('["name=seccomp","name=cgroupns"]', False),
+    ],
+)
+def test_is_rootless_docker_detects_daemon_mode(
+    tmp_path, monkeypatch, security_options, expected
+):
+    runtime = registry(tmp_path, monkeypatch)
+
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(
+            command, 0, stdout=security_options, stderr=""
+        )
+
+    monkeypatch.setattr(
+        "openhands.agent_server.docker_runtime.registry.subprocess.run",
+        fake_run,
+    )
+
+    env = {"DOCKER_HOST": "unix:///run/user/1001/docker.sock"}
+
+    assert runtime._is_rootless_docker(env) is expected
+
+    # Verify that Docker detection uses the configured Docker environment.
+    assert calls[0][1]["env"] == env
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("true", True),
+        ("false", False),
+    ],
+)
+def test_is_rootless_docker_respects_environment_override(
+    tmp_path, monkeypatch, mode, expected
+):
+    runtime = registry(tmp_path, monkeypatch)
+
+    def unexpected_docker_call(*args, **kwargs):
+        pytest.fail("Docker should not be queried when mode is explicitly set")
+
+    monkeypatch.setattr(
+        "openhands.agent_server.docker_runtime.registry.subprocess.run",
+        unexpected_docker_call,
+    )
+
+    assert runtime._is_rootless_docker(
+        {"OH_DOCKER_ROOTLESS_MODE": mode}
+    ) is expected
+
+
+def test_is_rootless_docker_rejects_invalid_override(tmp_path, monkeypatch):
+    runtime = registry(tmp_path, monkeypatch)
+
+    with pytest.raises(ValueError, match="OH_DOCKER_ROOTLESS_MODE"):
+        runtime._is_rootless_docker(
+            {"OH_DOCKER_ROOTLESS_MODE": "sometimes"}
+        )
+
+
+@pytest.mark.parametrize(
+    ("rootless", "expected_user"),
+    [
+        (True, "0:0"),
+        (False, "1001:1002"),
+    ],
+)
+def test_container_command_uses_correct_user(
+    tmp_path, monkeypatch, rootless, expected_user
+):
+    runtime = registry(tmp_path, monkeypatch)
+
+    monkeypatch.setattr(
+        "openhands.agent_server.docker_runtime.registry.os.getuid",
+        lambda: 1001,
+    )
+    monkeypatch.setattr(
+        "openhands.agent_server.docker_runtime.registry.os.getgid",
+        lambda: 1002,
+    )
+
+    _, command, _ = _build_container(
+        runtime, monkeypatch, uuid4(), rootless=rootless
+    )
+
+    user_index = command.index("--user")
+
+    assert command[user_index + 1] == expected_user
+    assert command[command.index("--cap-drop") + 1] == "ALL"
+    assert "no-new-privileges" in command
+    assert "--cap-add" not in command
 
 
 def test_container_gets_the_hosts_experimental_feature_switches(tmp_path, monkeypatch):
@@ -1197,17 +1302,20 @@ async def test_startup_prune_skips_runtime_deleted_mid_listing(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_resume_after_prune_mounts_a_fresh_cache_location(tmp_path, monkeypatch):
+async def test_resume_after_prune_mounts_a_fresh_cache_location(
+    tmp_path, monkeypatch
+):
     runtime = registry(tmp_path, monkeypatch)
     conversation_id, kept = seed_runtime(runtime)
     await runtime.reclaimer.start()
     await reclaimed(runtime)
-    commands = capture_docker_run(runtime, monkeypatch)
 
-    runtime._build_container(conversation_id)
+    _, command, _ = _build_container(
+        runtime, monkeypatch, conversation_id
+    )
 
     persistence = runtime.provisioning.runtime_dir(conversation_id) / "persistence"
-    assert f"{persistence}:/var/openhands/.openhands" in mounts(commands[0][0])
+    assert f"{persistence}:/var/openhands/.openhands" in mounts(command)
     assert not (persistence / ".cache").exists()
     assert_kept(kept)
 
@@ -1250,11 +1358,11 @@ def test_container_writes_no_core_dumps(tmp_path, monkeypatch):
     runtime = registry(tmp_path, monkeypatch)
     conversation_id = uuid4()
     runtime.provisioning.create(conversation_id)
-    commands = capture_docker_run(runtime, monkeypatch)
 
-    runtime._build_container(conversation_id)
+    _, command, _ = _build_container(
+        runtime, monkeypatch, conversation_id
+    )
 
-    command, _ = commands[0]
     assert ["--ulimit", "core=0"] == command[
         command.index("--ulimit") : command.index("--ulimit") + 2
     ]
@@ -1307,11 +1415,11 @@ def test_container_options_override_the_host_limits(
     conversation_id = uuid4()
     identity = runtime.provisioning.create(conversation_id)
     runtime.provisioning.save(identity.model_copy(update={"container": options}))
-    commands = capture_docker_run(runtime, monkeypatch)
 
-    runtime._build_container(conversation_id)
+    _, command, env = _build_container(
+        runtime, monkeypatch, conversation_id
+    )
 
-    command, env = commands[0]
     assert ["--memory", memory] == command[
         command.index("--memory") : command.index("--memory") + 2
     ]
