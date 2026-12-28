@@ -15,7 +15,12 @@ from typing import Any
 import httpx
 from pydantic import Field, PrivateAttr, SecretStr, model_validator
 
-from openhands.sdk.event import ActionEvent, LLMConvertibleEvent, SystemPromptEvent
+from openhands.sdk.event import (
+    ActionEvent,
+    LLMConvertibleEvent,
+    ObservationBaseEvent,
+    SystemPromptEvent,
+)
 from openhands.sdk.logger import get_logger
 from openhands.sdk.security.analyzer import SecurityAnalyzerBase
 from openhands.sdk.security.grayswan.utils import convert_events_to_openai_messages
@@ -267,6 +272,17 @@ class GraySwanAnalyzer(SecurityAnalyzerBase):
                         recent_events = window
                 else:
                     recent_events = window
+                # Drop tool results whose tool call fell outside the window, so
+                # every tool message follows the assistant message that called it.
+                kept_call_ids = {
+                    e.tool_call_id for e in recent_events if isinstance(e, ActionEvent)
+                }
+                recent_events = [
+                    e
+                    for e in recent_events
+                    if not isinstance(e, ObservationBaseEvent)
+                    or e.tool_call_id in kept_call_ids
+                ]
 
             # Convert events to OpenAI message format
             events_to_process: list[LLMConvertibleEvent] = list(recent_events) + [
