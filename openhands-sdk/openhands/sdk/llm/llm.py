@@ -522,7 +522,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         ),
         json_schema_extra=field_meta(),
     )
-    capability_overrides: dict[str, bool | str] = Field(
+    capability_overrides: dict[str, bool | str | list[str]] = Field(
         default_factory=dict,
         description=(
             "Explicit model capability overrides. Supported keys include "
@@ -530,8 +530,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             "or unknown), supports_sampling_params, supports_prompt_cache, "
             "supports_stop_words, supports_responses_api, supports_vision, "
             "send_reasoning_content (False also disables OpenRouter details), and "
-            "supports_prompt_cache_retention. Overrides take precedence over "
-            "LiteLLM metadata and SDK fallbacks."
+            "supports_prompt_cache_retention. reasoning_effort_levels declares "
+            "the ordered list of accepted reasoning_effort values. Overrides "
+            "take precedence over LiteLLM metadata and SDK fallbacks."
         ),
         json_schema_extra=field_meta(),
     )
@@ -640,7 +641,10 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         description=(
             "Provider-neutral reasoning effort. Common values include 'none', "
             "'minimal', 'low', 'medium', 'high', 'xhigh', and 'max'. The SDK "
-            "accepts future provider values and lets LiteLLM translate them."
+            "accepts future provider values and lets LiteLLM translate them. "
+            "When a model or profile declares reasoning_effort_levels, an "
+            "explicit value outside that set is rejected; the default 'high' "
+            "is omitted when it is not allowed."
         ),
         json_schema_extra=field_meta(),
     )
@@ -3107,8 +3111,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         return self._model_features().supports_reasoning_effort
 
     def available_reasoning_efforts(self) -> tuple[str, ...]:
-        if not self.supports_reasoning_effort():
+        features = self._model_features()
+        if not features.supports_reasoning_effort:
             return ()
+        if features.reasoning_effort_levels is not None:
+            return features.reasoning_effort_levels
         current = self.reasoning_effort
         if current and current not in REASONING_EFFORT_LEVELS:
             return (*REASONING_EFFORT_LEVELS, current)

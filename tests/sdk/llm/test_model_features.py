@@ -420,6 +420,42 @@ def test_metadata_false_takes_precedence_over_name_fallbacks():
     assert features.supports_responses_api is False
 
 
+def test_reasoning_effort_levels_resolution_and_precedence():
+    proxy = get_features(
+        "litellm_proxy/custom-alias",
+        model_info={
+            "_capability_source": "proxy",
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["Low", "Medium", "High"],
+        },
+    )
+    assert proxy.reasoning_effort_levels == ("low", "medium", "high")
+    assert proxy.sources["reasoning_effort_levels"] == "endpoint"
+
+    overridden = get_features(
+        "litellm_proxy/custom-alias",
+        model_info={
+            "_capability_source": "proxy",
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["low", "medium", "high"],
+        },
+        overrides={"reasoning_effort_levels": ["low", "high"]},
+    )
+    assert overridden.reasoning_effort_levels == ("low", "high")
+    assert overridden.sources["reasoning_effort_levels"] == "caller"
+
+    # LiteLLM registry metadata is discovery, not an endpoint declaration.
+    litellm_meta = get_features(
+        "litellm_proxy/custom-alias",
+        model_info={
+            "_capability_source": "litellm",
+            "supports_reasoning_effort": True,
+            "reasoning_effort_levels": ["low"],
+        },
+    )
+    assert litellm_meta.reasoning_effort_levels is None
+
+
 def test_capability_overrides_take_precedence_over_metadata():
     features = get_features(
         "proxy/future-model",

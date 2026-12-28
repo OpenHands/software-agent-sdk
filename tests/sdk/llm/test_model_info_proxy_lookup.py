@@ -23,6 +23,7 @@ from litellm import model_cost
 from pydantic import SecretStr
 
 from openhands.sdk.llm import LLM
+from openhands.sdk.llm.exceptions import LLMBadRequestError
 from openhands.sdk.llm.options.chat_options import select_chat_options
 from openhands.sdk.llm.utils.model_info import (
     _get_model_info_from_litellm_proxy,
@@ -507,6 +508,36 @@ def test_no_reasoning_allowance_without_emitted_enabled_effort(
 
 
 # --- proxy-advertised request params (issue #5499) ---
+
+
+def test_proxy_model_info_advertises_reasoning_effort_levels(local_proxy):
+    url, payload, _ = local_proxy
+    payload["data"] = [
+        {
+            "model_name": "bounded-local-test",
+            "model_info": {
+                "supports_reasoning_effort": True,
+                "reasoning_effort_levels": ["low", "medium", "high"],
+            },
+        }
+    ]
+    llm = LLM(
+        model="litellm_proxy/bounded-local-test",
+        base_url=url,
+        api_key="local-only",
+        reasoning_effort="high",
+    )
+    options = select_chat_options(llm, {}, has_tools=False)
+    assert options["reasoning_effort"] == "high"
+
+    unsupported = LLM(
+        model="litellm_proxy/bounded-local-test",
+        base_url=url,
+        api_key="local-only",
+        reasoning_effort="max",
+    )
+    with pytest.raises(LLMBadRequestError, match="low, medium, high"):
+        select_chat_options(unsupported, {}, has_tools=False)
 
 
 @pytest.fixture

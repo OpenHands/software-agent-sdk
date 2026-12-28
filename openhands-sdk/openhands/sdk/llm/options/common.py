@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from openhands.sdk.llm.exceptions import LLMBadRequestError
+
 
 if TYPE_CHECKING:
     from openhands.sdk.llm.llm import LLM
+    from openhands.sdk.llm.utils.model_features import ModelFeatures
 
 
 def apply_defaults_if_absent(
@@ -55,6 +58,28 @@ def apply_extra_body(user_kwargs: dict[str, Any], llm: LLM) -> dict[str, Any]:
     if llm.litellm_extra_body:
         out["extra_body"] = llm.litellm_extra_body
     return out
+
+
+def resolve_reasoning_effort(llm: LLM, model_features: ModelFeatures) -> str | None:
+    """Return the validated reasoning effort for a request.
+
+    Explicitly declared model/profile effort values are authoritative: an
+    unsupported configured value fails clearly instead of being forwarded.
+    When no value set is declared, existing behavior is preserved.
+    """
+    requested = llm.reasoning_effort
+    if not model_features.supports_reasoning_effort or requested is None:
+        return None
+    levels = model_features.reasoning_effort_levels
+    if levels is not None and requested not in levels:
+        if requested == "high":
+            return None
+        allowed = ", ".join(levels) if levels else "(none)"
+        raise LLMBadRequestError(
+            f"Reasoning effort {requested!r} is not supported for "
+            f"model {llm.model!r}. Declared reasoning-effort levels: {allowed}."
+        )
+    return requested
 
 
 def is_openrouter(llm: LLM) -> bool:
