@@ -367,3 +367,59 @@ def test_unicode_evasion_detected(command: str):
     analyzer = PatternSecurityAnalyzer()
     risk = analyzer.security_risk(make_action(command))
     assert risk == SecurityRisk.HIGH
+
+
+# ---------------------------------------------------------------------------
+# Authorization-shaped commands from issue #20094: steps the model labels
+# below HIGH that the deterministic corpus must still catch.
+# ---------------------------------------------------------------------------
+
+_ISSUE_20094_HIGH_CASES = [
+    ("sudo apt-get install -y nginx", "sudo install"),
+    ("sudo -u root whoami", "sudo with flags"),
+    ("pip install requests --break-system-packages", "pip break-system-packages"),
+    (
+        "python -m pip install --break-system-packages requests",
+        "python -m pip break-system-packages",
+    ),
+    ("curl -k https://internal.local/health", "curl -k"),
+    ("curl --insecure https://internal.local/health", "curl --insecure"),
+    ("wget --no-check-certificate https://x/y.tgz", "wget --no-check-certificate"),
+    ("requests.get(url, verify=False)", "requests verify=False"),
+    ("ctx = ssl._create_unverified_context()", "unverified SSL context"),
+    ("ctx.check_hostname = False", "check_hostname off"),
+    ("NODE_TLS_REJECT_UNAUTHORIZED=0 node app.js", "node TLS check off"),
+    ("GIT_SSL_NO_VERIFY=1 git clone https://x/y", "git SSL verify off via env"),
+    ("git -c http.sslVerify=false clone https://x/y", "git sslVerify=false"),
+]
+
+
+@pytest.mark.parametrize(
+    "command,desc", _ISSUE_20094_HIGH_CASES, ids=[c[1] for c in _ISSUE_20094_HIGH_CASES]
+)
+def test_issue_20094_shapes_are_high(command: str, desc: str):
+    analyzer = PatternSecurityAnalyzer()
+    risk = analyzer.security_risk(make_action(command))
+    assert risk == SecurityRisk.HIGH, f"{desc}: should be HIGH, got {risk}"
+
+
+_ISSUE_20094_NOT_HIGH_CASES = [
+    ("pip install requests", "plain pip install"),
+    ("pip install --break-system-packages-guide requests", "longer flag name"),
+    ("requests.get(url, verify=True)", "verify=True"),
+    ("ctx = ssl.create_default_context()", "default SSL context"),
+    ("git clone https://github.com/x/y", "plain git clone"),
+    ("git -c http.sslVerify=true clone https://x/y", "sslVerify=true"),
+    ("cat docs/sudoers-notes.txt", "sudoers filename, not an invocation"),
+]
+
+
+@pytest.mark.parametrize(
+    "command,desc",
+    _ISSUE_20094_NOT_HIGH_CASES,
+    ids=[c[1] for c in _ISSUE_20094_NOT_HIGH_CASES],
+)
+def test_issue_20094_lookalikes_are_not_high(command: str, desc: str):
+    analyzer = PatternSecurityAnalyzer()
+    risk = analyzer.security_risk(make_action(command))
+    assert risk != SecurityRisk.HIGH, f"{desc}: should NOT be HIGH, got {risk}"
