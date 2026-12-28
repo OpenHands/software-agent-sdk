@@ -131,6 +131,7 @@ from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.files import atomic_write_text
 from openhands.sdk.utils.pydantic_secrets import cipher_context, client_context
 from openhands.sdk.workspace import LocalWorkspace
+from openhands.tools.task.recovery import TaskStore, recover_persisted_tasks
 
 
 LEASE_RENEW_INTERVAL_SECONDS = 15.0
@@ -1486,6 +1487,26 @@ class EventService:
                 "Failed to initialize git repository at %s: %s", working_dir, e
             )
 
+    def _recover_subagent_tasks(self) -> None:
+        subagents_dir = self.conversation_dir / "subagents"
+        if not subagents_dir.is_dir():
+            return
+        conversation = self.get_conversation()
+        with conversation.state as state:
+            recovery = recover_persisted_tasks(
+                state,
+                TaskStore(
+                    LocalFileStore(str(subagents_dir)),
+                    parent_conversation_id=state.id,
+                    write_guard=self._write_guard,
+                ),
+                write_guard=self._write_guard,
+            )
+            for observation in recovery.observations:
+                conversation._on_event(observation)
+            if recovery.observations:
+                state.rebuild_view()
+
     async def start(self):
         # Store the main event loop for cross-thread communication
         self._main_loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
@@ -1687,6 +1708,8 @@ class EventService:
         # the pod during long conn.prompt() calls.
         self._setup_acp_activity_heartbeat(self._conversation.agent)
 
+        # Reconcile children before generic recovery consumes their tool calls.
+        await self.run_state_op(self._recover_subagent_tasks)
         await self.run_state_op(self._recover_stale_running_status)
 
         # Likewise, no goal loop survives a reload: a last goal status that is
