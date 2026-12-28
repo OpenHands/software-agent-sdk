@@ -112,6 +112,46 @@ def test_read_file_offset_beyond_length(tmp_path):
     assert "beyond" in obs.text.lower()
 
 
+def test_read_file_empty_file_default_offset(tmp_path):
+    """Reading an empty file with the default offset succeeds with empty content."""
+    empty_file = tmp_path / "__init__.py"
+    empty_file.write_text("")
+
+    executor = ReadFileExecutor(workspace_root=str(tmp_path))
+    obs = executor(ReadFileAction(file_path="__init__.py"))
+
+    assert not obs.is_error
+    assert obs.file_path == str(empty_file)
+    assert obs.file_content == ""
+    assert obs.total_lines == 0
+    assert obs.is_truncated is False
+    assert obs.lines_shown is None
+
+
+def test_read_file_empty_file_nonzero_offset_is_error(tmp_path):
+    """An explicit offset > 0 on an empty file still reports beyond-length error."""
+    empty_file = tmp_path / "__init__.py"
+    empty_file.write_text("")
+
+    executor = ReadFileExecutor(workspace_root=str(tmp_path))
+    obs = executor(ReadFileAction(file_path="__init__.py", offset=1))
+
+    assert obs.is_error
+    assert "beyond" in obs.text.lower()
+
+
+def test_read_file_offset_equal_to_line_count_is_error(tmp_path):
+    """An offset equal to a non-empty file's line count still returns an error."""
+    test_file = tmp_path / "two_lines.txt"
+    test_file.write_text("line 1\nline 2\n")
+
+    executor = ReadFileExecutor(workspace_root=str(tmp_path))
+    obs = executor(ReadFileAction(file_path="two_lines.txt", offset=2))
+
+    assert obs.is_error
+    assert "beyond" in obs.text.lower()
+
+
 def test_declared_resources_locks_on_file_path(fake_conv_state):
     """declared_resources returns a file-path key for per-file locking."""
     tool = ReadFileTool.create(conv_state=fake_conv_state)[0]
