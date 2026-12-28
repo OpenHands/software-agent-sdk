@@ -8,6 +8,9 @@ from openhands.sdk.event.condenser import (
 from openhands.sdk.event.confirmation import (
     ConfirmationDecision,
     ConfirmationDecisionEvent,
+    SubAgentActionSummary,
+    SubAgentConfirmationRequest,
+    SubAgentConfirmationResolved,
 )
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.hook_execution import HookExecutionEvent
@@ -65,6 +68,9 @@ __all__ = [
     "CondensationSummaryEvent",
     "ConfirmationDecision",
     "ConfirmationDecisionEvent",
+    "SubAgentActionSummary",
+    "SubAgentConfirmationRequest",
+    "SubAgentConfirmationResolved",
     "ConversationStateUpdateEvent",
     "HookExecutionEvent",
     "LLMCompletionLogEvent",

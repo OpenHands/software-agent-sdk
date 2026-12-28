@@ -318,6 +318,8 @@ class LocalConversation(BaseConversation):
     _failed_mcp_servers: set[str]
     _mcp_config_from_parent: bool
     _llm_call_context: LLMCallContext
+    _subagent_confirmation_handler: Any = None
+    _external_event_lock: threading.Lock | None = None
 
     def __init__(
         self,
@@ -2894,6 +2896,20 @@ class LocalConversation(BaseConversation):
     def _on_event_with_state_lock(self, event: Event) -> None:
         """Emit an event while holding the conversation state lock."""
         with self._state:
+            self._on_event(event)
+
+    def set_subagent_confirmation_handler(self, handler: Any | None) -> None:
+        self._subagent_confirmation_handler = handler
+
+    def get_subagent_confirmation_handler(self) -> Any | None:
+        return self._subagent_confirmation_handler
+
+    def emit_external_event(self, event: Event) -> None:
+        lock = self._external_event_lock
+        if lock is None:
+            lock = threading.Lock()
+            self._external_event_lock = lock
+        with lock:
             self._on_event(event)
 
     @contextlib.asynccontextmanager

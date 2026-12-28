@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
@@ -35,6 +35,7 @@ from openhands.agent_server.models import (
     EventPage,
     EventSortOrder,
     StoredConversation,
+    SubAgentConfirmationResponseRequest,
 )
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
@@ -94,6 +95,7 @@ from openhands.sdk.credential import (
     HttpVersionedCredentialBinding,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import Invalid, NotFound
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -101,6 +103,9 @@ from openhands.sdk.event import (
     ObservationEvent,
     ReactionEvent,
     StreamingDeltaEvent,
+    SubAgentActionSummary,
+    SubAgentConfirmationRequest,
+    SubAgentConfirmationResolved,
     UserRejectObservation,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
@@ -288,6 +293,19 @@ def _without_agent_context_secret(
 
 
 @dataclass
+class _PendingSubAgentConfirmation:
+    sub_conversation_id: str
+    task_id: str
+    action_ids: list[str]
+    answered: threading.Event = field(default_factory=threading.Event)
+    decision: bool | None = None
+    reason: str | None = None
+    outcome: Literal["approved", "rejected", "stale", "interrupted", "timeout"] = (
+        "rejected"
+    )
+
+
+@dataclass
 class EventService:
     """
     Event service for a conversation running locally, analogous to a conversation
@@ -378,6 +396,12 @@ class EventService:
     _run_heartbeat_task: asyncio.Task | None = field(default=None, init=False)
     # Subscribers attached at startup; later ones (e.g. websockets) are external.
     _internal_subscriber_ids: set[UUID] = field(default_factory=set, init=False)
+    _subagent_confirmation_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False
+    )
+    _pending_subagent_confirmations: dict[str, _PendingSubAgentConfirmation] = field(
+        default_factory=dict, init=False
+    )
 
     @property
     def conversation_dir(self):
@@ -1651,6 +1675,9 @@ class EventService:
             if not streaming_enabled:
                 conversation.set_token_callbacks(None)
         self._conversation = conversation
+        conversation.set_subagent_confirmation_handler(
+            self._handle_subagent_confirmation
+        )
         if isinstance(conversation.agent, ACPAgent):
             for secret_name, binding in self.credential_bindings.items():
                 conversation.agent.activate_file_credential_binding(
@@ -2519,6 +2546,104 @@ class EventService:
         else:
             await self.reject_pending_actions(request.reason)
 
+    def _handle_subagent_confirmation(
+        self,
+        task_id: str,
+        sub_conversation: Any,
+        pending: list[ActionEvent],
+        subagent_type: str = "",
+    ) -> bool | None:
+        conversation = self._conversation
+        if conversation is None:
+            return False
+        sub_id = str(sub_conversation.id)
+        actions = [
+            SubAgentActionSummary(
+                action_id=action.id,
+                tool_name=action.tool_name,
+                arguments=(
+                    action.action.model_dump(mode="json")
+                    if action.action is not None
+                    else {}
+                ),
+                security_risk=str(
+                    getattr(action.security_risk, "value", action.security_risk)
+                ),
+            )
+            for action in pending
+        ]
+        entry = _PendingSubAgentConfirmation(
+            sub_conversation_id=sub_id,
+            task_id=task_id,
+            action_ids=[action.id for action in pending],
+        )
+        with self._subagent_confirmation_lock:
+            if self._closing:
+                return False
+            self._pending_subagent_confirmations[sub_id] = entry
+        try:
+            conversation.emit_external_event(
+                SubAgentConfirmationRequest(
+                    sub_conversation_id=sub_id,
+                    task_id=task_id,
+                    subagent_type=subagent_type,
+                    actions=actions,
+                )
+            )
+            entry.answered.wait()
+        finally:
+            with self._subagent_confirmation_lock:
+                self._pending_subagent_confirmations.pop(sub_id, None)
+            with suppress(Exception):
+                conversation.emit_external_event(
+                    SubAgentConfirmationResolved(
+                        sub_conversation_id=sub_id,
+                        action_ids=entry.action_ids,
+                        outcome=entry.outcome,
+                        reason=entry.reason,
+                    )
+                )
+        if entry.outcome in ("interrupted", "timeout"):
+            return None
+        return bool(entry.decision)
+
+    def _reject_open_subagent_confirmations(
+        self,
+        outcome: Literal[
+            "approved", "rejected", "stale", "interrupted", "timeout"
+        ] = "interrupted",
+        reason: str = "The parent conversation interrupted the sub-agent approval.",
+    ) -> None:
+        with self._subagent_confirmation_lock:
+            for entry in self._pending_subagent_confirmations.values():
+                if not entry.answered.is_set():
+                    entry.decision = False
+                    entry.reason = reason
+                    entry.outcome = outcome
+                    entry.answered.set()
+
+    async def respond_to_subagent_confirmation(
+        self,
+        sub_conversation_id: str,
+        request: SubAgentConfirmationResponseRequest,
+    ) -> None:
+        if not self._conversation:
+            raise ServiceInactive()
+        with self._subagent_confirmation_lock:
+            entry = self._pending_subagent_confirmations.get(sub_conversation_id)
+            if entry is None:
+                raise NotFound(
+                    f"No pending sub-agent confirmation for {sub_conversation_id}"
+                )
+            if entry.answered.is_set():
+                raise Invalid("That sub-agent confirmation has already been answered.")
+            if list(request.action_ids) != entry.action_ids:
+                raise Invalid("action_ids do not match the pending actions.")
+            entry.decision = request.accept
+            entry.reason = request.reason
+            entry.outcome = "approved" if request.accept else "rejected"
+            entry.answered.set()
+
     async def react(
         self,
         emoji: str,
@@ -2599,6 +2724,7 @@ class EventService:
 
     async def pause(self):
         if self._conversation:
+            self._reject_open_subagent_confirmations()
             self._explicit_interrupt_generation += 1
             self._rerun_requested = False
             self._acp_internal_rerun_requested = False
@@ -2617,6 +2743,7 @@ class EventService:
         back to :meth:`pause`.
         """
         if self._conversation:
+            self._reject_open_subagent_confirmations()
             if not internal_acp_rerun:
                 self._explicit_interrupt_generation += 1
                 self._rerun_requested = False
@@ -2777,6 +2904,7 @@ class EventService:
 
     async def close(self):
         self._closing = True
+        self._reject_open_subagent_confirmations()
         if self._auto_title_task is not None:
             self._auto_title_task.cancel()
             with suppress(asyncio.CancelledError):

@@ -74,6 +74,9 @@ class Task(BaseModel):
 
     id: str = Field(description="Unique identifier of the task.")
     status: TaskStatus = Field(description="Task status.")
+    subagent_type: str = Field(
+        default="default", description="Subagent type requested for this task."
+    )
     conversation_id: uuid.UUID = Field(
         description="Conversation ID. Used to identify the conversation."
     )
@@ -259,6 +262,7 @@ class TaskManager:
                 update={
                     "conversation": conversation,
                     "status": TaskStatus.RUNNING,
+                    "subagent_type": subagent_type,
                 }
             )
 
@@ -313,6 +317,7 @@ class TaskManager:
                 conversation_id=conversation_id,
                 conversation=sub_conversation,
                 status=TaskStatus.RUNNING,
+                subagent_type=subagent_type,
             )
             return self._tasks[task_id]
 
@@ -497,12 +502,37 @@ class TaskManager:
                 break
 
             if self._confirmation_handler is None:
-                fail_closed += len(pending)
-                conversation.reject_pending_actions(
-                    "Action requires interactive confirmation, which is "
-                    "unavailable during sub-agent delegation."
+                server_handler = (
+                    self.parent_conversation.get_subagent_confirmation_handler()
                 )
-                conversation.run()
+                if server_handler is None:
+                    fail_closed += len(pending)
+                    conversation.reject_pending_actions(
+                        "Action requires interactive confirmation, which is "
+                        "unavailable during sub-agent delegation."
+                    )
+                    conversation.run()
+                else:
+                    task = self._tasks.get(task_id)
+                    approval = server_handler(
+                        task_id,
+                        conversation,
+                        pending,
+                        task.subagent_type if task is not None else "",
+                    )
+                    if approval is None:
+                        conversation.reject_pending_actions(
+                            "Sub-agent confirmation was interrupted."
+                        )
+                        break
+                    if approval:
+                        conversation.decide_pending_actions(True)
+                        conversation.run()
+                    else:
+                        conversation.decide_pending_actions(
+                            False, "User rejected the actions"
+                        )
+                        conversation.run()
             elif self._confirmation_handler(task_id, pending):
                 conversation.run()
             else:
