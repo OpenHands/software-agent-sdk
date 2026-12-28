@@ -19,6 +19,8 @@ Usage: client.py MODE
   restart     the server goes away: an HTTP server restarts (one that
               answers `server/discover`, one that only does the handshake),
               the stdio server exits; the next calls should reach the server.
+  concurrent  a stateful HTTP server with a tool-level JSON-RPC error, then
+              concurrent read-only calls across a restart and tool rename.
   config      MCPServer validation, secret handling, config shapes, tool
               schemas, argument validation and tool serialization.
 """
@@ -31,6 +33,7 @@ import subprocess
 import sys
 import time
 from base64 import urlsafe_b64encode
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from sdk_verify import emit, run_paths
@@ -351,6 +354,63 @@ try:
             time.sleep(1.5)
             out["stdio_after_exit"] = call(client, "counter")
             out["stdio_after_exit_again"] = call(client, "counter")
+
+    elif mode == "concurrent":
+        port = free_port()
+        log = run / "recovery-tool-requests.log"
+        server_args = ("http", port, "--handshake-only", "--recovery-log", str(log))
+        proc = start(*server_args)
+        announced: list[str] = []
+        with create_mcp_tools(
+            {"web": MCPServer(url=f"http://127.0.0.1:{port}/mcp")},
+            on_tools_changed=lambda tools: announced.extend(t.name for t in tools),
+        ) as client:
+
+            def session_id() -> str | None:
+                text, error = call(client, "session")
+                return None if error else json.loads(payload(text))["session_id"]
+
+            queries = {"add": {"a": 1, "b": 2}, "reverse": {"text": "abc"}}
+
+            def concurrent_reads():
+                log.write_text("")
+                with ThreadPoolExecutor(max_workers=len(queries)) as pool:
+                    futures = [
+                        pool.submit(call, client, name, **args)
+                        for name, args in queries.items()
+                    ]
+                    results = [future.result() for future in futures]
+                return results, sorted(log.read_text().splitlines())
+
+            original_session = session_id()
+            out["application_error"] = call(client, "fail")
+            before_restart = session_id()
+            out["application_session_preserved"] = (
+                original_session is not None and before_restart == original_session
+            )
+            healthy, out["healthy_sent"] = concurrent_reads()
+            out["healthy_reads_succeeded"] = all(not error for _, error in healthy)
+            proc.kill()
+            proc.wait()
+            start(*server_args, "--rename-echo")
+            results, sent = concurrent_reads()
+            out["parallel_results"] = results
+            out["localized_error"] = any(
+                error and "Session inconnue" in text for text, error in results
+            )
+            out["sent"] = sent
+            out["at_most_once"] = bool(sent) and all(
+                sent.count(name) <= 1 for name in queries
+            )
+            after_restart = session_id()
+            out["recovered"] = (
+                after_restart is not None and after_restart != before_restart
+            )
+            out["announced"] = announced
+            names = {tool.name for tool in client.tools}
+            out["old_name_removed"] = "echo" not in names
+            if "echo_v2" in names:
+                out["renamed_call"] = call(client, "echo_v2", text="ready")
 
     elif mode == "config":
         from openhands.sdk.utils.cipher import Cipher

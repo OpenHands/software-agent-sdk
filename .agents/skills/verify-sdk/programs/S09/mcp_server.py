@@ -3,13 +3,16 @@
 Usage: mcp_server.py [stdio | http PORT | sse PORT] [--name NAME]
                      [--slow-start SECONDS] [--fail-start]
                      [--oauth [--no-metadata]] [--fail-first-call]
-                     [--handshake-only] [--payload-tools] [--shadow-terminal]
+                     [--handshake-only] [--recovery-log PATH] [--rename-echo]
+                     [--payload-tools] [--shadow-terminal]
 
 --fail-first-call (http only) answers the first tools/call with HTTP 503,
 a transient gateway error.
 --handshake-only (http only) answers `server/discover` with JSON-RPC
 "Method not found", as a server without that method does, so a client can
-only use the `initialize` handshake.
+only use the `initialize` handshake. With --recovery-log, it records tool
+requests, returns a JSON-RPC application error for `fail`, and localizes the
+real HTTP 404 for an unknown session. --rename-echo registers `echo_v2`.
 
 Tools: echo, add, getenv, counter (per-process state), session (the MCP
 session id of the call and how many calls that session made), nested (a nested
@@ -34,6 +37,7 @@ import threading
 import time
 from typing import Annotated
 
+import anyio
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_context, get_http_headers
 from fastmcp.utilities.types import Image
@@ -69,7 +73,7 @@ class Config(BaseModel):
     limits: Limits
 
 
-@mcp.tool()
+@mcp.tool(name="echo_v2" if "--rename-echo" in args else "echo")
 def echo(text: Annotated[str, Field(description="Text to echo back.")]) -> str:
     """Echo the text."""
     return f"echo: {text}"
@@ -322,17 +326,39 @@ if __name__ == "__main__":
         from starlette.middleware.base import BaseHTTPMiddleware
         from starlette.responses import JSONResponse
 
+        recovery_log = (
+            args[args.index("--recovery-log") + 1] if "--recovery-log" in args else None
+        )
+
         class NoDiscover(BaseHTTPMiddleware):
             async def dispatch(self, request, call_next):
-                raw = await request.body()
-                if b"server/discover" in raw:
+                body = json.loads(await request.body() or b"{}")
+
+                def rpc_error(code, message, status=200):
                     return JSONResponse(
                         {
                             "jsonrpc": "2.0",
-                            "id": json.loads(raw).get("id"),
-                            "error": {"code": -32601, "message": "Method not found"},
-                        }
+                            "id": body.get("id"),
+                            "error": {"code": code, "message": message},
+                        },
+                        status_code=status,
                     )
+
+                if body.get("method") == "server/discover":
+                    return rpc_error(-32601, "Method not found")
+                if recovery_log and body.get("method") == "tools/call":
+                    tool = body["params"]["name"]
+                    async with await anyio.open_file(recovery_log, "a") as log:
+                        await log.write(f"{tool}\n")
+                    if tool == "fail":
+                        return rpc_error(-32602, "Invalid session id: abc")
+                    response = await call_next(request)
+                    if (
+                        response.status_code == 404
+                        and "mcp-session-id" in request.headers
+                    ):
+                        return rpc_error(-32001, "Session inconnue", status=404)
+                    return response
                 return await call_next(request)
 
         app = mcp.http_app(path="/mcp")

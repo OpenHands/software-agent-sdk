@@ -3,7 +3,7 @@
 import asyncio
 import inspect
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 import httpx2
@@ -18,7 +18,11 @@ from mcp.shared._httpx_utils import create_mcp_http_client
 from pydantic import ValidationError
 
 from openhands.sdk.logger import get_logger
-from openhands.sdk.mcp.client import MCPClient, ToolsReconciledCallback
+from openhands.sdk.mcp.client import (
+    MCPClient,
+    ToolsChangedCallback,
+    ToolsReconciledCallback,
+)
 from openhands.sdk.mcp.config import (
     MCPOAuthAuthCredential,
     MCPOAuthAuthentication,
@@ -38,9 +42,6 @@ MCPOAuthFactory = Callable[
     [str, MCPServer, MCPOAuthAuthCredential, AsyncKeyValue | None],
     OAuth | None,
 ]
-
-# Backward-compatible callback that reports only newly added tools.
-ToolsChangedCallback = Callable[[Sequence[MCPToolDefinition]], None]
 
 
 class MCPToolProvider(Protocol):
@@ -271,7 +272,18 @@ async def log_handler(message: LogMessage):
 async def _connect_and_list_tools(client: MCPClient) -> None:
     """Connect to MCP server and populate client._tools."""
     await client.connect()
-    await _refresh_tools(client)
+    async with client._tools_refresh_lock:
+        await _refresh_tools(client)
+
+
+async def _refresh_tools_on_change(client: MCPClient) -> None:
+    async with client._tools_refresh_lock:
+        if not client._closed:
+            await _refresh_tools(
+                client,
+                client._tools_changed_callback,
+                client._tools_reconciled_callback,
+            )
 
 
 async def _refresh_tools(
@@ -350,15 +362,10 @@ class _ToolListChangedHandler(MessageHandler):
     subscribing, the client never re-lists and the new tools stay invisible.
     """
 
-    def __init__(
-        self,
-        client: MCPClient,
-        on_tools_changed: ToolsChangedCallback | None = None,
-    ):
+    _client: MCPClient
+
+    def __init__(self):
         super().__init__()
-        self._client = client
-        self._on_tools_changed = on_tools_changed
-        self._refresh_lock = asyncio.Lock()
         self._refresh_tasks: set[asyncio.Task[None]] = set()
 
     async def on_tool_list_changed(
@@ -375,16 +382,8 @@ class _ToolListChangedHandler(MessageHandler):
         task.add_done_callback(self._refresh_tasks.discard)
 
     async def _refresh_tools(self) -> None:
-        client = self._client
         try:
-            async with self._refresh_lock:
-                if client._closed:
-                    return
-                await _refresh_tools(
-                    client,
-                    self._on_tools_changed,
-                    client._tools_reconciled_callback,
-                )
+            await _refresh_tools_on_change(self._client)
         except Exception:
             logger.warning(
                 "Failed to refresh MCP tools after list_changed notification",
@@ -434,12 +433,10 @@ def create_mcp_tools(
         mcp_oauth_factory=mcp_oauth_factory,
         mcp_oauth_class=mcp_oauth_class,
     )
-    handler = _ToolListChangedHandler(
-        client=None,  # type: ignore[arg-type]
-        on_tools_changed=on_tools_changed,
-    )
+    handler = _ToolListChangedHandler()
     client = MCPClient(config, log_handler=log_handler, message_handler=handler)
     handler._client = client
+    client._tools_changed_callback = on_tools_changed
     client._tools_reconciled_callback = on_tools_reconciled
 
     try:

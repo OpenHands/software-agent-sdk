@@ -25,7 +25,7 @@ Examples: `examples/01_standalone_sdk/07_mcp_integration.py`, `examples/01_stand
 - `S09.secret-refs-in-calls`: `$VAR`, `${VAR}` and `${VAR:-default}` in a call's arguments are expanded from the conversation's secret registry (never from the host environment), and secret values in the result text are masked. Unit: `tests/sdk/mcp/test_mcp_secret_expansion.py`. Example: none. Real-LLM: none.
 - `S09.session-reuse`: all calls go through one client connection (one subprocess for a stdio server), so what the server keeps per process persists across calls and tools, and closing the client releases the connection. What the server keeps per MCP session (counters, auth tokens keyed by session id) persists only on a handshake connection (`S09.protocol-negotiation`), where every call carries the same session id; on a `server/discover` connection there is no session and the server sees a different session id on every call. Unit: `tests/sdk/mcp/test_mcp_session_persistence.py`, `tests/sdk/mcp/test_stateful_mcp.py`. Example: none. Real-LLM: none.
 - `S09.protocol-negotiation`: `MCPClient` connects with FastMCP `mode="auto"`: it probes `server/discover` and uses the sessionless protocol when the server answers it (stdio and streamable HTTP to a current FastMCP server; `client.initialize_result` is `None`), and falls back to the `initialize` handshake when the server does not (`client.initialize_result` is set); SSE always uses the handshake. Unit: `tests/sdk/mcp/test_create_mcp_tool.py::test_create_mcp_tools_http_server` (`mode == "auto"`, `initialize_result is None`), `tests/sdk/mcp/test_stateful_mcp.py` (SSE keeps a session). Example: none. Real-LLM: none.
-- `S09.session-recovery`: if the session was lost (for example after an HTTP 503), the next call reconnects once and retries; a closed client or a failed reconnect returns an error observation instead of raising. A `server/discover` connection (`S09.protocol-negotiation`) has no session to lose, so calls after a server restart succeed without a failed call. Unit: `tests/sdk/mcp/test_mcp_tool.py` (`test_call_tool_reconnects_when_session_lost`, `test_call_tool_fails_when_client_closed`, `test_call_tool_fails_when_reconnect_fails`), `tests/sdk/mcp/test_create_mcp_tool.py::test_mcp_tool_reconnects_after_http_error`. Example: none. Real-LLM: none.
+- `S09.session-recovery`: after a stateful HTTP restart or stdio exit, a later call reconnects and refreshes the tools. A request already sent may have executed and must not be replayed. A tool-level error preserves a healthy session. A closed client returns an error observation. A `server/discover` connection (`S09.protocol-negotiation`) has no session to lose, so calls after a server restart succeed without a failed call. Unit: `tests/sdk/mcp/test_mcp_tool.py` (`test_call_tool_reconnects_when_session_lost`, `test_call_tool_fails_when_client_closed`, `test_call_tool_fails_when_reconnect_fails`), `tests/sdk/mcp/test_create_mcp_tool.py::test_mcp_tool_reconnects_after_http_error`. Example: none. Real-LLM: none.
 - `S09.tools-list-changed`: on `notifications/tools/list_changed` the client re-lists tools, reports only new ones to `on_tools_changed`, sends the full snapshot (additions, updates, removals) to `on_tools_reconciled`, and the agent registers them on its current instance; a custom `MCPToolProvider` without `on_tools_reconciled` still works. A notification the server sends while it answers a request arrives on every connection; one it sends outside a request arrives only on a handshake connection (`S09.protocol-negotiation`), which keeps a notification stream open, and on a `server/discover` connection it is not delivered and the tool list stays as it was. Unit: `tests/sdk/mcp/test_mcp_tool_list_changed.py`, `tests/sdk/conversation/test_local_conversation_mcp.py` (`test_reconciliation_targets_replaced_agent`, `test_legacy_provider_without_on_tools_reconciled_still_works`). Example: none. Real-LLM: none.
 - `S09.filter-tools-regex`: `Agent(filter_tools_regex=...)` filters MCP and static tools by name while built-in tools stay. Unit: `tests/sdk/agent/test_filter_tools_regex.py`. Example: `examples/01_standalone_sdk/07_mcp_integration.py` (keeps only `repomix` `pack_codebase`). Real-LLM: none.
 - `S09.config-var-expansion`: `${VAR}` and `${VAR:-default}` placeholders in `Agent.mcp_config` (and Claude Code plugin `.mcp.json`) are expanded from conversation secrets before servers start. Unit: `tests/sdk/skills/test_mcp_config_expansion.py`, `tests/sdk/conversation/test_local_conversation_plugins.py::TestPluginMcpSecretsExpansion`. Example: none. Real-LLM: none.
@@ -46,6 +46,35 @@ Examples: `examples/01_standalone_sdk/07_mcp_integration.py`, `examples/01_stand
 - `conversation.update_secrets({...})` / `Conversation(secrets=...)` feed `S09.secret-refs-in-calls` and `S09.config-var-expansion`.
 - Plugins add servers through `.mcp.json` or `mcp.json` (S08); sub-agents can carry their own `mcp_config` (S11).
 - Env vars: none of its own; examples read `LLM_API_KEY`, `LLM_MODEL`, `LLM_BASE_URL`.
+
+### Checking recovery through Agent Canvas
+
+Use a checkout of [OpenHands/OpenHands](https://github.com/OpenHands/OpenHands) with its `control-openhands` driver on PATH. Pass the SDK checkout being verified to the launcher. Each run has its own settings, workspace, and MCP fixture.
+
+```sh
+export OH_VERIFY_RUN=$(control-openhands launch --new --sdk-path "$SDK_CHECKOUT" --print-run)
+control-openhands doctor
+control-openhands fixture mcp-server --name recovery-echo
+```
+
+In **MCP Servers → Custom → STDIO**, enable the command and arguments printed by the fixture. Complete onboarding and select a working model. The [Canvas MCP verification guide](https://github.com/OpenHands/OpenHands/blob/main/.agents/skills/verify-openhands/references/feature-map/F17-mcp-servers.md) covers setup. Keep the conversation ID so observations before and after the interruption come from the same conversation.
+
+```sh
+CID=$(control-openhands conversation start --prompt 'Use qa_echo to echo before.' | jq -er '.id')
+control-openhands conversation wait "$CID" --timeout 90
+control-openhands conversation events "$CID" --kinds ActionEvent,ObservationEvent --grep qa_echo --full
+```
+
+Check for the tool's `QA_ECHO: before` observation. Stop only the Node process whose argument is the absolute fixture path printed by this run. Keep Canvas and its Agent Server running. Request two further echoes, then examine the individual tool observations. An agent can choose to make several tool calls for a single message.
+
+```sh
+control-openhands conversation send "$CID" --prompt 'Use qa_echo to echo first.' --wait
+control-openhands conversation send "$CID" --prompt 'Use qa_echo to echo second.' --wait
+control-openhands conversation events "$CID" --kinds ActionEvent,ObservationEvent --grep qa_echo --full
+control-openhands stop
+```
+
+The second tool invocation after the exit should return an echo from the replacement server. Use the S09 SDK recipes above for HTTP status, session identity, callback delivery, and the number of requests the server actually received. Canvas events expose the agent's tool calls and observations.
 
 ## Driving it
 
@@ -193,7 +222,25 @@ Every server here is `programs/S09/mcp_server.py`, a small FastMCP server the pr
     --check handshake_after_restart_again.1 eq false --check handshake_after_restart_again.0 matches 'count=[12]' \
     --check stdio_after_exit_again.1 eq false --check stdio_after_exit_again.0 matches 'count=[12]'
   ```
-  Expected: a `server/discover` connection has no session to lose, so both calls after the restart succeed and count from 1 in the new process. On the handshake session and on stdio at most one call fails, then the client reconnects (a new session or process, so the counter starts again). Known failure (reproduced 2026-11-17, [#6647](https://github.com/OpenHands/software-agent-sdk/issues/6647)): those two do not recover. After the restart every call on the handshake session returns `Error calling MCP tool counter: Session not found`; after the stdio server exits, every call returns `Error calling MCP tool counter: Connection closed`, so the server's tools stay broken for the rest of the conversation. `MCPToolExecutor.call_tool` reconnects only when `client.is_connected()` is false, which stays true in both cases.
+  Expected: a `server/discover` connection has no session to lose, so both calls after the restart succeed and count from 1 in the new process. On the handshake session and on stdio at most one call fails, then the client reconnects (a new session or process, so the counter starts again). Before #6647, those two did not recover: `MCPToolExecutor.call_tool` reconnected only when `client.is_connected()` was false, which stays true in both cases, so every later call returned `Session not found` (handshake) or `Connection closed` (stdio). The executor now drops a lost session after the failed call (without retrying it, since it may have run), and the next call connects again.
+- **Concurrent calls and a tool rename after restart (`S09.session-recovery`).** A handshake-only HTTP server first returns a JSON-RPC application error (`-32602`) about a tool's own session. The restarted server reports stale MCP sessions with a localized HTTP 404 (`-32001`, `Session inconnue`) and renames `echo` to `echo_v2`. The healthy server receives one request per read-only tool in an ordinary concurrent batch. When the same tools are called concurrently after restart, each may observe its old session's failure. The server counts requests before dispatch so a repeated send is visible even if the request itself fails.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S09/client --arg concurrent \
+    --check application_error.1 eq true --check application_error.0 contains 'Invalid session id: abc' \
+    --check application_session_preserved eq true --check localized_error eq true \
+    --check healthy_sent eq '["add", "reverse"]' --check healthy_reads_succeeded eq true \
+    --check at_most_once eq true --check recovered eq true --check old_name_removed eq true \
+    --check announced eq '["echo_v2"]' --check renamed_call.0 contains 'echo: ready' --check renamed_call.1 eq false
+  ```
+- **A read-only tool asks for input (`S09.session-recovery`).** A modern HTTP tool returns `InputRequiredResult`. The default client reports that it cannot elicit input. A client with an elicitation handler sends one initial request and one continuation for the same `MCPToolDefinition` invocation. The server records each round. The deterministic regressions `test_transport_error_after_dispatch_does_not_resend` and `test_late_session_cleanup_preserves_replacement` in `tests/sdk/mcp/test_mcp_tool.py` exercise ambiguous send errors and late cleanup separately.
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S09/rounds \
+    --check both_discover eq true --check default_error eq true --check default_text contains 'Elicitation not supported' --check default_rounds eq '["initial"]' \
+    --check configured_error eq false --check configured_text contains 'preview ready' \
+    --check configured_rounds eq '["initial", "continuation"]' --check prompts eq '["Preview in plain text?"]'
+  ```
 - **Config model, secrets, schemas, arguments and serialization without an agent (`S09.config-model`, `S09.config-secrets`, `S09.schema-conversion`, `S09.argument-validation`, `S09.observation`, `S09.tool-serialization`).**
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)

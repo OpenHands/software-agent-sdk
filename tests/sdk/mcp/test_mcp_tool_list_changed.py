@@ -38,6 +38,7 @@ from openhands.sdk.mcp import MCPClient, create_mcp_tools
 from openhands.sdk.mcp.config import coerce_mcp_config
 from openhands.sdk.mcp.tool import MCPToolDefinition
 from openhands.sdk.mcp.utils import (
+    ToolsChangedCallback,
     _refresh_tools,
     _ToolListChangedHandler,
 )
@@ -91,6 +92,8 @@ class _FakeClient:
         self._server_tools = list(tools)
         self._tools: list[MCPToolDefinition] = []
         self._closed = False
+        self._tools_refresh_lock = asyncio.Lock()
+        self._tools_changed_callback: ToolsChangedCallback | None = None
         self._tools_reconciled_callback = None
 
     async def list_tools(self) -> list[mcp_types.Tool]:
@@ -229,10 +232,11 @@ def test_handler_invokes_refresh_on_list_changed():
         MCPToolDefinition.create(mcp_tool=_make_mcp_tool("a"), mcp_client=client)  # type: ignore[arg-type]
     )
     received: list[list[str]] = []
-    handler = _ToolListChangedHandler(
-        client=client,  # type: ignore[arg-type]
-        on_tools_changed=lambda tools: received.append([t.name for t in tools]),
+    client._tools_changed_callback = lambda tools: received.append(
+        [t.name for t in tools]
     )
+    handler = _ToolListChangedHandler()
+    handler._client = cast(MCPClient, client)
 
     async def run():
         await handler.on_tool_list_changed(mcp_types.ToolListChangedNotification())
@@ -250,10 +254,8 @@ def test_handler_skips_when_client_closed():
     """A notification arriving after close is ignored."""
     client = _FakeClient([_make_mcp_tool("a")])
     client._closed = True
-    handler = _ToolListChangedHandler(
-        client=client,  # type: ignore[arg-type]
-        on_tools_changed=lambda tools: None,
-    )
+    handler = _ToolListChangedHandler()
+    handler._client = cast(MCPClient, client)
 
     asyncio.new_event_loop().run_until_complete(
         handler.on_tool_list_changed(mcp_types.ToolListChangedNotification())

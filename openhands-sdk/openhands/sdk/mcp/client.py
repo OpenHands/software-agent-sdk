@@ -6,15 +6,18 @@ import inspect
 import os
 import signal
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from types import CoroutineType
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, Self, cast
+from weakref import WeakSet
 
+import httpx2
 from anyio.abc import Process
 from fastmcp import Client as AsyncMCPClient
-from fastmcp.client.transports import StdioTransport
+from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
 from fastmcp.client.transports.base import ClientTransport
 from fastmcp.client.transports.config import MCPConfigTransport
+from mcp.shared._httpx_utils import create_mcp_http_client
 
 from openhands.sdk.logger import get_logger
 from openhands.sdk.mcp.exceptions import MCPError
@@ -32,6 +35,47 @@ class _ExitStackInternals(Protocol):
     _exit_callbacks: Iterable[tuple[bool, Callable[..., Any]]]
 
 
+class _SessionAwareHTTPFactory:
+    """Keep the legacy session's HTTP 404 before mcp parses its JSON-RPC body."""
+
+    def __init__(self, transport: StreamableHttpTransport):
+        self.expired: WeakSet[asyncio.Task] = WeakSet()
+        self._transport = transport
+        self._factory = transport.httpx_client_factory
+
+    def __call__(
+        self,
+        headers: dict[str, str] | None = None,
+        timeout: httpx2.Timeout | None = None,
+        auth: httpx2.Auth | None = None,
+        **kwargs: Any,
+    ) -> httpx2.AsyncClient:
+        if self._factory is None:
+            factory = self._transport._make_verify_factory() or create_mcp_http_client
+            http = factory(headers=headers, timeout=timeout, auth=auth)
+        else:
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            http = self._factory(headers=headers, auth=auth, **kwargs)
+
+        # FastMCP opens the HTTP client on the owning session runner. Other
+        # sessions (including client.new() clones) can share the transport.
+        session_task = asyncio.current_task()
+
+        async def observe_response(response: httpx2.Response) -> None:
+            if (
+                session_task is not None
+                and response.status_code == 404
+                and response.request.method == "POST"
+                and "mcp-session-id" in response.request.headers
+            ):
+                self.expired.add(session_task)
+
+        http.event_hooks["response"].append(observe_response)
+        return http
+
+
+ToolsChangedCallback = Callable[[Sequence["MCPToolDefinition"]], None]
 ToolsReconciledCallback = Callable[
     ["MCPClient", Sequence["MCPToolDefinition"]],
     None,
@@ -57,21 +101,49 @@ class MCPClient(AsyncMCPClient):
 
     _executor: AsyncExecutor
     _closed: bool
+    _expired_http_sessions: Collection[asyncio.Task] = ()
     _tools: "list[MCPToolDefinition]"
+    _tools_changed_callback: ToolsChangedCallback | None
     _tools_reconciled_callback: ToolsReconciledCallback | None
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("mode", "auto")
         super().__init__(*args, **kwargs)
+        self._observe_http_sessions()
         self._executor = AsyncExecutor()
         self._closed = False
+        self._recovery_lock = asyncio.Lock()
         self._tools = []
+        self._tools_refresh_lock = asyncio.Lock()
+        self._tools_changed_callback = None
         self._tools_reconciled_callback = None
+
+    def _observe_http_sessions(self) -> None:
+        transport = self.transport
+        if isinstance(transport, MCPConfigTransport):
+            if len(transport.config.mcpServers) != 1:
+                return
+            transport = transport.transport
+        if not isinstance(transport, StreamableHttpTransport):
+            return
+
+        factory = transport.httpx_client_factory
+        if not isinstance(factory, _SessionAwareHTTPFactory):
+            factory = _SessionAwareHTTPFactory(transport)
+            transport.httpx_client_factory = factory
+        self._expired_http_sessions = factory.expired
 
     @property
     def tools(self) -> "list[MCPToolDefinition]":
         """The MCP tools using this client connection (returns a copy)."""
         return list(self._tools)
+
+    def new(self) -> Self:
+        """Create an independent session with its own recovery and refresh locks."""
+        client = cast(Self, super().new())
+        client._recovery_lock = asyncio.Lock()
+        client._tools_refresh_lock = asyncio.Lock()
+        return client
 
     async def connect(self) -> None:
         """Establish connection to the MCP server."""
@@ -83,6 +155,31 @@ class MCPClient(AsyncMCPClient):
             await self.__aenter__()
         except RuntimeError as exc:
             raise MCPError("MCP Connection Failure") from exc
+
+    async def _enter_context(self) -> asyncio.Task[Any]:
+        # FastMCP uses this entry point for explicit and context-managed connections.
+        async with self._recovery_lock:
+            return await super()._enter_context()
+
+    async def _ready_for_tool_call(self) -> bool:
+        """Wait for any session change before deciding whether to reconnect."""
+        async with self._recovery_lock:
+            return self.is_connected()
+
+    async def _drop_failed_session(
+        self, failed_session: asyncio.Task[Any] | None
+    ) -> None:
+        """Retire the failed session only if it still owns the connection."""
+        async with self._recovery_lock:
+            if (
+                failed_session is None
+                or self._session_state.session_task is not failed_session
+            ):
+                return
+            try:
+                await self._disconnect(force=True)
+            except Exception:
+                logger.debug("Error dropping lost MCP session", exc_info=True)
 
     def call_async_from_sync(
         self,
