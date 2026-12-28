@@ -67,7 +67,13 @@ _REMOTE_SOURCE: Final[re.Pattern[str]] = re.compile(
 )
 # Files that make a marketplace folder run code when it is loaded as a plugin.
 # A plugin manifest alone does not: OpenHands/extensions skills carry one too.
-_CODE_MARKERS: Final[tuple[str, ...]] = ("hooks", "hooks.json", ".mcp.json")
+_CODE_MARKERS: Final[tuple[str, ...]] = (
+    "hooks",
+    "hooks.json",
+    ".mcp.json",
+    "mcp.json",
+    "dev.openhands/hooks/hooks.json",
+)
 
 
 class CatalogInstallSource(BaseModel):

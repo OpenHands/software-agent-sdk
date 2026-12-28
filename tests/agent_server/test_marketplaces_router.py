@@ -476,6 +476,37 @@ async def test_install_follows_trust_and_kind(
         assert (body["kind"], body[kind]["name"]) == (kind, name)
 
 
+@pytest.mark.parametrize("marker", ["mcp.json", "dev.openhands/hooks/hooks.json"])
+@pytest.mark.asyncio
+async def test_agent_plugins_code_requires_trust_for_marketplace_install(
+    client, tmp_path, marker
+):
+    root = tmp_path / "code-marketplace"
+    _write(
+        root / ".plugin" / "marketplace.json",
+        {
+            "name": "code-marketplace",
+            "owner": {"name": "M"},
+            "plugins": [{"name": "runner", "source": "./tools/runner"}],
+        },
+    )
+    _write(root / "tools" / "runner" / marker, {})
+    added = await _add(client, root, name="code-marketplace")
+    assert added.status_code == 201
+
+    catalog = (
+        await client.get("/api/marketplaces/catalog?marketplace=code-marketplace")
+    ).json()
+    assert [(entry["kind"], entry["runs_code"]) for entry in catalog["entries"]] == [
+        ("plugin", True)
+    ]
+    response = await client.post(
+        "/api/marketplaces/code-marketplace/install",
+        json={"kind": "plugin", "name": "runner"},
+    )
+    assert response.status_code == 403
+
+
 @pytest.mark.asyncio
 async def test_install_uses_the_catalog_coordinates_and_force(
     client, tmp_path, installs
