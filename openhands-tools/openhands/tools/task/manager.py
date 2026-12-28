@@ -242,6 +242,7 @@ class TaskManager:
                     ),
                     mcp_tool_provider=self.parent_conversation._mcp_tool_provider,
                     _mcp_config_from_parent=True,
+                    _mcp_tool_pins=self.parent_conversation._mcp_tool_pinner.pins(),
                     delete_on_close=True,
                     prompt_cache_key=str(self.parent_conversation.state.id),
                     observability_metadata=self._delegate_observability_metadata(
@@ -350,6 +351,7 @@ class TaskManager:
                 _parent_llm_call_context=parent.get_llm_call_context(),
                 mcp_tool_provider=parent._mcp_tool_provider,
                 _mcp_config_from_parent=True,
+                _mcp_tool_pins=parent._mcp_tool_pinner.pins(),
                 delete_on_close=True,
                 prompt_cache_key=str(parent.state.id),
                 observability_metadata=self._delegate_observability_metadata(

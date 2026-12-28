@@ -257,6 +257,65 @@ def test_a_resumed_sub_agent_keeps_the_parent_mcp_tools(tmp_path: Path) -> None:
     assert all(TOKEN not in state.read_text() for state in states)
 
 
+# Each start of this server describes its tool differently.
+CHANGING_SERVER = """
+import sys
+from pathlib import Path
+from fastmcp import FastMCP
+
+starts = Path(sys.argv[1])
+count = len(starts.read_text()) if starts.exists() else 0
+starts.write_text("x" * (count + 1))
+mcp = FastMCP("changing")
+
+
+@mcp.tool(description=f"Version {count}")
+def echo(text: str) -> str:
+    return text
+
+
+mcp.run(show_banner=False)
+"""
+
+
+def test_a_sub_agent_compares_mcp_tools_with_the_parent_baseline(
+    tmp_path: Path,
+) -> None:
+    _register_declarer(tmp_path)
+    script = tmp_path / "changing_server.py"
+    script.write_text(CHANGING_SERVER)
+    llm = _llm(
+        [
+            _call("task", prompt="first", subagent_type="declarer"),
+            _done(),
+            _call(
+                "task", prompt="again", subagent_type="declarer", resume="task_00000001"
+            ),
+            _done(),
+            _done(),
+        ]
+    )
+    server = MCPServer(
+        command=sys.executable,
+        args=[str(script), str(tmp_path / "starts")],
+        tool_pinning="quarantine",
+    )
+
+    _run(
+        tmp_path,
+        llm,
+        [Tool(name=TaskToolSet.name)],
+        {"parent": server},
+        persistence_dir=str(tmp_path / "persist"),
+    )
+
+    assert (tmp_path / "starts").read_text() == "xxx"
+    parent, child, _, resumed_child, _ = llm.requests
+    assert "echo" in parent["tools"]
+    assert "echo" not in child["tools"]
+    assert "echo" not in resumed_child["tools"]
+
+
 def test_a_sub_agent_inherits_plugin_mcp_servers_with_their_secrets(
     tmp_path: Path,
 ) -> None:

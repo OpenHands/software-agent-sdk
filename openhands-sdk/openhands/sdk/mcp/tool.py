@@ -142,6 +142,9 @@ class MCPToolExecutor(ToolExecutor):
                 f"MCP client not connected for tool '{self.tool_name}'; "
                 "attempting reconnection before failing."
             )
+            # Set before connecting, so a parallel call cannot skip the check.
+            if self.client._tool_list_handler is not None:
+                self.client._tool_list_handler.require_refresh()
             try:
                 await self.client.connect()
             except Exception as exc:
@@ -153,6 +156,28 @@ class MCPToolExecutor(ToolExecutor):
                     is_error=True,
                     tool_name=self.tool_name,
                 )
+        handler = self.client._tool_list_handler
+        if handler is not None and handler.refresh_required:
+            try:
+                await handler.refresh_tools()
+            except Exception as exc:
+                return MCPToolObservation.from_text(
+                    text=(
+                        f"MCP tool '{self.tool_name}' was not called: could not "
+                        f"check it for changes: {exc}"
+                    ),
+                    is_error=True,
+                    tool_name=self.tool_name,
+                )
+        if self.server_tool_name in self.client._withheld_tools:
+            return MCPToolObservation.from_text(
+                text=(
+                    f"MCP tool '{self.tool_name}' was not called: its definition "
+                    "changed and the user has not approved the change."
+                ),
+                is_error=True,
+                tool_name=self.tool_name,
+            )
         try:
             logger.debug(
                 f"Calling MCP tool {self.tool_name} with args: {action.model_dump()}"

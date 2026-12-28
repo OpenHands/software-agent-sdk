@@ -6095,6 +6095,9 @@ export type Event =
       kind: 'openhands__sdk__event__llm_convertible__system__SystemPromptEvent-Output__1';
     } & SystemPromptEvent)
   | ({
+      kind: 'openhands__sdk__event__mcp_tool_drift__MCPToolDriftEvent-Output__1';
+    } & McpToolDriftEvent)
+  | ({
       kind: 'openhands__sdk__event__message_edit__MessageEditEvent-Output__1';
     } & MessageEditEvent)
   | ({
@@ -10296,6 +10299,12 @@ export type McpServer = {
    */
   timeout?: number | null;
   /**
+   * Tool Pinning
+   *
+   * What to do when a tool of this server changes after a conversation first saw it. 'off': accept the change. 'warn': emit an MCPToolDriftEvent and keep the tool. 'quarantine': emit the event and withhold the tool from the agent until it is approved. Has no effect for ACP agents, which connect to MCP servers themselves.
+   */
+  tool_pinning?: 'off' | 'warn' | 'quarantine';
+  /**
    * Transport
    */
   transport?: 'stdio' | 'http' | 'streamable-http' | 'sse' | null;
@@ -10382,6 +10391,12 @@ export type McpServerInput = {
    * Timeout
    */
   timeout?: number | null;
+  /**
+   * Tool Pinning
+   *
+   * What to do when a tool of this server changes after a conversation first saw it. 'off': accept the change. 'warn': emit an MCPToolDriftEvent and keep the tool. 'quarantine': emit the event and withhold the tool from the agent until it is approved. Has no effect for ACP agents, which connect to MCP servers themselves.
+   */
+  tool_pinning?: 'off' | 'warn' | 'quarantine';
   /**
    * Transport
    */
@@ -10474,6 +10489,12 @@ export type McpServerOutput = {
    */
   timeout?: number | null;
   /**
+   * Tool Pinning
+   *
+   * What to do when a tool of this server changes after a conversation first saw it. 'off': accept the change. 'warn': emit an MCPToolDriftEvent and keep the tool. 'quarantine': emit the event and withhold the tool from the agent until it is approved. Has no effect for ACP agents, which connect to MCP servers themselves.
+   */
+  tool_pinning?: 'off' | 'warn' | 'quarantine';
+  /**
    * Transport
    */
   transport?: 'stdio' | 'http' | 'streamable-http' | 'sse' | null;
@@ -10562,6 +10583,12 @@ export type McpServerPatch = {
    * Timeout
    */
   timeout?: number | null;
+  /**
+   * Tool Pinning
+   *
+   * What to do when a tool of this server changes. A null clears the override, which restores the canonical default (off).
+   */
+  tool_pinning?: 'off' | 'warn' | 'quarantine' | null;
   /**
    * Transport
    */
@@ -10798,6 +10825,69 @@ export type McpToolDefinition = {
    * Title
    */
   readonly title: string;
+};
+
+/**
+ * MCPToolDriftEvent
+ *
+ * An MCP tool's definition differs from the one that was pinned.
+ *
+ * Emitted once per change for servers whose ``tool_pinning`` is ``warn`` or
+ * ``quarantine``. It names the changed fields but not their content.
+ *
+ * This event is not sent to the LLM.
+ */
+export type McpToolDriftEvent = {
+  /**
+   * Changed Fields
+   *
+   * Fields that differ from the pinned definition, such as 'description' or 'input_schema'.
+   */
+  changed_fields: Array<string>;
+  /**
+   * Id
+   *
+   * Unique event id (ULID/UUID)
+   */
+  id?: string;
+  /**
+   * Kind
+   */
+  kind: 'MCPToolDriftEvent';
+  /**
+   * Parent Id
+   *
+   * Parent event id in the conversation tree. None for the root, or for legacy events predating the tree (see EventLog's effective-parent rule). Events sharing a parent_id are sibling branches.
+   */
+  parent_id?: string | null;
+  /**
+   * Server
+   *
+   * Name of the MCP server the tool belongs to.
+   */
+  server: string;
+  /**
+   * Source
+   */
+  source?: 'agent' | 'user' | 'environment' | 'hook';
+  /**
+   * Status
+   *
+   * 'drifted': the agent can still use the tool. 'quarantined': the tool is withheld from the agent until it is approved.
+   */
+  status: 'drifted' | 'quarantined';
+  /**
+   * Timestamp
+   *
+   * Event timestamp
+   */
+  timestamp?: string;
+  /**
+   * Tool
+   *
+   * The tool's name on its server, without any server prefix.
+   */
+  tool: string;
 };
 
 /**
@@ -21110,6 +21200,9 @@ export type EventWritable =
       kind: 'openhands__sdk__event__llm_convertible__system__SystemPromptEvent-Output__1';
     } & SystemPromptEventWritable)
   | ({
+      kind: 'openhands__sdk__event__mcp_tool_drift__MCPToolDriftEvent-Output__1';
+    } & McpToolDriftEvent)
+  | ({
       kind: 'openhands__sdk__event__message_edit__MessageEditEvent-Output__1';
     } & MessageEditEvent)
   | ({
@@ -22792,6 +22885,12 @@ export type McpServerInputWritable = {
    */
   timeout?: number | null;
   /**
+   * Tool Pinning
+   *
+   * What to do when a tool of this server changes after a conversation first saw it. 'off': accept the change. 'warn': emit an MCPToolDriftEvent and keep the tool. 'quarantine': emit the event and withhold the tool from the agent until it is approved. Has no effect for ACP agents, which connect to MCP servers themselves.
+   */
+  tool_pinning?: 'off' | 'warn' | 'quarantine';
+  /**
    * Transport
    */
   transport?: 'stdio' | 'http' | 'streamable-http' | 'sse' | null;
@@ -22880,6 +22979,12 @@ export type McpServerPatchWritable = {
    * Timeout
    */
   timeout?: number | null;
+  /**
+   * Tool Pinning
+   *
+   * What to do when a tool of this server changes. A null clears the override, which restores the canonical default (off).
+   */
+  tool_pinning?: 'off' | 'warn' | 'quarantine' | null;
   /**
    * Transport
    */

@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from openhands.sdk.conversation.secret_registry import SecretRegistry
     from openhands.sdk.conversation.state import ConversationExecutionStatus
     from openhands.sdk.hooks import HookConfig
+    from openhands.sdk.mcp.pinning import MCPToolState
 
 
 CallbackType = TypeVar(
@@ -483,6 +484,29 @@ class BaseConversation(ABC):
                 ``plugin-name@marketplace-name``.
         """
         raise NotImplementedError("This conversation does not support loading plugins")
+
+    def list_mcp_tool_states(self) -> "list[MCPToolState]":
+        """List the pinned MCP tools and whether they have changed.
+
+        Covers the tools seen so far of servers whose ``tool_pinning`` is
+        ``warn`` or ``quarantine``.
+        """
+        raise NotImplementedError("This conversation does not support MCP tool pinning")
+
+    def approve_mcp_tool(self, server: str, tool: str) -> None:
+        """Accept the current definition of a changed MCP tool as its new baseline.
+
+        A quarantined tool becomes available to the agent again. Approving a
+        tool that has not changed does nothing.
+
+        Args:
+            server: Name of the MCP server.
+            tool: The tool's name on that server, as in ``list_mcp_tool_states()``.
+
+        Raises:
+            ValueError: No such tool has been seen.
+        """
+        raise NotImplementedError("This conversation does not support MCP tool pinning")
 
     @abstractmethod
     def fork(

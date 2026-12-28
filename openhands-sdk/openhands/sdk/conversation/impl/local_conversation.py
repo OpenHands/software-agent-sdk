@@ -73,6 +73,7 @@ from openhands.sdk.event import (
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
+from openhands.sdk.event.mcp_tool_drift import MCPToolDriftEvent
 from openhands.sdk.event.message_edit import message_text
 from openhands.sdk.event.reaction import (
     check_reaction_emoji,
@@ -113,6 +114,7 @@ from openhands.sdk.mcp.config import (
     enabled_mcp_servers,
 )
 from openhands.sdk.mcp.exceptions import MCPError, MCPServerStartError
+from openhands.sdk.mcp.pinning import MCPToolPinner, MCPToolPins, MCPToolState
 from openhands.sdk.mcp.tool import MCPToolDefinition
 from openhands.sdk.mcp.utils import (
     DefaultMCPToolProvider,
@@ -317,6 +319,8 @@ class LocalConversation(BaseConversation):
     _late_mcp_ready: list[threading.Event]
     _failed_mcp_servers: set[str]
     _mcp_config_from_parent: bool
+    _mcp_tool_pinner: MCPToolPinner
+    _mcp_pin_saver: ThreadPoolExecutor
     _llm_call_context: LLMCallContext
 
     def __init__(
@@ -359,6 +363,7 @@ class LocalConversation(BaseConversation):
         _parent_llm_call_context: LLMCallContext | None = None,
         _mcp_config_from_parent: bool = False,
         _enable_turn_pickup: bool = True,
+        _mcp_tool_pins: MCPToolPins | None = None,
         **_: object,
     ):
         """Initialize the conversation.
@@ -431,6 +436,8 @@ class LocalConversation(BaseConversation):
             _mcp_config_from_parent: The agent's ``mcp_config`` is the resolved
                 config of a delegating parent. It is used as-is: no plugin MCP
                 servers are merged into it and no ``${VAR}`` is expanded again.
+            _mcp_tool_pins: MCP tool pins of the conversation this one is forked
+                or delegated from. They win over pins saved by this conversation.
             profile_store_dir: Optional directory containing saved LLM profiles.
                 Defaults to ``~/.openhands/profiles``.
         """
@@ -545,6 +552,20 @@ class LocalConversation(BaseConversation):
             stuck_detection=stuck_detection,
             cipher=cipher,
             tags=tags,
+        )
+        if _mcp_tool_pins:
+            saved_pins = self._state.mcp_tool_pins
+            self._state.mcp_tool_pins = {
+                **saved_pins,
+                **{
+                    server: {**saved_pins.get(server, {}), **pins}
+                    for server, pins in _mcp_tool_pins.items()
+                },
+            }
+        self._mcp_tool_pinner = MCPToolPinner(self._state.mcp_tool_pins)
+        # One worker: pins are saved in order, and it starts only when needed.
+        self._mcp_pin_saver = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="mcp-pins"
         )
         # Use the restored state on resume. Delegated conversations inherit
         # the root's tags, even when they load a different LLM profile.
@@ -1191,6 +1212,7 @@ class LocalConversation(BaseConversation):
                 # Same cipher as the source, so the fork's base_state.json keeps
                 # secrets encrypted rather than redacted (#5465).
                 cipher=self._cipher,
+                _mcp_tool_pins=self._mcp_tool_pinner.pins(),
             )
 
             # Branch slice copies path_to_root(event) (root-first, re-rootable);
@@ -1890,24 +1912,93 @@ class LocalConversation(BaseConversation):
     ) -> list[MCPToolDefinition]:
         # A multi-server config has always named its tools `{server}_{tool}`;
         # keep that, also for tools the server adds or changes later.
-        def named(tools: Sequence[MCPToolDefinition]) -> list[MCPToolDefinition]:
-            if not prefixed:
+        def offered(
+            tools: Sequence[MCPToolDefinition], *, complete: bool
+        ) -> list[MCPToolDefinition]:
+            if prefixed:
+                tools = [tool.with_server_prefix(name) for tool in tools]
+            if server.tool_pinning == "off":
                 return list(tools)
-            return [tool.with_server_prefix(name) for tool in tools]
+            visible = self._mcp_tool_pinner.screen(
+                name, server.tool_pinning, tools, complete=complete
+            )
+            self._save_mcp_tool_pins_soon()
+            return visible
 
         create_kwargs = dict(create_kwargs)
         on_changed = create_kwargs.get("on_tools_changed")
         if on_changed is not None:
-            create_kwargs["on_tools_changed"] = lambda tools: on_changed(named(tools))
+
+            def changed(tools: Sequence[MCPToolDefinition]) -> None:
+                with self._mcp_tool_pinner.lock:
+                    on_changed(offered(tools, complete=False))
+
+            create_kwargs["on_tools_changed"] = changed
         on_reconciled = create_kwargs.get("on_tools_reconciled")
         if on_reconciled is not None:
-            create_kwargs["on_tools_reconciled"] = lambda client, tools: on_reconciled(
-                client, named(tools)
-            )
+
+            def reconciled(
+                client: MCPClient, tools: Sequence[MCPToolDefinition]
+            ) -> None:
+                with self._mcp_tool_pinner.lock:
+                    on_reconciled(client, offered(tools, complete=True))
+
+            create_kwargs["on_tools_reconciled"] = reconciled
         client = self._mcp_tool_provider.create_tools(
             {name: server}, _RUNTIME_MCP_TIMEOUT_SECS, **create_kwargs
         )
-        return named(client.tools)
+        with self._mcp_tool_pinner.lock:
+            return offered(client.tools, complete=True)
+
+    def _save_mcp_tool_pins_soon(self) -> None:
+        # Called on an MCP client's event-loop thread, which the holder of the
+        # state lock may be waiting for: leave taking that lock to a worker.
+        if not self._mcp_tool_pinner.unsaved:
+            return
+        with contextlib.suppress(RuntimeError):  # the conversation was closed
+            self._mcp_pin_saver.submit(self._save_mcp_tool_pins_when_ready)
+
+    def _save_mcp_tool_pins_when_ready(self) -> None:
+        try:
+            with self._state:
+                # Until then nothing may precede the system prompt in the log;
+                # _ensure_agent_ready() saves the pins when it is done.
+                if self._agent_ready and not self._cleanup_initiated:
+                    self._save_mcp_tool_pins()
+        except Exception:
+            logger.exception("Could not save MCP tool pins")
+
+    def _save_mcp_tool_pins(self) -> None:
+        with self._state:
+            unsaved = self._mcp_tool_pinner.take_unsaved()
+            if unsaved is None:
+                return
+            self._state.mcp_tool_pins, drifts = unsaved
+            for drift in drifts:
+                # The pins already count these as reported, so report them all.
+                try:
+                    self._on_event(MCPToolDriftEvent.model_validate(drift.model_dump()))
+                except Exception:
+                    logger.exception("Could not report a changed MCP tool")
+
+    def list_mcp_tool_states(self) -> list[MCPToolState]:
+        return self._mcp_tool_pinner.states(
+            {
+                name: server.tool_pinning
+                for name, server in self.agent.mcp_config.items()
+                if server.tool_pinning != "off"
+            }
+        )
+
+    def approve_mcp_tool(self, server: str, tool: str) -> None:
+        with self._state:
+            try:
+                with self._mcp_tool_pinner.lock:
+                    restored = self._mcp_tool_pinner.approve(server, tool)
+                    if restored is not None:
+                        self.agent._on_mcp_tools_changed([restored])
+            finally:
+                self._save_mcp_tool_pins()
 
     def _add_late_mcp_tools(
         self,
@@ -1933,12 +2024,14 @@ class LocalConversation(BaseConversation):
             with self._late_mcp_lock:
                 if self._cleanup_initiated:
                     self._close_runtime_tools(tools)
+                    self._close_withheld_mcp_tools([name])
                     return
                 try:
                     self.agent._on_mcp_tools_changed(tools)
                 except Exception as exc:
                     logger.warning("Could not add MCP tools of %s: %s", name, exc)
                     self._close_runtime_tools(tools)
+                    self._close_withheld_mcp_tools([name])
                     return
             logger.info("MCP server %s is ready; added %d tools", name, len(tools))
         finally:
@@ -2021,6 +2114,7 @@ class LocalConversation(BaseConversation):
                     )
                 except Exception as exc:
                     self._close_runtime_tools(runtime_tools)
+                    self._close_withheld_mcp_tools(mcp_config)
                     raise MCPServerStartError(
                         name,
                         f"Could not start MCP server {name}: "
@@ -2039,6 +2133,7 @@ class LocalConversation(BaseConversation):
                 updated_agent.add_runtime_tools(runtime_tools)
             except Exception:
                 self._close_runtime_tools(runtime_tools)
+                self._close_withheld_mcp_tools(mcp_config)
                 raise
             self.agent = self._state.agent = updated_agent
             self._failed_mcp_servers.difference_update(mcp_config)
@@ -2093,6 +2188,9 @@ class LocalConversation(BaseConversation):
                     tool.name,
                     exc,
                 )
+
+    def _close_withheld_mcp_tools(self, servers: Collection[str] | None = None) -> None:
+        self._close_runtime_tools(self._mcp_tool_pinner.forget_withheld(servers))
 
     def load_plugin(self, plugin_ref: str) -> None:
         """Load a plugin from the conversation's registered marketplaces."""
@@ -2164,6 +2262,7 @@ class LocalConversation(BaseConversation):
                     self.agent.add_runtime_tools(runtime_tools)
                 except Exception:
                     self._close_runtime_tools(runtime_mcp_tools)
+                    self._close_withheld_mcp_tools(runtime_plugin_mcp)
                     raise
 
     def _register_file_based_agents(self) -> None:
@@ -2241,6 +2340,7 @@ class LocalConversation(BaseConversation):
                     self._hook_processor.inject_pending_additional_context()
             except Exception:
                 self._close_runtime_tools(runtime_mcp_tools)
+                self._close_withheld_mcp_tools()
                 raise
 
             # Register LLMs in the registry (still holding lock).
@@ -2256,6 +2356,7 @@ class LocalConversation(BaseConversation):
                     registered.add(llm.usage_id)
 
             self._agent_ready = True
+            self._save_mcp_tool_pins()
 
     def _should_initialize_agent_on_send_message(self) -> bool:
         """Return whether send_message() should eagerly initialize the agent.
@@ -4185,6 +4286,14 @@ class LocalConversation(BaseConversation):
     def _close(self) -> None:
         first_attempt = not self._cleanup_initiated
         if first_attempt:
+            # Do not wait for a running step; its thread may be waiting for us.
+            if self._agent_ready and self._state.acquire(blocking=False):
+                try:
+                    self._save_mcp_tool_pins()
+                except Exception:
+                    logger.exception("Could not save MCP tool pins")
+                finally:
+                    self._state.release()
             with self._late_mcp_lock:
                 self._cleanup_initiated = True
 
@@ -4227,6 +4336,8 @@ class LocalConversation(BaseConversation):
                             logger.warning(
                                 f"Error closing executor for tool '{tool.name}': {e}"
                             )
+            self._close_withheld_mcp_tools()
+            self._mcp_pin_saver.shutdown(wait=False, cancel_futures=True)
         if isinstance(agent_error, CredentialBindingError):
             raise agent_error
         self._cleanup_complete = True

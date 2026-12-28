@@ -374,6 +374,8 @@ MCPAuthCredential = Annotated[
 
 MCPTransport = Literal["stdio", "http", "streamable-http", "sse"]
 
+MCPToolPinning = Literal["off", "warn", "quarantine"]
+
 
 class MCPServer(_MCPBaseModel):
     """One MCP server in the settings DataModel.
@@ -403,6 +405,17 @@ class MCPServer(_MCPBaseModel):
             "stays fully configured -- including its secrets -- but is skipped "
             "when MCP tools are created and when servers are forwarded to an "
             "ACP subprocess."
+        ),
+    )
+    tool_pinning: MCPToolPinning = Field(
+        default="off",
+        exclude_if=lambda value: value == "off",
+        description=(
+            "What to do when a tool of this server changes after a conversation "
+            "first saw it. 'off': accept the change. 'warn': emit an "
+            "MCPToolDriftEvent and keep the tool. 'quarantine': emit the event "
+            "and withhold the tool from the agent until it is approved. Has no "
+            "effect for ACP agents, which connect to MCP servers themselves."
         ),
     )
     # Never a field: data from outside must not be able to exempt a server from
@@ -567,12 +580,13 @@ def _normalize_server_for_fastmcp(
     server: Mapping[str, Any],
 ) -> dict[str, Any]:
     server = copy.deepcopy(dict(server))
-    # ``enabled`` is an OpenHands-side flag; FastMCP server models are
-    # ``extra="allow"``, so leaving it in would be silently absorbed rather
+    # ``enabled`` and ``tool_pinning`` are OpenHands-side; FastMCP server models
+    # are ``extra="allow"``, so leaving them in would be silently absorbed rather
     # than rejected. Callers are expected to have dropped disabled servers
-    # already (see ``enabled_mcp_servers``) -- this only keeps the key from
+    # already (see ``enabled_mcp_servers``) -- this only keeps the keys from
     # leaking through the public ``to_fastmcp_mcp_config`` boundary.
     server.pop("enabled", None)
+    server.pop("tool_pinning", None)
     auth = server.pop("auth", None)
     raw_headers = server.get("headers")
     headers = dict(raw_headers) if isinstance(raw_headers, Mapping) else {}

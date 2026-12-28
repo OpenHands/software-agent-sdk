@@ -1118,6 +1118,24 @@ def test_mcp_server_crud_endpoints_preserve_sibling_credentials(client_with_sett
     assert "auth" not in cleared_auth.json()["agent_settings"]["mcp_config"]["github"]
 
 
+def test_mcp_server_patch_sets_and_clears_tool_pinning(client_with_settings):
+    path = "/api/settings/mcp/docs"
+    created = client_with_settings.post(path, json={"url": "https://docs.example/mcp"})
+    assert created.status_code == 201, created.text
+
+    def patch(body):
+        response = client_with_settings.patch(path, json=body)
+        assert response.status_code == 200, response.text
+        return response.json()["agent_settings"]["mcp_config"]["docs"]
+
+    assert patch({"tool_pinning": "quarantine"})["tool_pinning"] == "quarantine"
+    assert patch({"description": "Docs"})["tool_pinning"] == "quarantine"
+    assert patch({"tool_pinning": None}).get("tool_pinning", "off") == "off"
+
+    invalid = client_with_settings.patch(path, json={"tool_pinning": "sometimes"})
+    assert invalid.status_code == 422
+
+
 def test_mcp_server_patch_toggles_enabled_without_dropping_config(
     client_with_settings,
 ):
