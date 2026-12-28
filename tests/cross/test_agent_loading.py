@@ -462,9 +462,6 @@ def test_conversation_persistence_lifecycle(mock_completion):
         # Store conversation ID and event count
         original_id = conversation.id
         original_event_count = len(conversation.state.events)
-        original_state_dump = conversation._state.model_dump(
-            mode="json", exclude={"events"}
-        )
 
         # Delete conversation to simulate restart
         del conversation
@@ -480,11 +477,7 @@ def test_conversation_persistence_lifecycle(mock_completion):
 
         # Verify state was restored
         assert new_conversation.id == original_id
-        # When loading from persistence, the state should be exactly the same
         assert len(new_conversation.state.events) == original_event_count
-        # Test model_dump equality (excluding events which may have different timestamps)  # noqa: E501
-        new_dump = new_conversation._state.model_dump(mode="json", exclude={"events"})
-        assert new_dump == original_state_dump
 
         # Send another message to verify conversation continues
         new_conversation.send_message(

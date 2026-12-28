@@ -9,7 +9,7 @@ from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.llm.llm import LLM
 from openhands.sdk.logger import get_logger
 from openhands.sdk.subagent import AgentDefinition, register_agent_if_absent
-from openhands.sdk.tool import Tool
+from openhands.sdk.tool import Tool, default_tool_specs
 from openhands.sdk.tool.builtins import BUILT_IN_TOOLS, FinishTool
 from openhands.sdk.tool.registry import list_registered_tools, register_tool
 
@@ -46,26 +46,10 @@ def get_default_tools(
             sub-agent delegation.
     """
     register_default_tools(enable_browser=enable_browser)
-
-    # Import tools to access their name attributes
-    from openhands.tools.file_editor import FileEditorTool
-    from openhands.tools.task_tracker import TaskTrackerTool
-    from openhands.tools.terminal import TerminalTool
-
-    tools = [
-        Tool(name=TerminalTool.name),
-        Tool(name=FileEditorTool.name),
-        Tool(name=TaskTrackerTool.name),
-    ]
-    if enable_browser:
-        from openhands.tools.browser_use import BrowserToolSet
-
-        tools.append(Tool(name=BrowserToolSet.name))
-    if enable_sub_agents:
-        from openhands.tools.task import TaskToolSet
-
-        tools.append(Tool(name=TaskToolSet.name))
-    return tools
+    return default_tool_specs(
+        enable_browser=enable_browser,
+        enable_sub_agents=enable_sub_agents,
+    )
 
 
 def get_default_condenser(llm: LLM) -> CondenserBase:
