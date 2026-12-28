@@ -28,6 +28,7 @@ class RuntimeIdentity(BaseModel):
     api_key: Annotated[SecretStr, SecretField()]
     encryption_key: Annotated[SecretStr, SecretField()]
     workspace_path: Path
+    parent_conversation_id: UUID | None = None
     worktree_repository_path: Path | None = None
     worktree_git_common_dir_path: Path | None = None
     launched_agent_profile: LaunchedAgentProfile | None = None
@@ -107,7 +108,11 @@ class RuntimeProvisioningStore:
         return identity
 
     def create(
-        self, conversation_id: UUID, workspace_path: Path | None = None
+        self,
+        conversation_id: UUID,
+        workspace_path: Path | None = None,
+        *,
+        parent_conversation_id: UUID | None = None,
     ) -> RuntimeIdentity:
         path = self.manifest_path(conversation_id)
         with FileLock(str(path) + ".lock"):
@@ -152,6 +157,7 @@ class RuntimeProvisioningStore:
                 api_key=SecretStr(secrets.token_urlsafe(32)),
                 encryption_key=SecretStr(secrets.token_urlsafe(32)),
                 workspace_path=workspace_path,
+                parent_conversation_id=parent_conversation_id,
             )
             self._save(identity)
             return identity

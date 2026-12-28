@@ -19,7 +19,10 @@ from uuid import UUID, uuid4
 
 from openhands.agent_server.config import V1_SESSION_API_KEY_ENV, Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
-from openhands.agent_server.docker_runtime.provisioning import RuntimeProvisioningStore
+from openhands.agent_server.docker_runtime.provisioning import (
+    RuntimeIdentity,
+    RuntimeProvisioningStore,
+)
 from openhands.agent_server.docker_runtime.storage import DockerRuntimeStorage
 from openhands.agent_server.experimental_features import (
     RUNTIME_EXPERIMENTAL_FEATURES_ENV,
@@ -34,6 +37,7 @@ from openhands.agent_server.models import (
 from openhands.agent_server.persistence import ServerStores
 from openhands.agent_server.storage import Reclaimer
 from openhands.sdk.conversation.request import ConversationContainerOptions
+from openhands.sdk.errors import Conflict
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.command import execute_command, sanitized_env
@@ -266,6 +270,80 @@ class DockerConversationRegistry(ConversationRegistry):
             raise ValueError("Conversation workspace must not be a symlink")
         return workspace.resolve()
 
+    async def provision_child(
+        self, child: UUID, parent: UUID, workspace: Path | None
+    ) -> RuntimeIdentity:
+        def provision() -> RuntimeIdentity:
+            if child == parent:
+                raise ValueError("A conversation cannot be its own parent")
+            if (
+                parent in self._deleting
+                or self.is_expired(parent)
+                or not (self.conversation_dir(parent) / "meta.json").is_file()
+            ):
+                raise ValueError(f"Parent conversation {parent} not found")
+            identity = self.provisioning.load(parent)
+            if identity.worktree_repository_path is not None:
+                raise ValueError("Sharing a Docker worktree is unavailable")
+            shared = self.workspace_dir(parent)
+            if (
+                shared != identity.workspace_path
+                or not shared.is_dir()
+                or (
+                    workspace is not None
+                    and (
+                        not workspace.is_absolute()
+                        or workspace.is_symlink()
+                        or workspace.resolve() != shared
+                    )
+                )
+            ):
+                raise ValueError(
+                    f"Parent conversation {parent} belongs to a different workspace"
+                )
+            return self.provisioning.create(
+                child, shared, parent_conversation_id=parent
+            )
+
+        # Serialize against deletion and retention while establishing the mount.
+        async with self._lock:
+            return await asyncio.to_thread(provision)
+
+    def _owns_shared_workspace(self, conversation_id: UUID) -> bool:
+        """Never delete a runtime-owned checkout still mounted by a descendant."""
+        store = self.provisioning
+        owner = store.load_optional(conversation_id)
+        if owner is None or not owner.workspace_path.is_relative_to(
+            store.runtime_dir(conversation_id)
+        ):
+            return False
+        for path in store.control_root.glob("*.json"):
+            if len(path.stem) != 32:
+                continue
+            try:
+                other = UUID(hex=path.stem)
+            except ValueError:
+                continue
+            if other == conversation_id or self.is_expired(other):
+                continue
+            identity = store.load_optional(other)
+            if (
+                identity is not None
+                and identity.parent_conversation_id is not None
+                and identity.workspace_path == owner.workspace_path
+                # A rejected start leaves a provisioning manifest for retry.
+                # Only active or persisted children still need the workspace.
+                and (
+                    self.has_active_leases(other)
+                    or self.get(other)
+                    or self.is_starting(other)
+                    or other in self._stopping
+                    or (self.conversation_dir(other) / "meta.json").is_file()
+                )
+            ):
+                return True
+        return False
+
     def get(self, conversation_id: UUID) -> ConversationContainer | None:
         return self._containers.get(conversation_id)
 
@@ -285,6 +363,7 @@ class DockerConversationRegistry(ConversationRegistry):
                 self.get(conversation_id)
                 or self.is_starting(conversation_id)
                 or conversation_id in self._deleting
+                or await asyncio.to_thread(self._owns_shared_workspace, conversation_id)
             )
 
     def attach_session(self, conversation_id: UUID) -> None:
@@ -438,6 +517,10 @@ class DockerConversationRegistry(ConversationRegistry):
         async with self._lock:
             if conversation_id in self._deleting:
                 return False
+            if await asyncio.to_thread(self._owns_shared_workspace, conversation_id):
+                raise Conflict(
+                    "Delete dependent Docker conversations before their workspace"
+                )
             self._deleting.add(conversation_id)
             return True
 
@@ -677,6 +760,11 @@ class DockerConversationRegistry(ConversationRegistry):
                 ),
                 "OH_SECRET_KEY": identity.encryption_key.get_secret_value(),
                 V1_SESSION_API_KEY_ENV: identity.api_key.get_secret_value(),
+                "OH_RUNTIME_PARENT_LINK": (
+                    f"{conversation_id}:{identity.parent_conversation_id}"
+                    if identity.parent_conversation_id
+                    else ""
+                ),
                 "OH_RUNTIME_LAUNCHED_PROFILE": (
                     identity.launched_agent_profile.model_dump_json()
                     if identity.launched_agent_profile
@@ -709,6 +797,7 @@ class DockerConversationRegistry(ConversationRegistry):
             "OH_ENABLE_BROWSER",
             "OH_SECRET_KEY",
             V1_SESSION_API_KEY_ENV,
+            "OH_RUNTIME_PARENT_LINK",
             "OH_RUNTIME_LAUNCHED_PROFILE",
             RUNTIME_EXPERIMENTAL_FEATURES_ENV,
             "DEBUG",

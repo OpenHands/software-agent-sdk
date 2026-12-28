@@ -46,6 +46,7 @@ from openhands.agent_server.server_context import server_context_of
 from openhands.sdk import LLM, Agent
 from openhands.sdk.conversation.request import ConversationContainerOptions
 from openhands.sdk.conversation.state import ConversationState
+from openhands.sdk.errors import Unprocessable
 from openhands.sdk.git.utils import run_git_command
 from openhands.sdk.profiles.agent_profile import LaunchedAgentProfile
 from openhands.sdk.secret import LookupSecret
@@ -933,6 +934,131 @@ def test_a_rejected_start_stops_only_a_container_it_created(
     assert response.status_code == 500
     assert stopped == ([] if existing else [conversation_id])
     assert not registry.has_active_leases(conversation_id)
+
+
+@pytest.mark.asyncio
+async def test_failed_child_does_not_pin_or_reuse_a_managed_workspace(
+    tmp_path, monkeypatch
+):
+    _, registry = _docker_start_app(tmp_path, monkeypatch)
+    parent, child = uuid4(), uuid4()
+    registry.provisioning.create(parent)
+    registry.conversation_dir(parent).mkdir(parents=True)
+    (registry.conversation_dir(parent) / "meta.json").write_text("{}")
+    body = {
+        "conversation_id": str(child),
+        "parent_conversation_id": str(parent),
+        "agent": {"kind": "Agent", "llm": {"model": "test"}},
+    }
+    accepted = False
+
+    async def get_or_create(_conversation_id):
+        async with registry.runtime_idle(parent) as idle:
+            assert not idle
+        return SimpleNamespace(host="http://inner", api_key="inner-key")
+
+    async def post(self, url, **kwargs):
+        if accepted:
+            registry.conversation_dir(child).mkdir(parents=True)
+            (registry.conversation_dir(child) / "meta.json").write_text("{}")
+        return httpx.Response(201 if accepted else 422)
+
+    monkeypatch.setattr(registry, "get_or_create", get_or_create)
+    monkeypatch.setattr(registry, "stop", AsyncMock())
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    status, _, _ = await routers.start_docker_conversation(body, registry)
+    assert status == 422
+    assert not registry.has_active_leases(child)
+    async with registry.runtime_idle(parent) as idle:
+        assert idle
+
+    # A failed attempt may leave credentials for retry, never an entitlement
+    # to start an unrelated conversation in the original parent's checkout.
+    with pytest.raises(Unprocessable, match="cannot change parents"):
+        await routers.start_docker_conversation(
+            dict(body, parent_conversation_id=None), registry
+        )
+    accepted = True
+    status, _, _ = await routers.start_docker_conversation(body, registry)
+    assert status == 201
+    accepted = False
+    status, _, _ = await routers.start_docker_conversation(body, registry)
+    assert status == 422
+    assert not registry.has_active_leases(child)
+    async with registry.runtime_idle(parent) as idle:
+        assert not idle
+    assert registry.provisioning.load(child).parent_conversation_id == parent
+
+
+def test_docker_child_inherits_parent_checkout_and_keeps_its_own_state(
+    tmp_path, monkeypatch
+):
+    app, registry = _docker_start_app(tmp_path, monkeypatch)
+    parent, child = uuid4(), uuid4()
+    checkout = tmp_path / "checkout"
+    registry.provisioning.create(parent, checkout)
+    registry.conversation_dir(parent).mkdir(parents=True)
+    (registry.conversation_dir(parent) / "meta.json").write_text("{}")
+    forwarded = []
+
+    async def post(self, url, **kwargs):
+        forwarded.append(kwargs["json"])
+        return httpx.Response(201, json={"id": str(child)})
+
+    monkeypatch.setattr(
+        registry,
+        "get_or_create",
+        AsyncMock(
+            return_value=SimpleNamespace(host="http://inner", api_key="inner-key")
+        ),
+    )
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/conversations",
+            json={
+                "conversation_id": str(child),
+                "parent_conversation_id": str(parent),
+                "agent": {"kind": "Agent", "llm": {"model": "test"}},
+            },
+        )
+    assert response.status_code == 201
+    assert registry.workspace_dir(child) == checkout
+    assert registry.provisioning.load(child).parent_conversation_id == parent
+    assert registry.conversation_dir(child) != registry.conversation_dir(parent)
+    assert forwarded[0]["parent_conversation_id"].replace("-", "") == parent.hex
+    assert forwarded[0]["workspace"]["working_dir"] == "/workspace"
+
+
+@pytest.mark.parametrize("invalid", ["unknown", "self", "different", "expired"])
+def test_docker_rejects_invalid_parent_before_provisioning(
+    tmp_path, monkeypatch, invalid
+):
+    app, registry = _docker_start_app(tmp_path, monkeypatch)
+    child = uuid4()
+    parent = child if invalid == "self" else uuid4()
+    payload = {
+        "conversation_id": str(child),
+        "parent_conversation_id": str(parent),
+        "agent": {"kind": "Agent", "llm": {"model": "test"}},
+    }
+    if invalid in ("different", "expired"):
+        registry.provisioning.create(parent)
+        registry.conversation_dir(parent).mkdir(parents=True)
+        (registry.conversation_dir(parent) / "meta.json").write_text("{}")
+        if invalid == "different":
+            payload["workspace"] = {"working_dir": str(tmp_path / "different")}
+        else:
+            registry.expired_marker(parent).write_text("{}")
+
+    start = AsyncMock(side_effect=AssertionError("must not launch"))
+    monkeypatch.setattr(registry, "get_or_create", start)
+    monkeypatch.setattr(registry, "stop", AsyncMock())
+    with TestClient(app) as client:
+        response = client.post("/api/conversations", json=payload)
+    assert response.status_code == 422
+    start.assert_not_awaited()
+    assert not registry.provisioning.manifest_path(child).exists()
 
 
 def test_a_successful_start_returns_the_inner_status_and_releases_its_lease(

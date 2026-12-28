@@ -50,7 +50,6 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.persistence import PersistedSettings, run_store
 from openhands.agent_server.utils import safe_rmtree
-from openhands.sdk.conversation.request import ConversationContainerOptions
 from openhands.sdk.errors import (
     Conflict,
     DomainError,
@@ -257,12 +256,25 @@ async def start_docker_conversation(
         )
     release = None
     try:
-        payload, launched, options, worktree = await _prepare_forward(
+        payload, launched, start = await _prepare_forward(
             body, registry, existing=existing
         )
-        identity = await run_store(
-            registry.provisioning.create, conversation_id, host_workspace
-        )
+        options, worktree = start.container, start.worktree
+        if not existing and start.parent_conversation_id is not None:
+            # Pin the shared workspace until the inner server accepts the child.
+            release = registry.acquire_lease(conversation_id)
+            identity = await registry.provision_child(
+                conversation_id, start.parent_conversation_id, host_workspace
+            )
+        else:
+            identity = await run_store(
+                registry.provisioning.create, conversation_id, host_workspace
+            )
+        if (
+            not existing
+            and identity.parent_conversation_id != start.parent_conversation_id
+        ):
+            raise ValueError("A conversation cannot change parents")
         updates: dict[str, Any] = {}
         if worktree:
             updates.update(
@@ -278,7 +290,8 @@ async def start_docker_conversation(
             identity = identity.model_copy(update=updates)
             await run_store(registry.provisioning.save, identity)
         container = await registry.get_or_create(conversation_id)
-        release = registry.acquire_lease(conversation_id)
+        if release is None:
+            release = registry.acquire_lease(conversation_id)
         forwarded = await asyncio.to_thread(payload, identity.cipher)
         if worktree and identity.worktree_repository_path is not None:
             forwarded["workspace"] = LocalWorkspace(
@@ -323,8 +336,7 @@ async def _prepare_forward(
 ) -> tuple[
     Callable[[Cipher], dict[str, Any]],
     LaunchedAgentProfile | None,
-    ConversationContainerOptions | None,
-    bool,
+    StartConversationRequest,
 ]:
     """Resolve the start request with this host's stores; the container finalizes.
 
@@ -368,7 +380,7 @@ async def _prepare_forward(
         )
 
     launched = source.profile if isinstance(source, ResolvedLaunch) else None
-    return payload, launched, start.container, start.worktree
+    return payload, launched, start
 
 
 @docker_conversation_router.get(

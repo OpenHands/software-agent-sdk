@@ -1801,22 +1801,24 @@ class ConversationService:
     ) -> tuple[ConversationInfo, bool]:
         # The link is immutable after creation, so cycles beyond self-parent are
         # impossible; allowing reparenting would require a real ancestor walk.
-        if request.parent_conversation_id is not None:
-            if request.parent_conversation_id == conversation_id:
+        # A Docker child sees only its own catalog. Its host validated the
+        # exact pair and mounted the parent's checkout before starting it.
+        parent_id = request.parent_conversation_id
+        if parent_id is not None and os.getenv("OH_RUNTIME_PARENT_LINK") != (
+            f"{conversation_id}:{parent_id}"
+        ):
+            if parent_id == conversation_id:
                 raise InvalidParentConversation(
                     "A conversation cannot be its own parent"
                 )
-            parent_record = self._conversation_records.get(
-                request.parent_conversation_id
-            )
+            parent_record = self._conversation_records.get(parent_id)
             if parent_record is None:
                 raise InvalidParentConversation(
-                    f"Parent conversation {request.parent_conversation_id} not found"
+                    f"Parent conversation {parent_id} not found"
                 )
             if not _same_workspace(parent_record.stored.workspace, request.workspace):
                 raise InvalidParentConversation(
-                    f"Parent conversation {request.parent_conversation_id} belongs "
-                    f"to a different workspace"
+                    f"Parent conversation {parent_id} belongs to a different workspace"
                 )
 
         initial_message = request.initial_message
