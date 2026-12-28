@@ -875,17 +875,25 @@ class RemoteWorkspace(RemoteWorkspaceMixin, BaseWorkspace):
         """Convert skill dict from API response to SDK Skill object.
 
         Args:
-            skill_data: Dict with name, content, triggers, source, description, etc.
+            skill_data: Dict with name, content, triggers, paths, source, etc.
 
         Returns:
             Skill object
         """
-        from openhands.sdk.skills import KeywordTrigger, Skill, TaskTrigger
+        from openhands.sdk.skills import (
+            KeywordTrigger,
+            PathTrigger,
+            Skill,
+            TaskTrigger,
+        )
 
         trigger = None
         triggers = skill_data.get("triggers", [])
+        paths = skill_data.get("paths", [])
 
-        if triggers:
+        if paths:
+            trigger = PathTrigger(paths=paths)
+        elif triggers:
             # Determine trigger type based on content (same logic as OpenHands)
             # Note: Validate elements are strings before calling .startswith()
             if any(isinstance(t, str) and t.startswith("/") for t in triggers):
