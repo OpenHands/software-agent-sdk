@@ -98,6 +98,13 @@ def classify_error(code: str, detail: str = "") -> ErrorClassification:
     # ── detail-based classification (for opaque/generic wrapper codes) ───
     text = detail.casefold()
 
+    # A non-JSON/HTML body comes from an intermediary (for example a Cloudflare
+    # block page) rather than from the provider judging the credential. Its
+    # wording — "Access denied", "Unauthorized" — must not be read as an auth
+    # verdict, and retrying elsewhere is the advice that helps (#20948).
+    if any(marker in text for marker in ("<!doctype html", "<html", "cloudflare")):
+        return _failure(FailureKind.TRANSIENT, retryable=True, user_action="retry")
+
     if any(
         token in text
         for token in (

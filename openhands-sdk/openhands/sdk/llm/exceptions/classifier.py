@@ -101,6 +101,17 @@ CONTENT_POLICY_PATTERNS: Final[list[str]] = [
     "output blocked by content filtering",
 ]
 
+# An intermediary in front of the provider (reverse proxy, Cloudflare, a local
+# aggregator) answers blocked requests with an HTML page instead of the
+# provider's JSON. Page wording such as "Access denied" is about the gateway,
+# not about the configured credential.
+HTML_BODY_PATTERNS: Final[list[str]] = [
+    "<!doctype html",
+    "<html",
+    "cloudflare",
+    "attention required",
+]
+
 
 def is_context_window_exceeded(exception: Exception) -> bool:
     if isinstance(exception, (ContextWindowExceededError, LLMContextWindowExceedError)):
@@ -190,10 +201,48 @@ def is_quota_exhaustion_error(exception: BaseException) -> bool:
     )
 
 
+def _http_status(exception: BaseException) -> int | None:
+    status = getattr(exception, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _error_text(exception: BaseException) -> str:
+    """The exception message plus any response body it carries, lowercased.
+
+    LiteLLM puts a non-JSON body into the exception message verbatim, but
+    wrapping providers sometimes keep it only on the response, so read both.
+    """
+    parts = [str(exception)]
+    response = getattr(exception, "response", None)
+    if response is not None:
+        try:
+            body = response.text
+        except Exception:
+            # An unread or streaming response has no text to inspect.
+            body = None
+        if isinstance(body, str):
+            parts.append(body)
+    return "\n".join(parts).lower()
+
+
+def is_html_error_body(exception: BaseException) -> bool:
+    """True when the endpoint answered with HTML instead of provider JSON."""
+    text = _error_text(exception)
+    return any(p in text for p in HTML_BODY_PATTERNS)
+
+
 def looks_like_auth_error(exception: Exception) -> bool:
+    # An explicit 401 is authoritative: a credential rejection is still one
+    # when the provider renders the body as HTML.
+    if isinstance(exception, AuthenticationError) or _http_status(exception) == 401:
+        return True
+    # HTML from an intermediary is a gateway response, not a verdict on the
+    # credential, even when the status is 403 or the page says "Access denied".
+    if is_html_error_body(exception):
+        return False
     # Trust the typed exception when the provider/LiteLLM raised an explicit
-    # 401/403 — its message text may not contain the heuristic patterns below.
-    if isinstance(exception, (AuthenticationError, PermissionDeniedError)):
+    # 403 — its message text may not contain the heuristic patterns below.
+    if isinstance(exception, PermissionDeniedError):
         return True
     if not isinstance(exception, (BadRequestError, OpenAIError)):
         return False
