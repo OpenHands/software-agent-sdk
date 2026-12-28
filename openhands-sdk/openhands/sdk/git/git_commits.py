@@ -16,6 +16,7 @@ from openhands.sdk.git.exceptions import (
 from openhands.sdk.git.git_changes import _parse_name_status
 from openhands.sdk.git.git_diff import (
     MAX_FILE_SIZE_FOR_GIT_DIFF,
+    _git_blob_size,
     get_closest_git_repo,
 )
 from openhands.sdk.git.models import GitChange, GitCommit, GitCommitsPage, GitDiff
@@ -147,30 +148,22 @@ def get_commit_changes(repo_path: str | Path, commit: str) -> list[GitChange]:
 
 
 def _show_file_at_rev(repo: Path, rev: str, relative_path: Path) -> str:
-    """Content of ``relative_path`` at ``rev``; empty string when the file
-    does not exist on that side (added/removed relative to the parent).
+    """Read a file at a revision, or return empty for an absent or non-blob path.
 
     Raises:
         GitPathError: If the blob exceeds the diff size cap.
     """
-    spec = f"{rev}:{relative_path.as_posix()}"
-    try:
-        size_output = run_git_command(
-            ["git", "--no-pager", "cat-file", "-s", spec], repo
-        )
-    except GitCommandError:
+    size = _git_blob_size(repo, rev, relative_path)
+    if size is None:
         return ""
 
-    try:
-        size = int(size_output)
-    except ValueError:
-        size = 0
     if size > MAX_FILE_SIZE_FOR_GIT_DIFF:
         raise GitPathError(
             f"File too large for git diff: {size} bytes "
             f"(max: {MAX_FILE_SIZE_FOR_GIT_DIFF} bytes)"
         )
 
+    spec = f"{rev}:{relative_path.as_posix()}"
     try:
         # Read the blob verbatim and normalize it like `get_git_diff`, so the
         # first line keeps its indentation.

@@ -213,6 +213,67 @@ def test_get_commit_file_diff_renders_deleted_file_from_git_objects():
         assert diff.modified == ""
 
 
+@pytest.mark.parametrize("before_is_file", [True, False])
+def test_get_commit_file_diff_handles_file_directory_transitions(
+    tmp_path: Path, before_is_file: bool
+):
+    path = tmp_path / "guide"
+    child = path / "intro"
+    file_content = "guide text"
+    child_content = "intro text"
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=tmp_path,
+            text=True,
+        ).strip()
+
+    def write_file() -> None:
+        path.write_text(file_content)
+
+    def write_directory() -> None:
+        path.mkdir()
+        child.write_text(child_content)
+
+    git("init", "-q")
+    if before_is_file:
+        write_file()
+    else:
+        write_directory()
+    git("add", "-A")
+    git("commit", "-qm", "before")
+
+    if before_is_file:
+        path.unlink()
+        write_directory()
+    else:
+        child.unlink()
+        path.rmdir()
+        write_file()
+    git("add", "-A")
+    git("commit", "-qm", "after")
+    sha = git("rev-parse", "HEAD")
+
+    (child if before_is_file else path).write_text("uncommitted change")
+    diff = get_commit_file_diff(path, sha)
+    child_diff = get_commit_file_diff(child, sha)
+
+    assert diff.original == (file_content if before_is_file else "")
+    assert diff.modified == ("" if before_is_file else file_content)
+    assert child_diff.original == ("" if before_is_file else child_content)
+    assert child_diff.modified == (child_content if before_is_file else "")
+
+
 def test_get_commit_file_diff_rejects_oversize_blob():
     """The size cap applies to the git blob (there is no on-disk file to
     measure for deleted files)."""

@@ -50,7 +50,7 @@ def get_closest_git_repo(path: Path) -> Path | None:
         current_path = parent
 
 
-def _base_file_size(repo: Path, ref: str, relative_path: Path) -> int | None:
+def _git_blob_size(repo: Path, ref: str, relative_path: Path) -> int | None:
     """Size of the file (blob) ``relative_path`` at ``ref``, or ``None``
     when ``ref`` has no file at that path."""
     spec = f"{ref}:{relative_path.as_posix()}"
@@ -129,7 +129,7 @@ def get_git_diff(relative_file_path: str | Path, ref: str | None = None) -> GitD
         raise GitPathError(f"File is not within git repository: {path}") from e
 
     if deleted:
-        base_size = _base_file_size(
+        base_size = _git_blob_size(
             validated_repo, current_rev, relative_path_from_repo
         )
         if base_size is None:
