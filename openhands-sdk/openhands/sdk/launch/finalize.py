@@ -19,6 +19,7 @@ from openhands.sdk.settings.model import ACPAgentSettings, OpenHandsAgentSetting
 from openhands.sdk.skills import Skill
 from openhands.sdk.tool.defaults import launch_tool_specs
 from openhands.sdk.tool.spec import Tool
+from openhands.sdk.utils.git_identity import GitIdentity, apply_git_identity
 
 
 ACPSkillSourcing = Literal["native", "openhands_managed"]
@@ -112,6 +113,8 @@ def finalize(
     agent = _apply_acp_skill_sourcing(agent, runtime.acp_skill_sourcing)
     if additions and additions.skills:
         agent = _with_launch_skills(agent, additions.skills)
+    if additions and additions.git_identity:
+        agent = _with_git_identity(agent, additions.git_identity)
     if managed_secrets:
         agent = _without_context_secrets(agent, managed_secrets)
     if client_tools:
@@ -267,6 +270,10 @@ def _with_launch_skills(agent: AgentBase, skills: Sequence[Skill]) -> AgentBase:
             )
         }
     )
+
+
+def _with_git_identity(agent: AgentBase, identity: GitIdentity) -> AgentBase:
+    return apply_git_identity(agent, identity)
 
 
 def _without_context_secrets(agent: AgentBase, names: Collection[str]) -> AgentBase:

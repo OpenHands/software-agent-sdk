@@ -76,6 +76,7 @@ from openhands.sdk.agent.stream_context import (
     StreamStarted,
 )
 from openhands.sdk.context import AgentContext
+from openhands.sdk.conversation.request import AgentLaunchAdditions
 from openhands.sdk.conversation.secret_registry import SecretRegistry
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
@@ -89,6 +90,7 @@ from openhands.sdk.event import (
     SystemPromptEvent,
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.launch import LaunchRuntime, finalize
 from openhands.sdk.llm import ImageContent, Message, TextContent
 from openhands.sdk.mcp.config import coerce_mcp_config
 from openhands.sdk.secret import SecretSource
@@ -105,6 +107,7 @@ from openhands.sdk.skills import KeywordTrigger, Skill
 from openhands.sdk.tool.builtins.finish import FinishAction
 from openhands.sdk.utils.async_executor import AsyncExecutor
 from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.utils.git_identity import GitIdentity
 from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 from openhands.sdk.workspace.local import LocalWorkspace
 
@@ -8759,6 +8762,26 @@ class TestACPSecretRegistryEnvInjection:
             registry_secrets={"BROKEN": _BrokenSecret()},
         )
         assert "BROKEN" not in env
+
+    def test_launch_git_identity_reaches_acp_environment(self, tmp_path):
+        launched = finalize(
+            _make_agent(),
+            LaunchRuntime(),
+            additions=AgentLaunchAdditions(
+                git_identity=GitIdentity(email="launch@example.test")
+            ),
+        ).agent
+        assert isinstance(launched, ACPAgent)
+        restored = ACPAgent.model_validate(launched.model_dump(mode="json"))
+        env = self._run_start_capturing_env(
+            restored,
+            tmp_path,
+            extra_os_env={"GIT_AUTHOR_EMAIL": "ambient@example.test"},
+            registry_secrets={"GIT_COMMITTER_EMAIL": "secret@example.test"},
+        )
+
+        assert env["GIT_AUTHOR_EMAIL"] == "launch@example.test"
+        assert env["GIT_COMMITTER_EMAIL"] == "secret@example.test"
 
     def test_registry_secret_overrides_ambient_os_environ(self, tmp_path):
         """A registry secret overrides a same-named ambient os.environ var.

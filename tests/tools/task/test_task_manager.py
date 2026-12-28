@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import SecretStr
 
-from openhands.sdk import LLM, Agent
+from openhands.sdk import LLM, Agent, Tool
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.hooks.config import HookConfig, HookDefinition, HookMatcher
@@ -306,6 +306,47 @@ class TestTaskManager:
         manager, _ = _manager_with_parent(tmp_path)
         with pytest.raises(ValueError, match="Unknown agent"):
             manager._get_sub_agent("nonexistent_agent")
+
+    def test_a_sub_agent_inherits_the_parent_git_identity(self, tmp_path):
+        def factory(llm: LLM) -> Agent:
+            return Agent(llm=llm, tools=[Tool(name="terminal")])
+
+        register_agent(
+            name="git_identity_expert",
+            factory_func=factory,
+            description="test",
+        )
+
+        parent = LocalConversation(
+            agent=Agent(
+                llm=_make_llm(),
+                tools=[
+                    Tool(
+                        name="terminal",
+                        params={
+                            "env": {
+                                "GIT_AUTHOR_NAME": "Parent author",
+                                "GIT_AUTHOR_EMAIL": "parent@example.test",
+                            }
+                        },
+                    )
+                ],
+            ),
+            workspace=str(tmp_path),
+            visualizer=None,
+            delete_on_close=False,
+        )
+        manager = TaskManager()
+        manager._ensure_parent(parent)
+
+        sub_agent = manager._get_sub_agent("git_identity_expert")
+
+        assert sub_agent.tools[0].params["env"] == {
+            "GIT_AUTHOR_NAME": "Parent author",
+            "GIT_COMMITTER_NAME": "Parent author",
+            "GIT_AUTHOR_EMAIL": "parent@example.test",
+            "GIT_COMMITTER_EMAIL": "parent@example.test",
+        }
 
     def test_close(self, tmp_path):
         manager, _ = _manager_with_parent(tmp_path)

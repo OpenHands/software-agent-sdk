@@ -153,6 +153,7 @@ from openhands.sdk.tool.builtins.finish import FinishAction, FinishObservation
 from openhands.sdk.trajectory.capture import record_gap
 from openhands.sdk.utils import maybe_truncate
 from openhands.sdk.utils.command import which_on_windows_path
+from openhands.sdk.utils.git_identity import GitIdentity
 from openhands.sdk.utils.pydantic_secrets import SecretField
 from openhands.sdk.utils.redact import redact_text_secrets
 
@@ -2158,6 +2159,16 @@ class ACPAgent(AgentBase):
         ),
     )
 
+    git_identity: GitIdentity | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Conversation-scoped Git identity for the ACP subprocess. Applied "
+            "above the ambient environment; conversation secrets still override "
+            "individual variables."
+        ),
+    )
+
     acp_file_secrets: list[ACPFileSecretSpec] = Field(
         default_factory=lambda: list(default_acp_file_secrets()),
         description=(
@@ -3429,7 +3440,7 @@ class ACPAgent(AgentBase):
         self._bind_file_credential_masking()
 
         # Build the subprocess environment. Precedence, highest first:
-        #   state.secret_registry > os.environ > default_environment
+        #   state.secret_registry > git_identity > os.environ > default_environment
         #
         # Conversation credentials intentionally OVERRIDE ambient os.environ: an
         # explicit per-conversation / provider secret must win over a same-named
@@ -3442,6 +3453,8 @@ class ACPAgent(AgentBase):
         env = default_environment()
         env.update(os.environ)
         _strip_inherited_npm_env(env)
+        if self.git_identity is not None:
+            env.update(self.git_identity.as_env())
         # Reserved file-content credential secrets (Codex auth.json, Gemini
         # Vertex SA — see _materialise_file_secrets) are written to disk, not
         # injected as env vars, so exclude their (large blob) names from the

@@ -23,6 +23,7 @@ from openhands.sdk.launch import LaunchRuntime, finalize
 from openhands.sdk.profiles import OpenHandsAgentProfile
 from openhands.sdk.skills import Skill
 from openhands.sdk.tool.client_tool import ClientToolSpec
+from openhands.sdk.utils.git_identity import GitIdentity
 from openhands.sdk.workspace import LocalWorkspace
 from tests.sdk.launch import fakes
 
@@ -260,3 +261,51 @@ class TestLaunchSkills:
 
         assert "skills" not in additions.model_dump(mode="json")
         assert "skills" not in additions.model_dump()
+
+
+@pytest.mark.parametrize(
+    "value", [{}, {"name": " "}, {"email": ""}, {"name": "bad\x00name"}]
+)
+def test_invalid_git_identity_is_rejected(value):
+    with pytest.raises(ValidationError):
+        AgentLaunchAdditions.model_validate({"git_identity": value})
+
+
+@pytest.mark.asyncio
+async def test_profile_launch_git_identity_survives_restart(tmp_path, server_stores):
+    profile = OpenHandsAgentProfile(name="profile", llm_profile_ref="default")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    request = StartConversationRequest(
+        agent_profile_id=profile.id,
+        workspace=LocalWorkspace(working_dir=str(workspace)),
+        agent_launch_additions=AgentLaunchAdditions(
+            git_identity=GitIdentity(name="Test Author", email="author@example.test")
+        ),
+    )
+    assert "git_identity" not in AgentLaunchAdditions().model_dump()
+
+    conversations = tmp_path / "conversations"
+    with patch(
+        "openhands.agent_server.conversation_service.server_launch_stores",
+        return_value=fakes.stores(profile),
+    ):
+        async with ConversationService(
+            conversations_dir=conversations, stores=server_stores
+        ) as service:
+            info, _ = await service.start_conversation(request)
+
+    async with ConversationService(
+        conversations_dir=conversations, stores=server_stores
+    ) as restarted:
+        reloaded = await restarted.get_conversation(info.id)
+        assert reloaded is not None
+        terminal = next(
+            tool for tool in reloaded.agent.tools if tool.name == "terminal"
+        )
+        assert terminal.params["env"] == {
+            "GIT_AUTHOR_NAME": "Test Author",
+            "GIT_COMMITTER_NAME": "Test Author",
+            "GIT_AUTHOR_EMAIL": "author@example.test",
+            "GIT_COMMITTER_EMAIL": "author@example.test",
+        }
