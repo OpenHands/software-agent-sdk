@@ -30,3 +30,21 @@ class MCPServerStartError(MCPError):
     def __init__(self, server_name: str, message: str):
         self.server_name = server_name
         super().__init__(message)
+
+
+class MCPCapabilityNotSupportedError(MCPError):
+    """Exception raised when a server does not implement a requested capability.
+
+    Raised when an MCP server answers a resources or prompts request with a
+    method-not-found error, meaning it does not advertise that capability.
+    """
+
+    server: str
+    capability: str
+
+    def __init__(self, server: str, capability: str):
+        self.server = server
+        self.capability = capability
+        super().__init__(
+            f"MCP server '{server}' does not support the '{capability}' capability."
+        )
