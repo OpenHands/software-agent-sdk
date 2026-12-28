@@ -176,3 +176,41 @@ def test_cleanup_terminates_sandbox(k8s_mocks):
         ws.cleanup()  # second call is a no-op
 
     k8s_mocks.handle.terminate.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("pod_ip", "expected_host"),
+    [("10.1.2.3", "http://10.1.2.3:8000"), ("fd00::5", "http://[fd00::5]:8000")],
+)
+def test_in_cluster_connects_to_claimed_pod_ip(k8s_mocks, pod_ip, expected_host):
+    """connection='in_cluster' targets the claimed pod's IP without a host."""
+    k8s_mocks.handle.get_pod_ip.return_value = pod_ip
+
+    ws = _make_ws(connection="in_cluster")
+
+    assert ws.host == expected_host
+
+
+def test_in_cluster_resume_targets_the_new_pod_ip(k8s_mocks):
+    """A resumed sandbox runs in a new pod, so resume() must follow its IP."""
+    k8s_mocks.handle.get_pod_ip.side_effect = ["10.0.0.1", "10.0.0.2"]
+    ws = _make_ws(connection="in_cluster")
+
+    with (
+        patch.object(type(ws), "_wait_for_health"),
+        patch.object(type(ws), "reset_client") as reset_client,
+    ):
+        ws.resume()
+
+    assert ws.host == "http://10.0.0.2:8000"
+    reset_client.assert_called_once()
+
+
+def test_in_cluster_without_pod_ip_terminates_claim(k8s_mocks):
+    """A sandbox that reports no pod IP fails the connect and is not leaked."""
+    k8s_mocks.handle.get_pod_ip.return_value = None
+
+    with pytest.raises(RuntimeError, match="reports no pod IP"):
+        _make_ws(connection="in_cluster")
+
+    k8s_mocks.handle.terminate.assert_called_once()
