@@ -120,8 +120,8 @@ RESERVED_TAG_KEYS = BOARD_TAG_KEYS | {PROJECT_TAG_KEY, PULL_REQUESTS_TAG_KEY}
 """Tags the server owns on a project's members: membership, the board's state
 and the pull requests a member opened.
 
-Only on a conversation whose ``project`` tag names an existing project, with
-Projects on (:meth:`ProjectService.member_of`). There a client's tag ``PATCH``
+Only on a conversation whose ``project`` tag names an existing project, even
+while Projects is off. There a client's tag ``PATCH``
 keeps their current values (see :func:`_client_tags`), and the projects routes
 change them. On any other conversation they are ordinary client tags.
 """
@@ -268,16 +268,16 @@ class ProjectService:
         )
 
     async def member_of(self, tags: Mapping[str, str]) -> ProjectItem | None:
-        """The project a conversation with ``tags`` is a member of.
+        """Active membership for project workers and board updates."""
+        if not tags.get(PROJECT_TAG_KEY) or not await self.enabled():
+            return None
+        return await self.project_for_tags(tags)
 
-        A member's ``project`` tag names an existing project, and Projects is
-        on. Only a member has board state, reserved tags and workers; any
-        other ``project`` tag (a client's own metadata, or a deleted project)
-        is an ordinary tag.
-        """
+    async def project_for_tags(self, tags: Mapping[str, str]) -> ProjectItem | None:
+        """Client writes persist across toggles, so check even while Projects is off."""
         project_hex = tags.get(PROJECT_TAG_KEY)
         stores = self.stores
-        if not project_hex or stores is None or not await self.enabled():
+        if not project_hex or stores is None:
             return None
         return await asyncio.to_thread(_load_project, stores, project_hex)
 
@@ -490,9 +490,9 @@ class ProjectService:
             if event_service is None:
                 return False
             current = event_service.stored.tags
-            if await self.member_of(current) is not None:
+            if await self.project_for_tags(current) is not None:
                 tags = _client_tags(current, request.tags)
-            elif await self.member_of(request.tags) is not None:
+            elif await self.project_for_tags(request.tags) is not None:
                 raise Unprocessable(
                     "A conversation joins a project only when the project's "
                     "coordinator starts it"

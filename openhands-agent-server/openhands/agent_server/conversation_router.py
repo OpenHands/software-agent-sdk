@@ -182,9 +182,8 @@ async def _refuse_project_member(
     service: ConversationService, tags: dict[str, str] | None
 ) -> None:
     """A client cannot start a project's conversation: only the project's
-    coordinator does. A ``project`` tag naming no project (or with Projects
-    off) is an ordinary tag."""
-    if tags and await service.projects.member_of(tags) is not None:
+    coordinator does. A ``project`` tag naming no project is an ordinary tag."""
+    if tags and await service.projects.project_for_tags(tags) is not None:
         raise Unprocessable(
             "A project's conversations are started by its coordinator; "
             f"leave out the '{PROJECT_TAG_KEY}' tag"
@@ -1007,10 +1006,10 @@ async def update_conversation(
     """Update conversation metadata.
 
     This endpoint allows updating conversation details like title. ``tags``
-    replaces the whole set. With Projects on, a member of a project (its
+    replaces the whole set. Even with Projects off, a project member (its
     ``project`` tag names an existing project) keeps the tags the server owns:
-    ``project``, ``turn``, ``ask``, ``resolved`` and ``resolvenote``. Resolve
-    or reopen it with the project routes ``.../resolve`` and ``.../reopen``.
+    ``project``, ``turn``, ``ask``, ``resolved``, ``resolvenote`` and ``prs``.
+    Resolve or reopen it with the project routes ``.../resolve`` and ``.../reopen``.
     Tags that would make a conversation a member answer 422: only a project's
     coordinator starts its conversations.
     """

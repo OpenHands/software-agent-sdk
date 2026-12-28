@@ -42,7 +42,7 @@ def client():
 def mock_conversation_service():
     service = AsyncMock(spec=ConversationService)
     service.projects = AsyncMock(spec=ProjectService)
-    service.projects.member_of.return_value = None
+    service.projects.project_for_tags.return_value = None
     return service
 
 
@@ -359,7 +359,9 @@ def test_a_client_cannot_start_or_fork_a_project_member(
     client.app.dependency_overrides[get_conversation_service] = lambda: (
         mock_conversation_service
     )
-    mock_conversation_service.projects.member_of.return_value = ProjectItem(name="P")
+    mock_conversation_service.projects.project_for_tags.return_value = ProjectItem(
+        name="P"
+    )
 
     try:
         started = _start_with_tags(client, _PROJECT_KEYS)
@@ -379,12 +381,11 @@ def test_a_client_cannot_start_or_fork_a_project_member(
 def test_project_keys_are_ordinary_tags_outside_a_project(
     client, mock_conversation_service, sample_conversation_info
 ):
-    """With Projects off, or a project tag naming no project, the five keys
-    are a client's own tags, as on main."""
+    """If the project tag names no project, the tags belong to the client."""
     client.app.dependency_overrides[get_conversation_service] = lambda: (
         mock_conversation_service
     )
-    mock_conversation_service.projects.member_of.return_value = None
+    mock_conversation_service.projects.project_for_tags.return_value = None
     mock_conversation_service.start_conversation.return_value = (
         sample_conversation_info,
         True,
