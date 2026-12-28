@@ -147,6 +147,10 @@ These tests stress test the condensation system's interaction with LLM APIs to e
   - An agent can be configured with LLMSummarizingCondenser using max_size
   - The condenser correctly counts events to measure conversation size
   - Condensation is triggered when event count limit is exceeded
+- **c06_thinking_block_binding_condenser** - Tests that `LLMSummarizingCondenser` handles Anthropic thinking-block prefix binding across repeated condensations. Verifies that:
+  - A size-triggered condensation forgets earlier turns preceding a kept tail of signed thinking blocks
+  - The next LLM call after condensation succeeds without a 400 `Invalid signature in thinking block ... bound to a different conversation` error
+  - Subsequent tool-calling turns and a second condensation in the same conversation also complete cleanly
 
 ## Writing Integration Tests
 

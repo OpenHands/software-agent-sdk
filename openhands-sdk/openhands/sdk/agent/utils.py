@@ -600,7 +600,9 @@ def prepare_llm_messages(
     Returns:
         List of messages ready for LLM completion.
     """
-    messages = LLMConvertibleEvent.events_to_messages(view.events)
+    messages = LLMConvertibleEvent.events_to_messages(
+        view.events, prefix_modified_event_ids=view.prefix_modified_event_ids
+    )
 
     # Add any additional messages (e.g., user question for ask_agent)
     if additional_messages:

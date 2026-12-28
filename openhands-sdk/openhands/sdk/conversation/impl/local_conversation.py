@@ -2973,7 +2973,11 @@ class LocalConversation(BaseConversation):
     @contextlib.contextmanager
     def _agent_step_scope(self, view: View | None) -> Iterator[None]:
         # A custom condenser can filter one request without changing the log.
-        self._step_view = view
+        self._step_view = (
+            view.with_prefix_modifications_from(self._state.view)
+            if view is not None
+            else None
+        )
         try:
             yield
         except RECOVERABLE_BY_CONDENSATION as e:
