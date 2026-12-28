@@ -1,9 +1,12 @@
-"""Test agent behavior when tool execution raises ValueError."""
+"""Test agent behavior when tool execution raises."""
 
+import json
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Self
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, Self
 from unittest.mock import patch
 
+import pytest
 from litellm import ChatCompletionMessageToolCall
 from litellm.types.utils import (
     Choices,
@@ -15,21 +18,25 @@ from pydantic import SecretStr
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
+from openhands.sdk.conversation.impl.local_conversation import LocalConversation
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event import ActionEvent, AgentErrorEvent
-from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm import LLM, Message, MessageToolCall, TextContent
+from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import Action, Observation, Tool, ToolExecutor, register_tool
 from openhands.sdk.tool.tool import ToolDefinition
 
 
 if TYPE_CHECKING:
+    from openhands.sdk.conversation.base import BaseConversation
     from openhands.sdk.conversation.state import ConversationState
 
 
 class RaisingAction(Action):
-    """Action that will cause the executor to raise ValueError."""
+    """Action that will cause the executor to raise."""
 
     value: str = ""
+    error_kind: Literal["plain", "value", "runtime"] = "plain"
 
 
 class RaisingObservation(Observation):
@@ -39,14 +46,22 @@ class RaisingObservation(Observation):
 
 
 class RaisingExecutor(ToolExecutor[RaisingAction, RaisingObservation]):
-    """Executor that raises ValueError."""
+    """Executor that raises with optional secret text."""
 
-    def __call__(self, action: RaisingAction, conversation=None) -> RaisingObservation:
-        raise ValueError("Cannot use reset=True with is_input=True")
+    def __call__(
+        self, action: RaisingAction, conversation: "BaseConversation | None" = None
+    ) -> RaisingObservation:
+        if action.error_kind == "plain":
+            raise ValueError("Cannot use reset=True with is_input=True")
+        assert conversation is not None
+        token = conversation.state.secret_registry.get_secret_value("API_TOKEN")
+        if action.error_kind == "runtime":
+            raise RuntimeError(f"request with token {token} failed")
+        raise ValueError(f"token {token} was rejected")
 
 
 class RaisingTool(ToolDefinition[RaisingAction, RaisingObservation]):
-    """Tool that raises ValueError during execution."""
+    """Tool that raises during execution."""
 
     name = "raising_tool"
 
@@ -64,6 +79,80 @@ class RaisingTool(ToolDefinition[RaisingAction, RaisingObservation]):
 
 # Register the tool so it can be resolved by name
 register_tool("RaisingTool", RaisingTool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["run", "arun"])
+async def test_tool_execution_masks_exception_secrets(
+    tmp_path: Path, use_async: bool
+) -> None:
+    secret = "tok-tool-exception-test"
+    errors = {
+        "runtime": "request with token <secret-hidden> failed",
+        "value": "token <secret-hidden> was rejected",
+        "plain": "Cannot use reset=True with is_input=True",
+    }
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                content=[],
+                tool_calls=[
+                    MessageToolCall(
+                        id=kind,
+                        origin="completion",
+                        name="raising_tool",
+                        arguments=json.dumps({"error_kind": kind}),
+                    )
+                    for kind in errors
+                ],
+            ),
+            Message(role="assistant", content=[TextContent(text="done")]),
+        ]
+    )
+    conversation = LocalConversation(
+        agent=Agent(
+            llm=llm,
+            tools=[Tool(name="RaisingTool")],
+            tool_concurrency_limit=len(errors),
+        ),
+        workspace=tmp_path,
+        persistence_dir=tmp_path / "conversations",
+        visualizer=None,
+    )
+    try:
+        conversation.update_secrets({"API_TOKEN": secret})
+        conversation.send_message("Run the tool")
+        if use_async:
+            await conversation.arun()
+        else:
+            conversation.run()
+
+        expected = {
+            kind: f"Error executing tool 'raising_tool': {message}"
+            for kind, message in errors.items()
+        }
+        events = [
+            event
+            for event in conversation.state.events
+            if isinstance(event, AgentErrorEvent)
+        ]
+        assert [(event.tool_call_id, event.error) for event in events] == list(
+            expected.items()
+        )
+
+        persistence_dir = conversation.state.persistence_dir
+        assert persistence_dir is not None
+        event_dir = Path(persistence_dir) / "events"
+        persisted = [path.read_text() for path in event_dir.glob("*.json")]
+        assert all(secret not in payload for payload in persisted)
+        assert {
+            event["tool_call_id"]: event["error"]
+            for payload in persisted
+            if (event := json.loads(payload))["kind"] == "AgentErrorEvent"
+        } == expected
+    finally:
+        conversation.close()
 
 
 def test_tool_execution_valueerror_returns_error_event():
