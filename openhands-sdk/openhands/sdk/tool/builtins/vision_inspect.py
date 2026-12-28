@@ -1,3 +1,4 @@
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar, Self
 
@@ -23,6 +24,172 @@ if TYPE_CHECKING:
 
 VISION_INSPECT_TOOL_NAME = "inspect_image_with_vision"
 VISION_PROFILE_USAGE_PREFIX = "vision-profile"
+
+_VISIBLE_TEXT_LABEL = "Visible text"
+_PARAPHRASED_TEXT_LABEL = "Paraphrased image text"
+_INTERPRETATION_LABEL = "Interpretation"
+
+_SECTION_ORDER: tuple[str, ...] = (
+    _VISIBLE_TEXT_LABEL,
+    _PARAPHRASED_TEXT_LABEL,
+    _INTERPRETATION_LABEL,
+)
+
+_SECTION_ALIASES: dict[str, str] = {
+    "visible text": _VISIBLE_TEXT_LABEL,
+    "paraphrased image text": _PARAPHRASED_TEXT_LABEL,
+    "paraphrased visible text": _PARAPHRASED_TEXT_LABEL,
+    "visible text (paraphrased)": _PARAPHRASED_TEXT_LABEL,
+    "paraphrased text": _PARAPHRASED_TEXT_LABEL,
+    "paraphrased": _PARAPHRASED_TEXT_LABEL,
+    "interpretation": _INTERPRETATION_LABEL,
+}
+
+_EMPTY_TEXT_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "none",
+        "(none)",
+        "n/a",
+        "none visible",
+        "no visible text",
+        "no text",
+        "no text visible",
+        "no readable text",
+        "no text in image",
+        "no text in the image",
+    }
+)
+
+_SECTION_LABEL_PATTERN = "|".join(
+    re.escape(alias) for alias in sorted(_SECTION_ALIASES, key=len, reverse=True)
+)
+
+_HEADING_PREFIX_PATTERN = r"^\s*(?P<prefix>#{1,6}\s+|(?:[-*]|\d+\.)\s+)?"
+
+_EMPHASIZED_SECTION_HEADING_RE = re.compile(
+    _HEADING_PREFIX_PATTERN
+    + r"(?P<open>\*{1,2}|_{1,2})"
+    + rf"(?P<label>{_SECTION_LABEL_PATTERN})"
+    + r"(?:"
+    + r"\s*(?P<colon_in>:)(?P=open)"
+    + r"|(?P=open)(?:\s*(?P<colon_out>:))?"
+    + r")"
+    + r"(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+
+_PLAIN_SECTION_HEADING_RE = re.compile(
+    _HEADING_PREFIX_PATTERN
+    + rf"(?P<label>{_SECTION_LABEL_PATTERN})"
+    + r"(?:\s*(?P<colon>:))?"
+    + r"(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+
+_VISION_SYSTEM_PROMPT = (
+    "Answer the user's question about the attached image using concise plain text "
+    "with labeled sections that separate text read from the image from your own "
+    "commentary:\n"
+    f"- {_VISIBLE_TEXT_LABEL}: Quote only text that is clearly readable in the "
+    "image. Omit this section completely if there is no clearly readable text to "
+    "quote.\n"
+    f"- {_PARAPHRASED_TEXT_LABEL}: Summarize or note any blurry, partially "
+    "obscured, or hard-to-read image text as a paraphrase rather than an exact "
+    "transcription. Omit this section completely if there is none.\n"
+    f"- {_INTERPRETATION_LABEL}: Provide your description, answer, and conclusions "
+    "about the image."
+)
+
+
+def _match_section_heading(line: str) -> tuple[str, str] | None:
+    if (match := _EMPHASIZED_SECTION_HEADING_RE.match(line)) is not None:
+        raw_rest = match.group("rest")
+        if match.group("colon_in") and raw_rest.startswith(match.group("open")[0]):
+            return None
+        has_colon = bool(match.group("colon_in") or match.group("colon_out"))
+        rest = raw_rest.strip()
+        if not has_colon and rest:
+            return None
+        return _SECTION_ALIASES[match.group("label").lower()], rest
+
+    match = _PLAIN_SECTION_HEADING_RE.match(line)
+    if match is None:
+        return None
+    rest = match.group("rest").strip()
+    if not match.group("colon"):
+        prefix = match.group("prefix") or ""
+        if rest or not prefix.lstrip().startswith("#"):
+            return None
+    return _SECTION_ALIASES[match.group("label").lower()], rest
+
+
+def _trim_blank_lines(lines: Sequence[str]) -> str:
+    start = 0
+    end = len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    return "\n".join(lines[start:end])
+
+
+def _is_empty_image_text(body: str) -> bool:
+    cleaned = re.sub(r"^[-*]\s+", "", body.strip())
+    normalized = " ".join(cleaned.lower().rstrip(".").split())
+    return not normalized or normalized in _EMPTY_TEXT_PLACEHOLDERS
+
+
+def _parse_vision_answer(answer: str) -> list[tuple[str, str]]:
+    normalized = answer.replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.strip():
+        return []
+
+    buckets: dict[str, list[str]] = {label: [] for label in _SECTION_ORDER}
+    current_label: str | None = None
+    matched_heading = False
+    preamble: list[str] = []
+
+    for line in normalized.split("\n"):
+        heading = _match_section_heading(line)
+        if heading is not None:
+            matched_heading = True
+            current_label, inline_text = heading
+            if inline_text:
+                buckets[current_label].append(inline_text)
+            continue
+        if current_label is None:
+            preamble.append(line)
+        else:
+            buckets[current_label].append(line)
+
+    if not matched_heading:
+        return [(_INTERPRETATION_LABEL, _trim_blank_lines(normalized.split("\n")))]
+
+    preamble_text = _trim_blank_lines(preamble)
+    if preamble_text:
+        existing_interp = _trim_blank_lines(buckets[_INTERPRETATION_LABEL])
+        buckets[_INTERPRETATION_LABEL] = (
+            [preamble_text, "", existing_interp] if existing_interp else [preamble_text]
+        )
+
+    sections: list[tuple[str, str]] = []
+    fallback_bodies: list[str] = []
+    for label in _SECTION_ORDER:
+        body = _trim_blank_lines(buckets[label])
+        if not body:
+            continue
+        if label != _INTERPRETATION_LABEL and _is_empty_image_text(body):
+            fallback_bodies.append(body)
+            continue
+        sections.append((label, body))
+    if not sections and fallback_bodies:
+        return [(_INTERPRETATION_LABEL, "\n".join(fallback_bodies))]
+    return sections
+
+
+def _format_vision_answer(answer: str) -> str:
+    sections = _parse_vision_answer(answer)
+    return "\n\n".join(f"{label}:\n{body}" for label, body in sections)
 
 
 class VisionInspectAction(Action):
@@ -83,14 +250,23 @@ class VisionInspectObservation(Observation):
         content = Text()
         if self.is_error:
             content.append("Failed to inspect image", style="bold red")
-        else:
-            content.append("Inspected image with vision", style="bold green")
+            content.append(f": image {self.image_index}")
+            if self.profile_name:
+                content.append(f" via {self.profile_name}")
+            if self.answer:
+                content.append("\n")
+                content.append(self.answer)
+            return content
+
+        content.append("Inspected image with vision", style="bold green")
         content.append(f": image {self.image_index}")
         if self.profile_name:
             content.append(f" via {self.profile_name}")
         if self.answer:
-            content.append("\n")
-            content.append(self.answer)
+            for idx, (label, body) in enumerate(_parse_vision_answer(self.answer)):
+                content.append("\n\n" if idx > 0 else "\n")
+                content.append(f"{label}:\n", style="bold")
+                content.append(body)
         return content
 
 
@@ -245,14 +421,7 @@ class VisionInspectExecutor(ToolExecutor):
         messages = [
             Message(
                 role="system",
-                content=[
-                    TextContent(
-                        text=(
-                            "Answer the user's question about the attached image. "
-                            "Return concise text only."
-                        )
-                    )
-                ],
+                content=[TextContent(text=_VISION_SYSTEM_PROMPT)],
             ),
             Message(
                 role="user",
@@ -271,7 +440,8 @@ class VisionInspectExecutor(ToolExecutor):
             ),
             "",
         )
-        if not answer:
+        formatted_answer = _format_vision_answer(answer)
+        if not formatted_answer:
             return VisionInspectObservation.from_text(
                 text="The vision model returned no text answer.",
                 is_error=True,
@@ -283,7 +453,7 @@ class VisionInspectExecutor(ToolExecutor):
             )
 
         return VisionInspectObservation.from_text(
-            text=answer,
+            text=formatted_answer,
             image_index=action.image_index,
             question=action.question,
             profile_name=profile_name,
