@@ -120,6 +120,13 @@ def _checkpoint(state: ConversationState | None) -> dict[str, Any]:
     return summary
 
 
+def _initial(state: ConversationState | None) -> dict[str, Any]:
+    metadata = {f"initial_{k}": v for k, v in _checkpoint(state).items()}
+    if state is not None:
+        metadata["configured_model"] = state.agent.llm.model
+    return metadata
+
+
 def _guarded[S: TrajectoryCapture | _Attempt, **P, R](
     method: Callable[Concatenate[S, P], R],
 ) -> Callable[Concatenate[S, P], R | None]:
@@ -166,9 +173,7 @@ class TrajectoryCapture:
             return None
         parent = _CAPTURE.get()
         try:
-            metadata = {f"initial_{k}": v for k, v in _checkpoint(state).items()}
-            if state is not None:
-                metadata["configured_model"] = state.agent.llm.model
+            metadata = _initial(state)
             if delegated and parent is not None:
                 return parent._delegate(conversation_id, metadata)
             conversation_hex = uuid.UUID(conversation_id).hex
@@ -189,6 +194,17 @@ class TrajectoryCapture:
             )
             return None
         return cls(writer)
+
+    def restart(self, state: ConversationState | None) -> None:
+        """Go on in a new capture if this one stopped for a reason that may pass."""
+        if self._conversation_id is not None or not self._writer.restartable:
+            return
+        try:
+            self._writer.restart(_initial(state))
+        except Exception as error:
+            logger.warning(
+                "Could not restart a trajectory capture (%s)", type(error).__name__
+            )
 
     def close(self, state: ConversationState | None = None) -> None:
         if self._conversation_id is None:

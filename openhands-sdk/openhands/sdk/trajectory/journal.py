@@ -43,6 +43,9 @@ _BATCH_ROWS = 1000
 _CLOSE_SECONDS = 10.0
 _LOCK_SECONDS = 1.0
 _KEPT_KINDS = frozenset({"capture_start", "capture_gap", "capture_end"})
+_RESTARTABLE = frozenset({"spool_full", "writer_failed", "queue_overflow"})
+_RESTART_SECONDS = 30.0
+_MAX_RESTART_SECONDS = 3600.0
 _LINK_KEYS = (
     "conversation_id",
     "attempt_id",
@@ -426,6 +429,9 @@ class JournalWriter:
         self._pid = os.getpid()
         self._order = next(_WRITER_ORDER)
         self._closing = False
+        self._stopped: str | None = None
+        self._restart_at = 0.0
+        self._restarts = 0
         self._cond = threading.Condition()
         self._queue: deque[Row] = deque()
         self._bytes = 0
@@ -449,6 +455,7 @@ class JournalWriter:
             overflow = self._bytes + row.size > _QUEUE_BYTES
             if overflow:
                 self.enabled = False
+                self._hold_restart("queue_overflow")
                 row = gap("queue_overflow")
             self._push(row)
         if overflow:
@@ -459,8 +466,48 @@ class JournalWriter:
             if not self.enabled or self._closing:
                 return
             self.enabled = False
+            self._stopped = None
             self._push(gap(kind, error))
         self._log_stop(kind, error)
+
+    @property
+    def restartable(self) -> bool:
+        """Whether capture stopped for a reason that may have passed, and may retry."""
+        return (
+            not self.enabled
+            and self._stopped is not None
+            and not self._closing
+            and time.monotonic() >= self._restart_at
+        )
+
+    def restart(self, initial: dict[str, Any]) -> None:
+        """Continue in a new capture whose ``capture_start`` carries ``initial``."""
+        with self._cond:
+            if (
+                not self.restartable
+                or os.getpid() != self._pid
+                or not self._thread.is_alive()
+            ):
+                return
+            self._restarts += 1
+            self._hold_restart(self._stopped)
+            data = {
+                key: self._start.data[key]
+                for key in ("conversation_id", "sdk_version")
+                if key in self._start.data
+            }
+            self.enabled = True
+            self._push(Row("capture_start", {**data, **initial, "reason": "restart"}))
+
+    def _drop_queued(self) -> None:
+        dropped = [row for row in self._queue if row.kind not in _KEPT_KINDS]
+        self._bytes -= sum(row.size for row in dropped)
+        self._queue = deque(row for row in self._queue if row.kind in _KEPT_KINDS)
+
+    def _hold_restart(self, kind: str | None) -> None:
+        self._stopped = kind if kind in _RESTARTABLE else None
+        delay = _RESTART_SECONDS * 2 ** min(self._restarts, 7)
+        self._restart_at = time.monotonic() + min(delay, _MAX_RESTART_SECONDS)
 
     def close(self, summary: dict[str, Any] | None = None) -> None:
         with self._cond:
@@ -515,7 +562,11 @@ class JournalWriter:
         try:
             owed: list[Row] = []
             while (batch := self._next_batch()) is not None:
-                journal, owed = self._write(journal, [*owed, *batch])
+                rows = batch
+                if batch[0].kind == "capture_start" and batch[0] is not self._start:
+                    journal, owed, rows = self._rotate(journal, owed, batch)
+                if owed or rows:
+                    journal, owed = self._write(journal, [*owed, *rows])
                 with self._cond:
                     self._bytes -= sum(row.size for row in batch)
         finally:
@@ -632,7 +683,10 @@ class JournalWriter:
             batch: list[Row] = []
             size = 0
             while self._queue and len(batch) < _BATCH_ROWS:
-                if batch and size + self._queue[0].size > _BATCH_BYTES:
+                head = self._queue[0]
+                if batch and (
+                    head.kind == "capture_start" or size + head.size > _BATCH_BYTES
+                ):
                     break
                 batch.append(row := self._queue.popleft())
                 size += row.size
@@ -680,15 +734,63 @@ class JournalWriter:
                     with suppress(OSError):
                         marker.unlink(missing_ok=True)
 
-    def _replace(self, lost: Journal, rows: list[Row]) -> tuple[Journal, list[Row]]:
-        """Continue in a new capture whose first rows record the lost journal."""
+    def _rotate(
+        self, journal: Journal, owed: list[Row], batch: list[Row]
+    ) -> tuple[Journal, list[Row], list[Row]]:
+        """End this capture and go on in one that begins with ``batch[0]``."""
+        start, rest = batch[0], batch[1:]
+        summary = {
+            key.removeprefix("initial_"): value
+            for key, value in start.data.items()
+            if key.startswith("initial_")
+        }
+        fresh = None
+        try:
+            if journal.moved():
+                with self._cond:
+                    self._stopped = None
+                return journal, owed, rest
+            self._unchecked = _CHECK_BYTES
+            if not self.enabled or self._over_budget([]):
+                raise _NotRestarted
+            fresh = self._fresh_journal()
+            self._commit(journal, [*owed, Row("capture_end", summary)])
+        except Exception as error:
+            if fresh is not None:
+                _discard(fresh)
+            if not isinstance(error, _NotRestarted):
+                logger.warning(
+                    "Could not restart the trajectory capture of %s (%s)",
+                    self._folder.name,
+                    type(error).__name__,
+                )
+            with self._cond:
+                self.enabled = False
+                self._drop_queued()
+            return journal, owed, [row for row in rest if row.kind in _KEPT_KINDS]
+        with suppress(sqlite3.Error, OSError):
+            journal.close()
+        start.data["capture_id"] = fresh.path.stem
+        self._start = start
+        with self._cond:
+            self._stopped = None
+        logger.warning(
+            "Trajectory capture of %s goes on in %s", self._folder.name, fresh.path
+        )
+        return fresh, [], batch
+
+    def _fresh_journal(self) -> Journal:
         self._folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         folder_fd = _lock_folder(self._folder)
         try:
-            journal = self._create()
+            return self._create()
         finally:
             if folder_fd is not None:
                 os.close(folder_fd)
+
+    def _replace(self, lost: Journal, rows: list[Row]) -> tuple[Journal, list[Row]]:
+        """Continue in a new capture whose first rows record the lost journal."""
+        journal = self._fresh_journal()
         with suppress(sqlite3.Error, OSError):
             lost.close(release=True)
         logger.error(
@@ -726,11 +828,8 @@ class JournalWriter:
         with self._cond:
             stopping, self.enabled = self.enabled, False
             if stopping:
-                dropped = [row for row in self._queue if row.kind not in _KEPT_KINDS]
-                self._bytes -= sum(row.size for row in dropped)
-                self._queue = deque(
-                    row for row in self._queue if row.kind in _KEPT_KINDS
-                )
+                self._hold_restart(kind)
+                self._drop_queued()
         if stopping:
             self._log_stop(kind, error)
         owed = [row for row in rows if row.kind in ("capture_start", "capture_gap")]
@@ -748,6 +847,20 @@ class JournalWriter:
             )
             return [] if end else owed
         return []
+
+
+class _NotRestarted(Exception):
+    pass
+
+
+def _discard(journal: Journal) -> None:
+    with suppress(sqlite3.Error, OSError):
+        journal.close(release=True)
+    for suffix in ("", "-wal", "-shm"):
+        with suppress(OSError):
+            journal.path.with_name(f"{journal.path.name}{suffix}").unlink(
+                missing_ok=True
+            )
 
 
 def corrupt(error: sqlite3.Error) -> bool:

@@ -37,6 +37,12 @@ private.
     `CORRUPT`), the new capture's second row is `capture_gap{kind:"spool_lost"}`.
     The uploader keeps the folder after it deletes delivered journals, so a
     delivered capture is not reported as lost.
+- A capture stopped by `spool_full`, `writer_failed` or `queue_overflow` is
+  retried when the conversation records its next event: at the earliest 30 s
+  after the stop, then twice as long after each try, up to 1 h. If the spool
+  has room again, the stopped capture gets `capture_end` and a new capture
+  starts with `capture_start.reason` = `restart` and the conversation's
+  checkpoint at that point. Rows between the gap and the new capture are lost.
 - The writer renames a corrupt journal `*.corrupt`. The uploader renames a
   journal `*.held` if Cloud holds more rows, reports different stored bytes for
   a range, or the file changes identity during upload. Held journals count as
@@ -99,7 +105,7 @@ the original bytes except when handling a refused row.
 
 | Kind | `data` |
 | --- | --- |
-| `capture_start` | `conversation_id`, `capture_id`, `sdk_version`, `reason` (`new`, `resume`), `configured_model`, initial checkpoint |
+| `capture_start` | `conversation_id`, `capture_id`, `sdk_version`, `reason` (`new`, `resume`, `restart`), `configured_model`, initial checkpoint |
 | `capture_end` | Closing checkpoint (`execution_status`, `leaf_event_id`, `event_count`, `last_event_seq`, `sdk_metrics`) when conversation state is available |
 | `run_start` / `run_end` | `run_end.status`: the conversation's execution status, `error` or `cancelled` |
 | `event` | `event_id`, `event_kind`, `event_index` (zero-based position in the loaded log), `event_seq` (durable log sequence), `attempt_id` for direct model outputs, `body` (the event as persisted). Row id `event:<event_id>` or `child_event:<conversation_id>:<event_id>` |
@@ -179,9 +185,9 @@ SDK total. Older log readers can still see a zero in `cost` when pricing was
 unavailable. Check the basis before treating a zero as a provider quote.
 
 Gap kinds that stop the capture (it records nothing more until
-`capture_end`): `writer_failed` (a write or the journal failed), `spool_full`,
-`queue_overflow` (more than 64 MiB waiting) and `hook_failed` (a recording hook
-raised). Gap kinds that do not: `spool_lost`, `unclean_reopen`,
+`capture_end`, unless it restarts as described above): `writer_failed` (a write
+or the journal failed), `spool_full`, `queue_overflow` (more than 64 MiB
+waiting) and `hook_failed` (a recording hook raised; never restarted). Gap kinds that do not: `spool_lost`, `unclean_reopen`,
 `load_not_captured`, `journal_lost`, `row_too_large`, `row_queue_limit`, `row_unencodable` and
 `acp_unobserved` (an ACP agent turn: its model calls happen in a subprocess).
 `row_rejected` is never in the journal: the uploader sends it in place of a row

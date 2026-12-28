@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import sqlite3
 import time
 from pathlib import Path
@@ -1179,3 +1180,33 @@ async def test_flush_never_sends_a_range_twice_with_the_loop(spool, receiver):
 
     posts = [request for request in receiver.requests if request[0] == "POST"]
     assert len(posts) == len(set(posts)) == 5
+
+
+def retry_levels(caplog) -> list[int]:
+    return [r.levelno for r in caplog.records if "will retry" in r.getMessage()]
+
+
+@pytest.mark.parametrize(
+    ("status", "warned"), [(503, False), (429, False), (500, True)]
+)
+async def test_only_lasting_throttling_is_a_warning(
+    spool, receiver, caplog, status, warned
+):
+    conversation_id = uuid4()
+    capture(conversation_id, 1)
+    path = journal(spool, conversation_id)
+    receiver.faults.append(httpx.Response(status))
+
+    async with httpx.AsyncClient(transport=receiver.transport) as client:
+        uploader = TrajectoryUploader(spool, "http://cloud.test", client)
+        current = trajectory_upload._Capture(path)
+        with caplog.at_level(logging.DEBUG):
+            await uploader._sync(current, final=True)
+            first = retry_levels(caplog)
+            caplog.clear()
+            for _ in range(9):
+                uploader._back_off(current, None, str(status), quiet=not warned)
+            tenth = retry_levels(caplog)
+
+    assert first == [logging.WARNING if warned else logging.DEBUG]
+    assert tenth.count(logging.WARNING) == 1
