@@ -48,13 +48,8 @@ class TerminalCommandStatus(Enum):
 
 
 def _normalize_echo_line(line: str) -> str:
-    """Collapse an echoed line for comparison against what was sent.
-
-    Different backends alter the echo: readline drops leading tabs (tmux) or
-    substitutes a BEL for each of them (subprocess). Ignore whitespace and
-    control characters so the comparison still recognizes the echo.
-    """
-    return re.sub(r"[\x00-\x1f\x7f]", "", line).strip()
+    """Drop whitespace and control characters, which an echo may rewrite."""
+    return re.sub(r"[\x00-\x20\x7f]", "", line)
 
 
 # The completion boundary writes ``__OH_COMMAND_FINISHED_<uuid hex>_<exit>__``
@@ -67,11 +62,11 @@ _BOUNDARY_MARKER_ID_RE = re.compile(r"__OH_COMMAND_FINISHED_[0-9a-f]{32}_")
 def _remove_command_prefix(command_output: str, command: str) -> str:
     """Strip the terminal's echo of `command` from the front of the output.
 
-    readline consumes or rewrites leading tabs when echoing a line, so the echo
-    can differ from the text that was sent by whitespace alone. An exact prefix
-    match then fails and the whole wrapper (plus both halves of the completion
-    marker) leaks into the observation, so fall back to comparing line by line
-    with whitespace and control characters normalized.
+    readline echoes a tab as spaces, so the echo can differ from the text that
+    was sent by whitespace alone. An exact prefix match then fails and the whole
+    wrapper (plus both halves of the completion marker) leaks into the
+    observation, so fall back to comparing line by line with whitespace and
+    control characters normalized.
     """
     stripped = command_output.lstrip()
     cmd = command.lstrip()

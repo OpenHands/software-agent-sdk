@@ -19,6 +19,7 @@ from openhands.sdk.logger import get_logger
 from openhands.sdk.utils.redact import redact_api_key_literals
 from openhands.tools.terminal.constants import (
     CMD_OUTPUT_PS1_END,
+    DISABLE_COMPLETION_COMMAND,
     HISTORY_LIMIT,
     TMUX_SESSION_HEIGHT,
     TMUX_SESSION_WIDTH,
@@ -321,7 +322,8 @@ class TmuxTerminal(TerminalInterface):
     def _initialize_shell(self) -> None:
         """Configure Bash and wait until its prompt is ready for input."""
         command = (
-            f"set +H; export PROMPT_COMMAND='export PS1=\"{self.PS1}\"'; "
+            f"set +H; {DISABLE_COMPLETION_COMMAND}; "
+            f"export PROMPT_COMMAND='export PS1=\"{self.PS1}\"'; "
             'export PS2=""; clear'
         )
         self._run_shell_command_and_wait(command)

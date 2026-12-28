@@ -36,6 +36,9 @@ POLL_INTERVAL: Final[float] = 0.5
 MIN_POLL_INTERVAL: Final[float] = 0.02
 HISTORY_LIMIT: Final[int] = 10_000
 
+# Keeps readline from treating a tab in a command as a completion request.
+DISABLE_COMPLETION_COMMAND: Final[str] = "bind 'set disable-completion on' 2>/dev/null"
+
 TMUX_SOCKET_NAME: Final[str] = "openhands"
 
 # tmux user option recording the PID of the process that created a socket.
