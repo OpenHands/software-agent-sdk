@@ -307,7 +307,7 @@ class LLMSummarizingCondenser(RollingCondenser):
 
         if Reason.REQUEST in reasons:
             target_size = len(view) // 2
-            suffix_events_to_keep.add(target_size - self.keep_first - 1)
+            suffix_events_to_keep.add(max(0, target_size - self.keep_first - 1))
 
         if Reason.EVENTS in reasons:
             target_size = self.max_size // 2

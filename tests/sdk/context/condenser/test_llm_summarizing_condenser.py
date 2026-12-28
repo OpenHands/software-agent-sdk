@@ -411,6 +411,29 @@ def test_token_reduction_uses_agent_effective_input_limit(mock_llm: LLM) -> None
     assert forgotten_events
 
 
+@pytest.mark.parametrize("size", range(5, 10))
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_short_condensation_request_preserves_prefix(
+    mock_llm: LLM, size: int, asynchronous: bool
+) -> None:
+    condenser = LLMSummarizingCondenser(llm=mock_llm, max_size=240, keep_first=4)
+    events: list[Event] = [
+        _system_prompt_event(),
+        message_event("Initial task"),
+        *[message_event(f"Event {i}") for i in range(2, size)],
+        CondensationRequest(),
+    ]
+    view = View.from_events(events)
+
+    result = (
+        await condenser.acondense(view) if asynchronous else condenser.condense(view)
+    )
+
+    assert isinstance(result, Condensation)
+    condensed = View.from_events([*events, result])
+    assert condensed[:4] == view[:4]
+
+
 def test_condense_with_request_and_events_reasons(mock_llm: LLM) -> None:
     """Test condensation when both REQUEST and EVENTS reasons are true simultaneously.
 
