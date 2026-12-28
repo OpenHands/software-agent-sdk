@@ -568,6 +568,13 @@ def _extract_and_validate_params(
                 raise FunctionCallValidationError(
                     f"Parameter '{param_name}' is expected to be an array."
                 )
+        elif param_type == "object":
+            try:
+                param_value = json.loads(param_value)
+            except json.JSONDecodeError:
+                raise FunctionCallValidationError(
+                    f"Parameter '{param_name}' is expected to be an object."
+                )
 
         enum = prop.get("enum")
         if enum is not None and param_value not in enum:
