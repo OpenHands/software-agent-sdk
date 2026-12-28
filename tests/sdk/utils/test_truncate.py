@@ -1,5 +1,8 @@
 """Tests for truncate utility functions."""
 
+import csv
+import io
+import json
 from pathlib import Path
 
 import pytest
@@ -371,3 +374,260 @@ def test_maybe_truncate_unicode_content_persistence(tmp_path):
     assert len(files) == 1
     saved_content = files[0].read_text(encoding="utf-8")
     assert saved_content == content
+
+
+@pytest.fixture
+def structured_records() -> list[dict]:
+    records = [{"id": i, "name": "x" * 40, "meta": {"active": True}} for i in range(80)]
+    records[-1]["late"] = {"score": 1.5}
+    records[-1]["meta"] = {"active": None, "tags": [{"label": "last"}]}
+    return records
+
+
+@pytest.mark.parametrize("shape", ["array", "object", "nested", "jsonl"])
+def test_structured_card_union_and_persisted_query(
+    tmp_path: Path, structured_records: list[dict], shape: str
+):
+    records = structured_records
+    if shape == "jsonl":
+        content = "\n\n".join(json.dumps(record) for record in records) + "\n"
+    else:
+        value = (
+            {"buckets": {"items": records}}
+            if shape == "nested"
+            else ({"items": records} if shape == "object" else records)
+        )
+        content = json.dumps(value, separators=(",", ":"))
+    result = maybe_truncate(
+        content,
+        truncate_after=2000,
+        save_dir=str(tmp_path),
+        structured_schema_card=True,
+    )
+    assert "STRUCTURED SCHEMA CARD" in result
+    assert '"late"?:{"score":float}' in result
+    assert '"active":bool|null' in result
+    assert '"tags"?:array[1]<{"label":str}>' in result
+    assert '"id":int' in result
+    assert ("records: 80" if shape in ("array", "jsonl") else "records: 1") in result
+    assert ("array[80]" if shape != "jsonl" else "JSONL") in result
+    assert len(result) <= 1600
+    saved = next(tmp_path.glob("*.txt"))
+    assert json.loads(result.split("saved_to: ", 1)[1].splitlines()[0]) == str(saved)
+    assert saved.read_text(encoding="utf-8") == content
+    if shape == "jsonl":
+        loaded = [
+            json.loads(line) for line in saved.read_text().splitlines() if line.strip()
+        ]
+    else:
+        loaded = json.loads(saved.read_text())
+        if shape == "object":
+            loaded = loaded["items"]
+        elif shape == "nested":
+            loaded = loaded["buckets"]["items"]
+    assert [row["id"] for row in loaded if "late" in row] == [79]
+    assert (
+        maybe_truncate(
+            content,
+            truncate_after=2000,
+            save_dir=str(tmp_path),
+            structured_schema_card=True,
+        )
+        == result
+    )
+
+
+@pytest.mark.parametrize("delimiter,fmt", [(",", "CSV"), ("\t", "TSV")])
+def test_structured_card_delimited_records(tmp_path: Path, delimiter: str, fmt: str):
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, delimiter=delimiter)
+    writer.writerow(["id", "value", "note"])
+    for i in range(80):
+        writer.writerow([i, "3.5" if i == 79 else "2", "quoted, cell\n" * 4])
+    content = buffer.getvalue()
+    result = maybe_truncate(
+        content,
+        truncate_after=1600,
+        save_dir=str(tmp_path),
+        structured_schema_card=True,
+    )
+    assert f"[STRUCTURED_FORMAT: {fmt}]" in result
+    assert "records: 80" in result
+    assert '"value":float|int' in result
+    assert '"note":str' in result
+    assert next(tmp_path.glob("*.txt")).read_text() == content.replace("\r\n", "\n")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "INFO worker tick\n" * 100,
+        '{"value":NaN,"pad":"' + "x" * 1000 + '"}',
+        '{"nested":' * 1100 + "null" + "}" * 1100,
+        '{"items":[' + '{"id":1},' * 100,
+        "\n".join(['{"id":1}'] * 79 + ['{"id":']),
+        "id,value\n" + "1,2\n" * 79 + "3,4,5\n",
+        "id,value\n" + "1,2\n" * 79 + '3,"unclosed\n',
+        "id,id\n" + "1,2\n" * 100,
+    ],
+)
+def test_structured_card_invalid_data_preserves_fallback(tmp_path: Path, content: str):
+    expected = maybe_truncate(content, truncate_after=500, save_dir=str(tmp_path))
+    assert (
+        maybe_truncate(
+            content,
+            truncate_after=500,
+            save_dir=str(tmp_path),
+            structured_schema_card=True,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize("save", ["none", "blocked"])
+def test_structured_card_requires_successful_save(
+    tmp_path: Path, structured_records: list[dict], save: str
+):
+    content = json.dumps(structured_records)
+    blocker = tmp_path / "blocked"
+    blocker.write_text("file")
+    save_dir = str(blocker) if save == "blocked" else None
+    expected = maybe_truncate(content, truncate_after=800, save_dir=save_dir)
+    assert (
+        maybe_truncate(
+            content,
+            truncate_after=800,
+            save_dir=save_dir,
+            structured_schema_card=True,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "limit,card_limit",
+    [
+        (10, 1600),
+        (200, 1600),
+        (600, 500),
+        (2000, 700),
+        (2000, 1600),
+        (2000, 0),
+        (2000, -1),
+    ],
+)
+def test_structured_card_budget(
+    tmp_path: Path, structured_records: list[dict], limit: int, card_limit: int
+):
+    content = json.dumps(structured_records)
+    result = maybe_truncate(
+        content,
+        truncate_after=limit,
+        save_dir=str(tmp_path),
+        structured_schema_card=True,
+        max_schema_card_chars=card_limit,
+    )
+    assert len(result) <= limit
+    if "STRUCTURED SCHEMA CARD" in result:
+        assert len(result) <= card_limit
+        path = json.loads(result.split("saved_to: ", 1)[1].splitlines()[0])
+        assert Path(path).read_text() == content
+        assert result.endswith("</NOTE>")
+    else:
+        assert result == maybe_truncate(
+            content, truncate_after=limit, save_dir=str(tmp_path)
+        )
+
+
+def test_structured_card_wide_schema_is_capped(tmp_path: Path):
+    content = json.dumps([{f"field_{i:03}": i for i in range(200)}] * 10)
+    result = maybe_truncate(
+        content,
+        truncate_after=800,
+        save_dir=str(tmp_path),
+        structured_schema_card=True,
+    )
+    assert "STRUCTURED SCHEMA CARD" in result
+    assert '"field_000":int' in result
+    assert "..." in result
+    assert len(result) <= 800
+    assert result.endswith("</NOTE>")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"pad": "x" * 5_000_000},
+        {"pad": "界" * 1_700_000},
+        [0] * 1_700_000,
+    ],
+)
+def test_structured_card_json_byte_cap(tmp_path: Path, value: dict | list):
+    content = json.dumps(value, ensure_ascii=False)
+    assert len(content.encode("utf-8")) > 5_000_000
+    expected = maybe_truncate(content, truncate_after=800, save_dir=str(tmp_path))
+    assert (
+        maybe_truncate(
+            content,
+            truncate_after=800,
+            save_dir=str(tmp_path),
+            structured_schema_card=True,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [None, True, 1, 1.5, "text", {"id": 1}, []],
+        {"empty": [], "items": [{"id": 1}, {"id": "2"}]},
+    ],
+)
+def test_structured_card_mixed_types(tmp_path: Path, value: dict | list):
+    value = {"value": value, "padding": "x" * 2000}
+    content = json.dumps(value)
+    result = maybe_truncate(
+        content,
+        truncate_after=1600,
+        save_dir=str(tmp_path),
+        structured_schema_card=True,
+    )
+    assert "STRUCTURED SCHEMA CARD" in result
+    assert "int" in result and "str" in result
+    assert "array[" in result
+
+
+@pytest.mark.parametrize("limit", [None, 0, -1, 10_000])
+def test_structured_card_early_exit(tmp_path: Path, limit: int | None):
+    content = '{"id":1}'
+    assert (
+        maybe_truncate(
+            content,
+            truncate_after=limit,
+            save_dir=str(tmp_path),
+            structured_schema_card=True,
+        )
+        == content
+    )
+    assert not list(tmp_path.iterdir())
+
+
+def test_structured_card_saved_target_is_directory(
+    tmp_path: Path, structured_records: list[dict]
+):
+    content = json.dumps(structured_records)
+    maybe_truncate(content, truncate_after=800, save_dir=str(tmp_path))
+    saved = next(tmp_path.glob("*.txt"))
+    saved.unlink()
+    saved.mkdir()
+    expected = maybe_truncate(content, truncate_after=800, save_dir=str(tmp_path))
+    assert (
+        maybe_truncate(
+            content,
+            truncate_after=800,
+            save_dir=str(tmp_path),
+            structured_schema_card=True,
+        )
+        == expected
+    )
