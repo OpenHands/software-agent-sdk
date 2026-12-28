@@ -140,6 +140,29 @@
     "supports_runtime_model_switch": true,
     "supports_set_session_model": true
   },
+  "hermes": {
+    "agent_name_patterns": [
+      "hermes"
+    ],
+    "api_key_env_var": null,
+    "base_url_env_var": null,
+    "binary_name": "hermes",
+    "data_dir_env_var": "HERMES_HOME",
+    "default_command": [
+      "hermes",
+      "acp"
+    ],
+    "default_session_mode": null,
+    "display_name": "Hermes Agent",
+    "effort_config_id": null,
+    "effort_levels": [],
+    "env_conflicts": [],
+    "file_secrets": [],
+    "key": "hermes",
+    "session_meta_key": null,
+    "supports_runtime_model_switch": true,
+    "supports_set_session_model": true
+  },
   "kimi-code": {
     "agent_name_patterns": [
       "kimi"
