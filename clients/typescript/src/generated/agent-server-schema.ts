@@ -8203,6 +8203,12 @@ export type InterruptEvent = {
  */
 export type InvokeSkillAction = {
   /**
+   * Commands
+   *
+   * Exact inline !`command` strings in the skill body, in execution order. Include every command so it can be security analyzed before execution.
+   */
+  commands?: Array<string>;
+  /**
    * Kind
    */
   kind: 'InvokeSkillAction';

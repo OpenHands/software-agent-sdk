@@ -21,6 +21,7 @@ from openhands.sdk.skills import Skill
 from openhands.sdk.skills.execute import (
     MAX_OUTPUT_SIZE,
     _execute_inline_command,
+    extract_inline_commands,
     render_content_with_commands,
 )
 from tests.command_utils import python_command
@@ -200,6 +201,24 @@ def test_render_escape_inside_fenced_block_untouched():
     content = "```\n\\!`echo hi`\n```"
     result = render_content_with_commands(content)
     assert result == content
+
+
+def test_extract_inline_commands_matches_executable_render_order():
+    content = (
+        "One !`echo one`\n"
+        "Escaped \\!`echo escaped`\n"
+        "Inline code `echo inline`\n"
+        "```\n!`echo fenced`\n```\n"
+        "Two !`echo two`"
+    )
+
+    assert extract_inline_commands(content) == ["echo one", "echo two"]
+
+
+def test_extract_inline_commands_ignores_unclosed_fence():
+    assert extract_inline_commands("!`echo before`\n```\n!`echo fenced`") == [
+        "echo before"
+    ]
 
 
 # ---------------------------------------------------------------------------
