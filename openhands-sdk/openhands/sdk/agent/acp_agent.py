@@ -4599,7 +4599,7 @@ class ACPAgent(AgentBase):
         # merges those extensions with the user text.
         prompt_blocks: list[Any] | None = None
         prompt_message: MessageEvent | None = None
-        for event in reversed(list(state.events)):
+        for event in state.walk_back():
             if isinstance(event, MessageEvent) and event.source == "user":
                 if event.id == state.agent_state.get(ACP_LAST_PROMPT_USER_MESSAGE_ID):
                     break
@@ -4808,7 +4808,7 @@ class ACPAgent(AgentBase):
             if prompt_blocks:
                 conversation._signal_pickup([prompt_message.id])
         else:
-            for event in reversed(list(state.events)):
+            for event in state.walk_back():
                 if isinstance(event, MessageEvent) and event.source == "user":
                     if event.id == state.agent_state.get(
                         ACP_LAST_PROMPT_USER_MESSAGE_ID

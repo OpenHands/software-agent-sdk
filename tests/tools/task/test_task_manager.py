@@ -1191,7 +1191,10 @@ class TestRunErrorSurfacing:
             code="MaxIterationsReached",
             detail="Agent reached the maximum iteration limit.",
         )
-        conv = SimpleNamespace(state=SimpleNamespace(events=[err]))
+        events = [err]
+        conv = SimpleNamespace(
+            state=SimpleNamespace(events=events, walk_back=lambda: reversed(events))
+        )
         detail = TaskManager._run_stop_detail(
             cast(LocalConversation, conv), ConversationExecutionStatus.ERROR
         )
@@ -1200,7 +1203,9 @@ class TestRunErrorSurfacing:
     def test_run_stop_detail_default_mentions_status(self):
         from types import SimpleNamespace
 
-        conv = SimpleNamespace(state=SimpleNamespace(events=[]))
+        conv = SimpleNamespace(
+            state=SimpleNamespace(events=[], walk_back=lambda: iter([]))
+        )
         detail = TaskManager._run_stop_detail(
             cast(LocalConversation, conv), ConversationExecutionStatus.STUCK
         )

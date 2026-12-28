@@ -468,14 +468,17 @@ class TaskManager:
     ) -> str:
         """Why a sub-agent stopped without finishing (run-limit, stuck, paused, ...),
         plus any partial output so the parent isn't left with nothing to use."""
-        errors = [
-            e
-            for e in conversation.state.events
-            if isinstance(e, ConversationErrorEvent)
-        ]
+        error = next(
+            (
+                e
+                for e in conversation.state.walk_back()
+                if isinstance(e, ConversationErrorEvent)
+            ),
+            None,
+        )
         reason = (
-            errors[-1].detail
-            if errors
+            error.detail
+            if error
             else f"Sub-agent stopped without finishing (status: {status.value})."
         )
         partial = get_agent_final_response(conversation.state.events)

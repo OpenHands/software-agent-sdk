@@ -344,13 +344,15 @@ def _recent_messages_text(
     from openhands.sdk.llm import content_to_str
 
     messages: list[str] = []
-    for event in conversation.state.events:
+    for event in conversation.state.walk_back():
+        if len(messages) >= limit:
+            break
         if not isinstance(event, MessageEvent):
             continue
         text = "\n".join(content_to_str(event.llm_message.content)).strip()
         if text:
             messages.append(f"{event.source}: {text}")
-    return "\n".join(messages[-limit:])
+    return "\n".join(reversed(messages))
 
 
 class ClassifyAndSwitchLLMExecutor(ToolExecutor):
