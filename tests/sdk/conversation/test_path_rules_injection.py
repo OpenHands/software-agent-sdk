@@ -80,7 +80,11 @@ def _observation_for(action_event: ActionEvent) -> ObservationEvent:
 
 
 def _inject(conv: LocalConversation, obs: ObservationEvent) -> ObservationEvent:
-    result = conv._maybe_inject_path_rules(obs)
+    # Activation state is committed with the carrying event, rather than when
+    # merely preparing an observation that may never reach the event log.
+    with conv.state:
+        conv._on_event(obs)
+    result = conv.state.events[conv.state.events.get_index(obs.id)]
     assert isinstance(result, ObservationEvent)
     return result
 
