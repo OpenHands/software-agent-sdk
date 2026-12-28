@@ -373,6 +373,12 @@ class LLMProfileStore:
 
         if resolve_provider:
             llm_instance = self._resolve_provider_connection(name, llm_instance)
+        if llm_instance.fallback_strategy is not None:
+            from openhands.sdk.llm.fallback_strategy import (
+                bind_fallback_profile_store,
+            )
+
+            bind_fallback_profile_store(llm_instance.fallback_strategy, self)
         return llm_instance
 
     def resolve_provider_connection(self, llm: LLM) -> LLM:

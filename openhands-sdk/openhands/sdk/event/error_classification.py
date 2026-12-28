@@ -98,6 +98,11 @@ def classify_error(code: str, detail: str = "") -> ErrorClassification:
     # ── detail-based classification (for opaque/generic wrapper codes) ───
     text = detail.casefold()
 
+    # Exhausted primary retries + configured fallbacks are an explicit
+    # retryable provider outcome, even when the wrapped provider error was a
+    # timeout whose full-timeout wording would otherwise point at settings.
+    if "transient provider failure" in text and "exhausted" in text:
+        return _failure(FailureKind.TRANSIENT, retryable=True, user_action="retry")
     if any(
         token in text
         for token in (

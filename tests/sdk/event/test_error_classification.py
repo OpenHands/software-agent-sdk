@@ -109,6 +109,26 @@ def test_agent_error_event_preserves_explicit_classification() -> None:
     assert event.classification is explicit
 
 
+@pytest.mark.parametrize(
+    "code", ["LLMServiceUnavailableError", "LLMTimeoutError", "LLMNoResponseError"]
+)
+def test_exhausted_transient_provider_failure_is_retryable(code: str) -> None:
+    event = ConversationErrorEvent(
+        source="environment",
+        code=code,
+        detail=(
+            "Transient provider failure: retries for primary model 'gpt-4o' were "
+            "exhausted and 2 configured fallback(s) were unavailable or failed; "
+            "no fallback model succeeded (primary error type: Timeout)."
+        ),
+    )
+
+    assert event.classification is not None
+    assert event.classification.kind == FailureKind.TRANSIENT
+    assert event.classification.retryable is True
+    assert event.classification.user_action == "retry"
+
+
 def test_exhausted_llm_timeout_points_to_settings_not_retry():
     """#6249: retrying a call that used the whole LLM timeout repeats it."""
     event = ConversationErrorEvent(

@@ -15,6 +15,7 @@ from openhands.sdk import (
     AgentContext,
     AgentSettingsBase,
     ConversationSettings,
+    FallbackStrategy,
     OpenHandsAgentSettings,
     SettingProminence,
     Tool,
@@ -55,6 +56,22 @@ _LLM_EXCLUDED_FIELDS = {name for name, fi in LLM.model_fields.items() if fi.excl
 # ---------------------------------------------------------------------------
 # Schema export — per-variant
 # ---------------------------------------------------------------------------
+
+
+def test_agent_settings_persists_llm_fallback_strategy() -> None:
+    settings = OpenHandsAgentSettings(
+        llm=LLM(
+            model="gpt-4o",
+            fallback_strategy=FallbackStrategy(fallback_llms=["backup"]),
+        )
+    )
+    payload = settings.model_dump(mode="json")
+
+    assert payload["llm"]["fallback_strategy"]["fallback_llms"] == ["backup"]
+
+    loaded = OpenHandsAgentSettings.from_persisted(payload)
+    assert loaded.llm.fallback_strategy is not None
+    assert loaded.llm.fallback_strategy.fallback_llms == ["backup"]
 
 
 def test_llm_agent_settings_export_schema_groups_sections() -> None:
@@ -110,8 +127,11 @@ def test_llm_agent_settings_export_schema_groups_sections() -> None:
     assert llm_fields["llm.api_key"].prominence is SettingProminence.CRITICAL
     assert llm_fields["llm.base_url"].prominence is SettingProminence.MAJOR
 
+    assert llm_fields["llm.fallback_strategy"].value_type == "object"
+    assert llm_fields["llm.fallback_strategy"].default is None
+    assert llm_fields["llm.fallback_strategy"].label == "Fallback LLM profiles"
+
     # Excluded fields must not appear
-    assert "llm.fallback_strategy" not in llm_fields
     assert "llm.retry_listener" not in llm_fields
 
     # -- agent_context section (only annotated fields surface) --

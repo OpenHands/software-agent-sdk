@@ -1,10 +1,16 @@
+import json
+import threading
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from litellm.exceptions import (
     APIConnectionError,
     APIError,
+    AuthenticationError,
+    BadRequestError,
+    ContentPolicyViolationError,
     ContextWindowExceededError,
+    InternalServerError,
     RateLimitError,
 )
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -18,6 +24,9 @@ from pydantic import SecretStr
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.event.error_classification import FailureKind
+from openhands.sdk.event.llm_fallback import LLMFallbackEvent
 from openhands.sdk.llm import (
     LLM,
     FallbackStrategy,
@@ -26,9 +35,15 @@ from openhands.sdk.llm import (
     TextContent,
 )
 from openhands.sdk.llm.exceptions import (
+    LLMAuthenticationError,
+    LLMBadRequestError,
+    LLMContentPolicyViolationError,
     LLMContextWindowExceedError,
+    LLMMalformedConversationHistoryError,
+    LLMNoResponseError,
     LLMRateLimitError,
     LLMServiceUnavailableError,
+    LLMTimeoutError,
 )
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from openhands.sdk.utils.cipher import Cipher
@@ -136,15 +151,10 @@ def test_all_fallbacks_fail_raises_primary_error(mock_comp):
 @pytest.mark.parametrize("quota_code", ["usage_limit_reached", "insufficient_quota"])
 @patch("openhands.sdk.llm.llm.litellm_acompletion", new_callable=AsyncMock)
 @patch("openhands.sdk.llm.llm.litellm_completion")
-async def test_quota_exhaustion_fails_over_without_retries(
+async def test_quota_exhaustion_does_not_retry_or_fallback(
     mock_comp, mock_acomp, use_async, quota_code
 ):
-    """A hard quota error must fail over immediately, not retry the primary.
-
-    ``usage_limit_reached`` is deterministic (won't recover until the limit
-    resets/raises), so the retry loop should skip retries and hand control to
-    the FallbackStrategy on the first attempt.
-    """
+    """Hard quota exhaustion is deterministic: no retry and no model fallback."""
     primary_error = RateLimitError(
         message=(
             f'RateLimitError: OpenAIException - {{"error":{{"type":"{quota_code}",'
@@ -153,18 +163,10 @@ async def test_quota_exhaustion_fails_over_without_retries(
         llm_provider="openai",
         model="gpt-5.6-sol",
     )
+    mock_comp.side_effect = primary_error
+    mock_acomp.side_effect = primary_error
 
-    def side_effect(**kwargs):
-        if kwargs.get("model") == "gpt-5.6-sol":
-            raise primary_error
-        return _get_mock_response("fallback ok", model="fallback-model")
-
-    mock_comp.side_effect = side_effect
-    mock_acomp.side_effect = side_effect
-
-    fb = _get_llm("fallback-model")
     strategy = FallbackStrategy(fallback_llms=["fallback-profile"])
-    # num_retries > 0 proves the quota error is not retried before fallback.
     primary = LLM(
         model="gpt-5.6-sol",
         api_key=SecretStr("k"),
@@ -174,17 +176,20 @@ async def test_quota_exhaustion_fails_over_without_retries(
         retry_min_wait=0,
         retry_max_wait=0,
     )
-    _patch_resolve(primary, [fb])
 
-    resp = await primary.acompletion(_MSGS) if use_async else primary.completion(_MSGS)
-    content = resp.message.content[0]
-    assert isinstance(content, TextContent)
-    assert content.text == "fallback ok"
-    # Primary was attempted exactly once (no retries), then the fallback.
-    assert mock_comp.call_count + mock_acomp.await_count == 2
-    assert mock_comp.call_args.kwargs["model"] == "fallback-model"
+    with pytest.raises(LLMRateLimitError):
+        if use_async:
+            await primary.acompletion(_MSGS)
+        else:
+            primary.completion(_MSGS)
+
+    # Primary was attempted exactly once: no retries and no fallback call.
+    assert mock_comp.call_count + mock_acomp.await_count == 1
     if use_async:
         assert mock_acomp.await_count == 1
+        assert mock_acomp.call_args.kwargs["model"] == "gpt-5.6-sol"
+    else:
+        assert mock_comp.call_args.kwargs["model"] == "gpt-5.6-sol"
 
 
 @pytest.mark.asyncio
@@ -958,3 +963,330 @@ def test_fallback_respects_provider_http_status(status):
     assert strategy.should_fallback(error) is (
         status in (408, 409, 429) or status >= 500
     )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMServiceUnavailableError("upstream unavailable"),
+        LLMTimeoutError("request timed out"),
+        LLMRateLimitError("rate limit exceeded"),
+        LLMNoResponseError("empty response"),
+    ],
+)
+def test_mapped_transient_errors_are_fallback_eligible(error):
+    strategy = FallbackStrategy(fallback_llms=["backup"])
+    assert strategy.should_fallback(error) is True
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMRateLimitError('{"error":{"type":"insufficient_quota"}}'),
+        LLMRateLimitError("Budget has been exceeded! Current cost: 2, Max: 1"),
+        LLMAuthenticationError("invalid api key"),
+        LLMBadRequestError("invalid request"),
+        LLMContentPolicyViolationError("blocked by content policy"),
+        LLMContextWindowExceedError("context window exceeded"),
+        LLMMalformedConversationHistoryError("malformed tool history"),
+        BadRequestError("invalid request", "test-model", "openai"),
+        RateLimitError(
+            message='{"error":{"type":"usage_limit_reached"}}',
+            llm_provider="openai",
+            model="gpt-4o",
+        ),
+    ],
+)
+def test_non_fallback_errors_are_not_fallback_eligible(error):
+    strategy = FallbackStrategy(fallback_llms=["backup"])
+    assert strategy.should_fallback(error) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mapped_error",
+    [
+        LLMServiceUnavailableError("upstream unavailable"),
+        LLMTimeoutError("request timed out"),
+        LLMRateLimitError("rate limit exceeded"),
+    ],
+)
+@patch("openhands.sdk.llm.llm.litellm_acompletion", new_callable=AsyncMock)
+@patch("openhands.sdk.llm.llm.litellm_completion")
+async def test_mapped_transient_error_triggers_fallback(
+    mock_comp, mock_acomp, mapped_error
+):
+    """Eligibility at the mapped SDK exception level triggers fallback too."""
+    mock_comp.return_value = _get_mock_response("fallback ok", model="fallback-model")
+    mock_acomp.side_effect = mapped_error
+
+    fb = _get_llm("fallback-model")
+    primary = _get_llm(
+        "gpt-4o",
+        fallback_strategy=FallbackStrategy(fallback_llms=["fb-profile"]),
+    )
+    _patch_resolve(primary, [fb])
+
+    result = await primary.acompletion(_MSGS)
+    content = result.message.content[0]
+    assert isinstance(content, TextContent)
+    assert content.text == "fallback ok"
+    assert mock_acomp.await_count == 1
+    assert mock_comp.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "provider_error, expected_error",
+    [
+        (
+            BadRequestError("invalid request", "gpt-4o", "openai"),
+            LLMBadRequestError,
+        ),
+        (
+            AuthenticationError("invalid api key", "openai", "gpt-4o"),
+            LLMAuthenticationError,
+        ),
+        (
+            ContentPolicyViolationError(
+                "Output blocked by content filtering policy", "gpt-4o", "openai"
+            ),
+            LLMContentPolicyViolationError,
+        ),
+    ],
+)
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_deterministic_primary_errors_skip_fallback(
+    mock_comp, provider_error, expected_error
+):
+    mock_comp.side_effect = provider_error
+    fb = _get_llm("fallback-model")
+    primary = _get_llm(
+        "gpt-4o",
+        fallback_strategy=FallbackStrategy(fallback_llms=["fb-profile"]),
+    )
+    _patch_resolve(primary, [fb])
+
+    with pytest.raises(expected_error):
+        primary.completion(_MSGS)
+
+    assert mock_comp.call_count == 1
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_mapped_malformed_history_error_skips_fallback(mock_comp):
+    """Mapping before eligibility prevents fallback on deterministic 500s."""
+    mock_comp.side_effect = InternalServerError(
+        (
+            "OpenAIException - Failed to parse tool call arguments as JSON: "
+            "invalid string: missing closing quote"
+        ),
+        "openai",
+        "gpt-4o",
+    )
+    fb = _get_llm("fallback-model")
+    primary = _get_llm(
+        "gpt-4o",
+        fallback_strategy=FallbackStrategy(fallback_llms=["fb-profile"]),
+    )
+    _patch_resolve(primary, [fb])
+
+    with pytest.raises(LLMMalformedConversationHistoryError):
+        primary.completion(_MSGS)
+
+    assert mock_comp.call_count == 1
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_fallback_chain_from_saved_profile_without_store_dir(mock_comp, tmp_path):
+    """A saved fallback chain resolves from the store that loaded its profile."""
+    store = LLMProfileStore(base_dir=tmp_path)
+    store.save("backup", _get_llm("fallback-model"), include_secrets=True)
+    primary_template = _get_llm(
+        "gpt-4o",
+        fallback_strategy=FallbackStrategy(fallback_llms=["backup"]),
+    )
+    store.save("primary", primary_template, include_secrets=True)
+
+    primary = store.load("primary")
+    assert primary.fallback_strategy is not None
+    assert primary.fallback_strategy.profile_store_dir is None
+    assert primary.model_dump() == primary_template.model_dump()
+
+    def side_effect(**kwargs):
+        if kwargs.get("model") == "gpt-4o":
+            raise APIConnectionError(
+                message="down", llm_provider="openai", model="gpt-4o"
+            )
+        return _get_mock_response("loaded fallback ok", model="fallback-model")
+
+    mock_comp.side_effect = side_effect
+    result = primary.completion(_MSGS)
+    content = result.message.content[0]
+    assert isinstance(content, TextContent)
+    assert content.text == "loaded fallback ok"
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_deterministic_fallback_error_stops_chain(mock_comp):
+    """A deterministic fallback failure is surfaced instead of trying more."""
+    calls = []
+
+    def side_effect(**kwargs):
+        model = kwargs["model"]
+        calls.append(model)
+        if model == "gpt-4o":
+            raise APIConnectionError(message="down", llm_provider="openai", model=model)
+        if model == "fb1":
+            raise BadRequestError("invalid fallback config", model, "openai")
+        return _get_mock_response("must not be reached", model=model)
+
+    mock_comp.side_effect = side_effect
+    strategy = FallbackStrategy(fallback_llms=["fb1-profile", "fb2-profile"])
+    primary = _get_llm("gpt-4o", fallback_strategy=strategy)
+    _patch_resolve(primary, [_get_llm("fb1"), _get_llm("fb2")])
+
+    with pytest.raises(LLMBadRequestError):
+        primary.completion(_MSGS)
+
+    assert calls == ["gpt-4o", "fb1"]
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_all_fallbacks_failed_exhaustion_is_safe_and_retryable(mock_comp, caplog):
+    """Exhaustion says retries/fallbacks were exhausted without leaking bodies."""
+    secret_body = "provider-body-secret-json-123"
+
+    def side_effect(**kwargs):
+        raise APIConnectionError(
+            message=f"provider response body: {secret_body}",
+            llm_provider="openai",
+            model=kwargs.get("model", "gpt-4o"),
+        )
+
+    mock_comp.side_effect = side_effect
+    strategy = FallbackStrategy(fallback_llms=["fb1-profile", "fb2-profile"])
+    primary = _get_llm("gpt-4o", fallback_strategy=strategy)
+    _patch_resolve(primary, [_get_llm("fb1"), _get_llm("fb2")])
+
+    with caplog.at_level("DEBUG"), pytest.raises(LLMServiceUnavailableError) as caught:
+        primary.completion(_MSGS)
+
+    detail = str(caught.value)
+    assert "Transient provider failure" in detail
+    assert "exhausted" in detail
+    assert "2 configured fallback(s)" in detail
+    assert secret_body not in detail
+    assert secret_body not in caplog.text
+
+    event = ConversationErrorEvent(
+        source="environment",
+        code=type(caught.value).__name__,
+        detail=detail,
+    )
+    assert event.classification is not None
+    assert event.classification.kind is FailureKind.TRANSIENT
+    assert event.classification.retryable is True
+    assert event.classification.user_action == "retry"
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_fallback_success_emits_observability_event(mock_comp):
+    events = []
+
+    def side_effect(**kwargs):
+        if kwargs.get("model") == "gpt-4o":
+            raise APIConnectionError(
+                message="primary down", llm_provider="openai", model="gpt-4o"
+            )
+        return _get_mock_response("fb ok", model="fallback-model")
+
+    mock_comp.side_effect = side_effect
+    fb = _get_llm("fallback-model")
+    primary = _get_llm(
+        "gpt-4o",
+        fallback_strategy=FallbackStrategy(fallback_llms=["fb-profile"]),
+    )
+    _patch_resolve(primary, [fb])
+
+    primary.completion(
+        _MSGS,
+        call_context=LLMCallContext(event_callback=events.append),
+    )
+
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, LLMFallbackEvent)
+    assert event.outcome == "succeeded"
+    assert event.primary_model == "gpt-4o"
+    assert event.primary_error_type == "LLMServiceUnavailableError"
+    assert event.fallback_model == "fallback-model"
+    assert event.fallback_profile == "fb-profile"
+    assert event.attempt == 1
+    assert event.total_fallbacks == 1
+    assert event.error_type is None
+
+
+@patch("openhands.sdk.llm.llm.litellm_completion")
+def test_fallback_exhaustion_emits_failed_and_exhausted_events(mock_comp):
+    secret_body = "provider-body-secret-456"
+    events = []
+
+    def side_effect(**kwargs):
+        raise APIConnectionError(
+            message=f"body: {secret_body}",
+            llm_provider="openai",
+            model=kwargs.get("model", "gpt-4o"),
+        )
+
+    mock_comp.side_effect = side_effect
+    primary = _get_llm(
+        "gpt-4o",
+        fallback_strategy=FallbackStrategy(fallback_llms=["fb-profile"]),
+    )
+    _patch_resolve(primary, [_get_llm("fb1")])
+
+    with pytest.raises(LLMServiceUnavailableError):
+        primary.completion(
+            _MSGS,
+            call_context=LLMCallContext(event_callback=events.append),
+        )
+
+    assert [event.outcome for event in events] == ["failed", "exhausted"]
+    assert events[0].fallback_model == "fb1"
+    assert events[0].error_type == "LLMServiceUnavailableError"
+    assert events[1].fallback_model is None
+    assert events[1].attempt == 1
+    assert events[1].total_fallbacks == 1
+    serialized = json.dumps([event.model_dump(mode="json") for event in events])
+    assert secret_body not in serialized
+
+
+@pytest.mark.asyncio
+@patch("openhands.sdk.llm.llm.litellm_acompletion", new_callable=AsyncMock)
+@patch("openhands.sdk.llm.llm.litellm_completion")
+async def test_async_fallback_event_emitted_on_caller_thread(mock_comp, mock_acomp):
+    mock_acomp.side_effect = APIConnectionError(
+        message="down", llm_provider="openai", model="gpt-4o"
+    )
+    mock_comp.return_value = _get_mock_response("fb ok", model="fallback-model")
+    primary = _get_llm(
+        "gpt-4o",
+        fallback_strategy=FallbackStrategy(fallback_llms=["fb-profile"]),
+    )
+    _patch_resolve(primary, [_get_llm("fallback-model")])
+
+    events = []
+    threads = []
+    caller_thread = threading.get_ident()
+
+    def on_event(event):
+        threads.append(threading.get_ident())
+        events.append(event)
+
+    await primary.acompletion(
+        _MSGS,
+        call_context=LLMCallContext(event_callback=on_event),
+    )
+
+    assert [event.outcome for event in events] == ["succeeded"]
+    assert threads == [caller_thread]

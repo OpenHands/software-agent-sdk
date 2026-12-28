@@ -201,6 +201,92 @@ async def test_meta_json_has_no_agent_and_reload_uses_base_state(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_conversation_recovers_through_server_profile_fallback_chain(
+    tmp_path,
+):
+    """A conversation loaded through server profiles resolves its fallback."""
+    from openhands.agent_server.config import Config
+    from openhands.agent_server.persistence import ServerStores
+    from openhands.sdk.event.llm_fallback import LLMFallbackEvent
+    from openhands.sdk.llm import FallbackStrategy
+
+    stores = ServerStores.from_config(Config())
+    stores.llm_profiles.save(
+        "backup",
+        LLM(
+            model="fallback-model",
+            api_key=SecretStr("k"),
+            num_retries=0,
+            retry_min_wait=0,
+            retry_max_wait=0,
+        ),
+        include_secrets=True,
+    )
+    stores.llm_profiles.save(
+        "primary",
+        LLM(
+            model="gpt-4o",
+            api_key=SecretStr("k"),
+            num_retries=0,
+            retry_min_wait=0,
+            retry_max_wait=0,
+            fallback_strategy=FallbackStrategy(fallback_llms=["backup"]),
+        ),
+        include_secrets=True,
+    )
+    primary = stores.llm_profiles.load("primary")
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    conversations_dir = tmp_path / "conversations"
+    request = StartConversationRequest(
+        agent=Agent(llm=primary, tools=[]),
+        workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+        confirmation_policy=NeverConfirm(),
+        autotitle=False,
+    )
+
+    async def fail_primary(*args, **kwargs):
+        raise APIConnectionError(
+            message="primary down", llm_provider="openai", model="gpt-4o"
+        )
+
+    with (
+        patch(
+            "openhands.sdk.llm.llm.litellm_acompletion",
+            new=AsyncMock(side_effect=fail_primary),
+        ),
+        patch(
+            "openhands.sdk.llm.llm.litellm_completion",
+            return_value=_model_reply(text="fallback reply"),
+        ),
+    ):
+        async with ConversationService(
+            conversations_dir=conversations_dir, stores=stores
+        ) as service:
+            info, _ = await service.start_conversation(request)
+            event_service = await service.get_event_service(info.id)
+            assert event_service is not None
+            await event_service.send_message(
+                Message(role="user", content=[TextContent(text="hello")]),
+                run=True,
+            )
+            assert event_service._run_task is not None
+            await asyncio.wait_for(event_service._run_task, timeout=30)
+            events = list(event_service.get_conversation().state.events)
+
+    fallback_events = [event for event in events if isinstance(event, LLMFallbackEvent)]
+    assert len(fallback_events) == 1
+    assert fallback_events[0].outcome == "succeeded"
+    assert fallback_events[0].fallback_model == "fallback-model"
+    assert any(
+        isinstance(event, MessageEvent)
+        and event.source == "agent"
+        and TextContent(text="fallback reply") in event.llm_message.content
+        for event in events
+    )
+
+
+@pytest.mark.asyncio
 async def test_max_budget_per_run_update_survives_restart_and_fork(tmp_path):
     conversations_dir = tmp_path / "conversations"
     workspace_dir = tmp_path / "workspace"

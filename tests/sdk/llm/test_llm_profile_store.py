@@ -7,7 +7,11 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
-from openhands.sdk.llm import LLM, LLM_PROFILE_SCHEMA_VERSION
+from openhands.sdk.llm import (
+    LLM,
+    LLM_PROFILE_SCHEMA_VERSION,
+    FallbackStrategy,
+)
 from openhands.sdk.llm.llm_profile_store import (
     LLMProfileStore,
     ProfileLimitExceeded,
@@ -130,6 +134,28 @@ def test_save_writes_profile_schema_version(
     data = json.loads(profile_path.read_text())
 
     assert data["schema_version"] == LLM_PROFILE_SCHEMA_VERSION
+
+
+def test_profile_round_trip_preserves_fallback_strategy(
+    profile_store: LLMProfileStore,
+) -> None:
+    llm = LLM(
+        model="gpt-4o",
+        usage_id="primary",
+        fallback_strategy=FallbackStrategy(fallback_llms=["backup", "local"]),
+    )
+    profile_store.save("primary", llm)
+
+    raw = json.loads((profile_store.base_dir / "primary.json").read_text())
+    assert raw["fallback_strategy"] == {
+        "fallback_llms": ["backup", "local"],
+        "mode": "retry_primary",
+    }
+
+    loaded = profile_store.load("primary")
+    assert loaded.fallback_strategy is not None
+    assert loaded.fallback_strategy.fallback_llms == ["backup", "local"]
+    assert loaded.model_dump() == llm.model_dump()
 
 
 def test_load_rejects_newer_profile_schema_version(
