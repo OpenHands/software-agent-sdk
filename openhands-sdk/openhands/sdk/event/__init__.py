@@ -23,6 +23,10 @@ from openhands.sdk.event.llm_convertible import (
     UserRejectObservation,
 )
 from openhands.sdk.event.message_edit import MessageEditEvent
+from openhands.sdk.event.observation_pruned import (
+    ObservationPrunedEvent,
+    PrunedObservation,
+)
 from openhands.sdk.event.reaction import (
     REACTION_EMOJI,
     ReactionEmoji,
@@ -55,6 +59,8 @@ __all__ = [
     "InterruptEvent",
     "PauseEvent",
     "MessageEditEvent",
+    "ObservationPrunedEvent",
+    "PrunedObservation",
     "ReactionEvent",
     "ReactionEmoji",
     "REACTION_EMOJI",

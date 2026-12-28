@@ -20,6 +20,14 @@ Since we can only add data to an append-only structure, we mark condensations wi
 
 Of course, now the agent cannot just grab all instances of `LLMConvertibleEvent` when communicating with the LLM. To capture "all events currently relevant to the LLM" we use the [`View`](../view/view.py) class, which does the work of applying condensation events as they come in. Views also maintain some metadata that ensures condensers don't accidentally forget critical events or insert summaries where they shouldn't.
 
+## Letting an agent shorten the last tool result
+
+Enable the optional built-in with `Agent(llm=llm, include_default_tools=["FinishTool", "PruneLastResultTool"])`. Keep any other tools your task needs in the agent configuration.
+
+When a search returns mostly build artifacts, the agent can call `prune_last_result(summary="Only src/app.py:42 matched outside target/")` alongside its next action. Only the last result of the preceding tool batch is eligible. A new user message closes this opportunity. The tool rejects errors, incomplete results, non-text output, and replacements that would not shorten the displayed text. The agent should keep results it still needs verbatim.
+
+The next request keeps the original tool call and its matching result ID. Its result body becomes `[pruned] <summary>`. The event log retains the full output and an `ObservationPrunedEvent` recording the target and summary. This event leaves pending condensation requests and the global condenser thresholds unchanged.
+
 ## Triggering Condensation
 
 Condensation is triggered in two main cases:

@@ -1055,6 +1055,9 @@ export type Action =
       kind: 'openhands__sdk__tool__builtins__invoke_skill__InvokeSkillAction-Output__1';
     } & InvokeSkillAction)
   | ({
+      kind: 'openhands__sdk__tool__builtins__prune_last_result__PruneLastResultAction-Output__1';
+    } & PruneLastResultAction)
+  | ({
       kind: 'openhands__sdk__tool__builtins__switch_llm__SwitchLLMAction-Output__1';
     } & SwitchLlmAction)
   | ({
@@ -6097,6 +6100,9 @@ export type Event =
   | ({
       kind: 'openhands__sdk__event__message_edit__MessageEditEvent-Output__1';
     } & MessageEditEvent)
+  | ({
+      kind: 'openhands__sdk__event__observation_pruned__ObservationPrunedEvent-Output__1';
+    } & ObservationPrunedEvent)
   | ({
       kind: 'openhands__sdk__event__reaction__ReactionEvent-Output__1';
     } & ReactionEvent)
@@ -11720,6 +11726,9 @@ export type NoOpCondenserSettings = {
 
 export type Observation =
   | ({
+      kind: 'openhands__sdk__event__observation_pruned__PrunedObservation-Output__1';
+    } & PrunedObservation)
+  | ({
       kind: 'openhands__sdk__mcp__definition__MCPToolObservation-Output__1';
     } & McpToolObservation)
   | ({
@@ -11731,6 +11740,9 @@ export type Observation =
   | ({
       kind: 'openhands__sdk__tool__builtins__invoke_skill__InvokeSkillObservation-Output__1';
     } & InvokeSkillObservation)
+  | ({
+      kind: 'openhands__sdk__tool__builtins__prune_last_result__PruneLastResultObservation-Output__1';
+    } & PruneLastResultObservation)
   | ({
       kind: 'openhands__sdk__tool__builtins__switch_llm__SwitchLLMObservation-Output__1';
     } & SwitchLlmObservation)
@@ -11889,6 +11901,71 @@ export type ObservationEvent = {
    * The tool name that this observation is responding to
    */
   tool_name: string;
+};
+
+/**
+ * ObservationPrunedEvent
+ *
+ * Records an agent-initiated replacement of one observation in the View.
+ *
+ * The original ``ObservationEvent`` remains intact in the append-only event
+ * log. When ``View`` applies this event, only the matching observation's
+ * LLM-visible payload is swapped on a shallow copy; its event ID,
+ * ``action_id``, ``tool_call_id``, ``extended_content``, and position are
+ * preserved so tool-call matching, batch atomicity, and tool-loop atomicity
+ * continue to hold without dropping any surrounding events.
+ */
+export type ObservationPrunedEvent = {
+  /**
+   * Id
+   *
+   * Unique event id (ULID/UUID)
+   */
+  id?: string;
+  /**
+   * Kind
+   */
+  kind: 'ObservationPrunedEvent';
+  /**
+   * Parent Id
+   *
+   * Parent event id in the conversation tree. None for the root, or for legacy events predating the tree (see EventLog's effective-parent rule). Events sharing a parent_id are sibling branches.
+   */
+  parent_id?: string | null;
+  /**
+   * Source
+   */
+  source?: 'agent' | 'user' | 'environment' | 'hook';
+  /**
+   * Summary
+   *
+   * One-line summary replacing the observation's content in View.
+   */
+  summary: string;
+  /**
+   * Target Event Id
+   *
+   * ID of the ObservationEvent whose content is replaced in View.
+   */
+  target_event_id: string;
+  /**
+   * Target Tool Call Id
+   *
+   * Tool call ID of the pruned observation (for display and audit).
+   */
+  target_tool_call_id: string;
+  /**
+   * Target Tool Name
+   *
+   * Tool name of the pruned observation (for display and audit).
+   */
+  target_tool_name: string;
+  /**
+   * Timestamp
+   *
+   * Event timestamp
+   */
+  timestamp?: string;
 };
 
 /**
@@ -13014,6 +13091,123 @@ export type ProvidersResponse = {
    * Providers
    */
   providers: Array<string>;
+};
+
+/**
+ * PruneLastResultAction
+ *
+ * Action requesting replacement of the latest tool observation.
+ */
+export type PruneLastResultAction = {
+  /**
+   * Kind
+   */
+  kind: 'PruneLastResultAction';
+  /**
+   * Summary
+   *
+   * A concise one-line summary replacing the previous tool output. Keep key file paths, line numbers, errors, or findings.
+   */
+  summary: string;
+};
+
+/**
+ * PruneLastResultObservation
+ *
+ * Tool receipt carrying metadata to emit an ObservationPrunedEvent.
+ */
+export type PruneLastResultObservation = {
+  /**
+   * Content
+   *
+   * Content returned from the tool as a list of TextContent/ImageContent objects. When there is an error, it should be written in this field.
+   */
+  content?: Array<TextContent | ImageContent>;
+  /**
+   * Is Error
+   *
+   * Whether the observation indicates an error
+   */
+  is_error?: boolean;
+  /**
+   * Kind
+   */
+  kind: 'PruneLastResultObservation';
+  /**
+   * Pruned Event Id
+   */
+  pruned_event_id?: string | null;
+  /**
+   * Pruned Summary
+   */
+  pruned_summary?: string;
+  /**
+   * Pruned Tool Call Id
+   */
+  pruned_tool_call_id?: string | null;
+  /**
+   * Pruned Tool Name
+   */
+  pruned_tool_name?: string;
+};
+
+/**
+ * PruneLastResultTool
+ *
+ * Opt-in tool to replace the latest observation with a one-line summary.
+ */
+export type PruneLastResultTool = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'PruneLastResultTool';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+  /**
+   * Title
+   */
+  readonly title: string;
+};
+
+/**
+ * PrunedObservation
+ *
+ * Replacement observation content produced when an agent prunes a result.
+ */
+export type PrunedObservation = {
+  /**
+   * Content
+   *
+   * Content returned from the tool as a list of TextContent/ImageContent objects. When there is an error, it should be written in this field.
+   */
+  content?: Array<TextContent | ImageContent>;
+  /**
+   * Is Error
+   *
+   * Whether the observation indicates an error
+   */
+  is_error?: boolean;
+  /**
+   * Kind
+   */
+  kind: 'PrunedObservation';
 };
 
 /**
@@ -16879,6 +17073,9 @@ export type ToolDefinition =
   | ({
       kind: 'openhands__sdk__tool__builtins__invoke_skill__InvokeSkillTool-Output__1';
     } & InvokeSkillTool)
+  | ({
+      kind: 'openhands__sdk__tool__builtins__prune_last_result__PruneLastResultTool-Output__1';
+    } & PruneLastResultTool)
   | ({
       kind: 'openhands__sdk__tool__builtins__switch_llm__SwitchLLMTool-Output__1';
     } & SwitchLlmTool)
@@ -21113,6 +21310,9 @@ export type EventWritable =
       kind: 'openhands__sdk__event__message_edit__MessageEditEvent-Output__1';
     } & MessageEditEvent)
   | ({
+      kind: 'openhands__sdk__event__observation_pruned__ObservationPrunedEvent-Output__1';
+    } & ObservationPrunedEvent)
+  | ({
       kind: 'openhands__sdk__event__reaction__ReactionEvent-Output__1';
     } & ReactionEvent)
   | ({
@@ -23238,6 +23438,37 @@ export type ProviderConnectionUpdateRequestWritable = {
 };
 
 /**
+ * PruneLastResultTool
+ *
+ * Opt-in tool to replace the latest observation with a one-line summary.
+ */
+export type PruneLastResultToolWritable = {
+  /**
+   * Action Type
+   */
+  action_type: string;
+  annotations?: OpenhandsSdkToolToolToolAnnotations | null;
+  /**
+   * Description
+   */
+  description: string;
+  /**
+   * Kind
+   */
+  kind: 'PruneLastResultTool';
+  /**
+   * Meta
+   */
+  meta?: {
+    [key: string]: unknown;
+  } | null;
+  /**
+   * Observation Type
+   */
+  observation_type?: string | null;
+};
+
+/**
  * ReactTool
  *
  * Tool that puts an emoji reaction on a message.
@@ -24600,6 +24831,9 @@ export type ToolDefinitionWritable =
   | ({
       kind: 'openhands__sdk__tool__builtins__invoke_skill__InvokeSkillTool-Output__1';
     } & InvokeSkillToolWritable)
+  | ({
+      kind: 'openhands__sdk__tool__builtins__prune_last_result__PruneLastResultTool-Output__1';
+    } & PruneLastResultToolWritable)
   | ({
       kind: 'openhands__sdk__tool__builtins__switch_llm__SwitchLLMTool-Output__1';
     } & SwitchLlmToolWritable)

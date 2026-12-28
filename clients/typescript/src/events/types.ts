@@ -22,6 +22,7 @@ import type {
   MessageEvent as AgentServerMessageEvent,
   MessageToolCall as AgentServerMessageToolCall,
   ObservationEvent as AgentServerObservationEvent,
+  ObservationPrunedEvent as AgentServerObservationPrunedEvent,
   PauseEvent as AgentServerPauseEvent,
   SecurityRisk as AgentServerSecurityRisk,
   StreamingDeltaEvent as AgentServerStreamingDeltaEvent,
@@ -67,6 +68,7 @@ export type MessageToolCall = AgentServerMessageToolCall;
 export type ObservationEvent = Omit<AgentServerObservationEvent, 'observation'> & {
   observation: unknown;
 };
+export type ObservationPrunedEvent = AgentServerObservationPrunedEvent;
 export type PauseEvent = AgentServerPauseEvent;
 export type SecurityRisk = AgentServerSecurityRisk;
 export type StreamingDeltaEvent = AgentServerStreamingDeltaEvent;
@@ -296,6 +298,7 @@ export interface MessageEditEvent extends BaseEvent {
  */
 export type ConversationEvent =
   | AgentServerEvent
+  | ObservationPrunedEvent
   | ReactionEvent
   | UserInputAnswerEvent
   | AskUserAnswerEvent
@@ -388,6 +391,10 @@ export function isObservationLike(
  */
 export function isConversationErrorEvent(event: BaseEvent): event is ConversationErrorEvent {
   return event.kind === 'ConversationErrorEvent';
+}
+
+export function isObservationPrunedEvent(event: BaseEvent): event is ObservationPrunedEvent {
+  return event.kind === 'ObservationPrunedEvent';
 }
 
 /**

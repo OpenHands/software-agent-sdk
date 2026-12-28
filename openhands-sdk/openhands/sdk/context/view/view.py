@@ -12,6 +12,7 @@ from openhands.sdk.event import (
     Condensation,
     CondensationRequest,
     LLMConvertibleEvent,
+    ObservationPrunedEvent,
     ReactionEvent,
 )
 from openhands.sdk.event.base import Event
@@ -125,6 +126,9 @@ class View(BaseModel):
 
             case CondensationRequest():
                 self.unhandled_condensation_request = True
+
+            case ObservationPrunedEvent():
+                event.apply_to(self.events)
 
             # The agent's own reactions: its react call is already in view.
             case ReactionEvent(source="agent"):

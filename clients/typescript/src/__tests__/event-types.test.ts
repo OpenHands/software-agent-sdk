@@ -23,12 +23,27 @@ import {
   isMessageEvent,
   isActionEvent,
   isObservationEvent,
+  isObservationPrunedEvent,
+  ConversationEvent,
   isAgentErrorEvent,
   isObservationLike,
   generateEventId,
 } from '../events/types';
 
 describe('Event Type Guards', () => {
+  it('keeps a pruning notice distinct from a second tool result', () => {
+    const notice: ConversationEvent = {
+      kind: 'ObservationPrunedEvent',
+      source: 'agent',
+      target_event_id: 'event-1',
+      target_tool_name: 'terminal',
+      target_tool_call_id: 'call-1',
+      summary: 'Only build artifacts matched',
+    };
+    expect(isObservationPrunedEvent(notice)).toBe(true);
+    expect(isObservationLike(notice)).toBe(false);
+  });
+
   describe('isMessageEvent', () => {
     it('should return true for MessageEvent', () => {
       const event: MessageEvent = {
