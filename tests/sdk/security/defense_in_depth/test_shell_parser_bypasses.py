@@ -456,23 +456,30 @@ class TestQuotedOptionWords:
     @pytest.mark.parametrize(
         "command",
         [
-            _RM + ' -r "$FLAGS" /',
-            _RM + " -r ${FLAGS} /",
             _RM + ' "-r" file',
             _RM + ' "-f" file',
         ],
         ids=[
-            "dynamic_flag_word",
-            "braced_expansion_flag_word",
             "recursive_without_force",
             "force_without_recursive",
         ],
     )
-    def test_unresolved_or_incomplete_flags_stay_low(self, command: str):
-        # A flag word that only exists after expansion is unknown, not
-        # hostile: flagging it would make every ``$OPTS`` invocation UNKNOWN.
-        # And one half of the destructive pair is not the destructive shape,
+    def test_literal_incomplete_flags_stay_low(self, command: str):
+        # One half of the destructive pair is not the destructive shape,
         # however it is spelled.
         analyzer = PatternSecurityAnalyzer()
         risk = analyzer.security_risk(make_action(command))
         assert risk == SecurityRisk.LOW
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            _RM + ' -r "$FLAGS" /',
+            _RM + " -r ${FLAGS} /",
+        ],
+        ids=["dynamic_flag_word", "braced_expansion_flag_word"],
+    )
+    def test_unresolved_rm_arguments_are_unknown(self, command: str):
+        analyzer = PatternSecurityAnalyzer()
+        risk = analyzer.security_risk(make_action(command))
+        assert risk == SecurityRisk.UNKNOWN

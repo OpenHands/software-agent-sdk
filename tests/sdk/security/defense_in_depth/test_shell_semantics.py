@@ -277,6 +277,50 @@ def test_expanded_rm_flags_are_uncertain(command: str):
     )
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "F=-rf; rm $F /",
+        "F=-r; G=-f; rm $F $G /",
+        'F="-rf"; rm $F /',
+        "rm ${F} /",
+        "rm $FILE",
+    ],
+)
+def test_unresolved_rm_arguments_are_uncertain(command: str):
+    result = scan_shell_command(command, _DETECTOR_ID)
+
+    assert result.matched is False
+    assert result.uncertain is True
+    assert PatternSecurityAnalyzer().security_risk(make_action(command)) == (
+        SecurityRisk.UNKNOWN
+    )
+
+
+def test_unresolved_rm_argument_after_end_of_options_remains_low():
+    command = "rm -- $F"
+    result = scan_shell_command(command, _DETECTOR_ID)
+
+    assert result.matched is False
+    assert result.uncertain is False
+    assert PatternSecurityAnalyzer().security_risk(make_action(command)) == (
+        SecurityRisk.LOW
+    )
+
+
+@pytest.mark.parametrize("command", ["rm -rf $FILE", "rm -rf $F"])
+def test_literal_recursive_force_flags_still_match_with_variable_operand(
+    command: str,
+):
+    result = scan_shell_command(command, _DETECTOR_ID)
+
+    assert result.matched is True
+    assert result.detector_id == _DETECTOR_ID
+    assert PatternSecurityAnalyzer().security_risk(make_action(command)) == (
+        SecurityRisk.HIGH
+    )
+
+
 def test_deep_brace_expansion_is_bounded():
     command = "rm " + "{,-r}{,-f}" * 250 + " /"
     result = scan_shell_command(command, _DETECTOR_ID)
