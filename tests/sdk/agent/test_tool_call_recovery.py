@@ -2,8 +2,8 @@
 
 Covers two fixes for the Qwen3.5-Flash stuck conversation issue:
 
-1. JSON argument parsing: raw json.loads first, sanitize_json_control_chars
-   as fallback (fixes literal \\n whitespace being incorrectly escaped).
+1. JSON argument parsing: accept raw control characters inside strings while
+   preserving legal JSON whitespace between tokens.
 
 2. Corrective feedback: when the LLM produces reasoning but no tool call
    and no content, inject a user message so the model can self-correct
@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Self
 from unittest.mock import patch
 
+import pytest
 from litellm import ChatCompletionMessageToolCall
 from litellm.types.utils import (
     Choices,
@@ -169,16 +170,12 @@ def test_newline_whitespace_in_arguments_parses_ok():
     assert isinstance(action_events[0].action, _ViewAction)
 
 
-def test_control_chars_in_string_values_still_sanitized():
-    """Raw 0x0A inside a JSON string value triggers fallback sanitization."""
-    args_raw = '{"command": "view", "path": "/workspace/test\n.py"}'
-    # This is invalid JSON (raw newline inside string)
-    try:
+@pytest.mark.parametrize("layout", ["", "\n\t"])
+def test_control_chars_in_string_values_still_sanitized(layout: str):
+    """Raw newlines in values must survive even in pretty-printed arguments."""
+    args_raw = '{"command": "view",' + layout + '"path": "/workspace/test\n.py"}'
+    with pytest.raises(json.JSONDecodeError):
         json.loads(args_raw)
-        # If this doesn't raise, the test premise is wrong
-        assert False, "Expected json.loads to fail"
-    except json.JSONDecodeError:
-        pass
 
     agent = _make_agent()
     conv = Conversation(agent=agent)
@@ -207,10 +204,10 @@ def test_control_chars_in_string_values_still_sanitized():
         )
         agent.step(conv, on_event=events.append)
 
-    # After sanitization fallback the action is still created
     action_events = [e for e in events if isinstance(e, ActionEvent)]
     assert len(action_events) >= 1
-    assert action_events[0].action is not None
+    assert isinstance(action_events[0].action, _ViewAction)
+    assert action_events[0].action.path == "/workspace/test\n.py"
 
 
 # ── Fix 2: Corrective feedback on empty response ────────────────────────
