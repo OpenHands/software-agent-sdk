@@ -25761,6 +25761,10 @@ export type InstallCanvasExtensionEndpointApiCanvasExtensionsInstallPostErrors =
    * Invalid canvas extension (bad manifest, etc.)
    */
   422: unknown;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type InstallCanvasExtensionEndpointApiCanvasExtensionsInstallPostResponses = {
@@ -25778,6 +25782,17 @@ export type ListInstalledCanvasExtensionsEndpointApiCanvasExtensionsInstalledGet
   path?: never;
   query?: never;
   url: '/api/canvas-extensions/installed';
+};
+
+export type ListInstalledCanvasExtensionsEndpointApiCanvasExtensionsInstalledGetErrors = {
+  /**
+   * Installation metadata file could not be loaded
+   */
+  409: unknown;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type ListInstalledCanvasExtensionsEndpointApiCanvasExtensionsInstalledGetResponses = {
@@ -25811,9 +25826,17 @@ export type UninstallCanvasExtensionEndpointApiCanvasExtensionsInstalledExtensio
      */
     404: unknown;
     /**
+     * Installation metadata file could not be loaded
+     */
+    409: unknown;
+    /**
      * Validation Error
      */
     422: HttpValidationError;
+    /**
+     * Another extension operation is in progress
+     */
+    503: unknown;
   };
 
 export type UninstallCanvasExtensionEndpointApiCanvasExtensionsInstalledExtensionNameDeleteError =
@@ -25891,9 +25914,17 @@ export type SetCanvasExtensionEnabledEndpointApiCanvasExtensionsInstalledExtensi
      */
     404: unknown;
     /**
+     * Backend could not be approved or started, or the installation metadata file could not be loaded
+     */
+    409: unknown;
+    /**
      * Validation Error
      */
     422: HttpValidationError;
+    /**
+     * Another extension operation is in progress
+     */
+    503: unknown;
   };
 
 export type SetCanvasExtensionEnabledEndpointApiCanvasExtensionsInstalledExtensionNamePatchError =
@@ -26089,9 +26120,17 @@ export type RevokeCanvasExtensionBackendSecretsEndpointApiCanvasExtensionsInstal
 export type RevokeCanvasExtensionBackendSecretsEndpointApiCanvasExtensionsInstalledExtensionNameBackendSecretGrantDeleteErrors =
   {
     /**
+     * Installation metadata file could not be loaded
+     */
+    409: unknown;
+    /**
      * Validation Error
      */
     422: HttpValidationError;
+    /**
+     * Another extension operation is in progress
+     */
+    503: unknown;
   };
 
 export type RevokeCanvasExtensionBackendSecretsEndpointApiCanvasExtensionsInstalledExtensionNameBackendSecretGrantDeleteError =
@@ -30587,6 +30626,10 @@ export type InstallPluginEndpointApiPluginsInstallPostErrors = {
    * Invalid plugin (bad name, etc.)
    */
   422: unknown;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type InstallPluginEndpointApiPluginsInstallPostResponses = {
@@ -30604,6 +30647,17 @@ export type ListInstalledPluginsEndpointApiPluginsInstalledGetData = {
   path?: never;
   query?: never;
   url: '/api/plugins/installed';
+};
+
+export type ListInstalledPluginsEndpointApiPluginsInstalledGetErrors = {
+  /**
+   * Installation metadata file could not be loaded
+   */
+  409: unknown;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type ListInstalledPluginsEndpointApiPluginsInstalledGetResponses = {
@@ -30636,9 +30690,17 @@ export type UninstallPluginEndpointApiPluginsInstalledPluginNameDeleteErrors = {
    */
   404: unknown;
   /**
+   * Installation metadata file could not be loaded
+   */
+  409: unknown;
+  /**
    * Validation Error
    */
   422: HttpValidationError;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type UninstallPluginEndpointApiPluginsInstalledPluginNameDeleteError =
@@ -30712,9 +30774,17 @@ export type SetPluginEnabledEndpointApiPluginsInstalledPluginNamePatchErrors = {
    */
   404: unknown;
   /**
+   * Installation metadata file could not be loaded
+   */
+  409: unknown;
+  /**
    * Validation Error
    */
   422: HttpValidationError;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type SetPluginEnabledEndpointApiPluginsInstalledPluginNamePatchError =
@@ -30754,9 +30824,17 @@ export type RefreshPluginEndpointApiPluginsInstalledPluginNameRefreshPostErrors 
    */
   404: unknown;
   /**
+   * Installation metadata file could not be loaded
+   */
+  409: unknown;
+  /**
    * Validation Error
    */
   422: HttpValidationError;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type RefreshPluginEndpointApiPluginsInstalledPluginNameRefreshPostError =
@@ -30777,6 +30855,17 @@ export type GetMarketplaceCatalogApiPluginsMarketplaceGetData = {
   path?: never;
   query?: never;
   url: '/api/plugins/marketplace';
+};
+
+export type GetMarketplaceCatalogApiPluginsMarketplaceGetErrors = {
+  /**
+   * Installation metadata file could not be loaded
+   */
+  409: unknown;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type GetMarketplaceCatalogApiPluginsMarketplaceGetResponses = {
@@ -31426,6 +31515,10 @@ export type InstallSkillEndpointApiSkillsInstallPostErrors = {
    * Invalid skill (missing SKILL.md, etc.)
    */
   422: unknown;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type InstallSkillEndpointApiSkillsInstallPostResponses = {
@@ -31443,6 +31536,17 @@ export type ListInstalledSkillsEndpointApiSkillsInstalledGetData = {
   path?: never;
   query?: never;
   url: '/api/skills/installed';
+};
+
+export type ListInstalledSkillsEndpointApiSkillsInstalledGetErrors = {
+  /**
+   * Installation metadata file could not be loaded
+   */
+  409: unknown;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type ListInstalledSkillsEndpointApiSkillsInstalledGetResponses = {
@@ -31475,9 +31579,17 @@ export type UninstallSkillEndpointApiSkillsInstalledSkillNameDeleteErrors = {
    */
   404: unknown;
   /**
+   * Installation metadata file could not be loaded
+   */
+  409: unknown;
+  /**
    * Validation Error
    */
   422: HttpValidationError;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type UninstallSkillEndpointApiSkillsInstalledSkillNameDeleteError =
@@ -31551,9 +31663,17 @@ export type SetSkillEnabledEndpointApiSkillsInstalledSkillNamePatchErrors = {
    */
   404: unknown;
   /**
+   * Installation metadata file could not be loaded
+   */
+  409: unknown;
+  /**
    * Validation Error
    */
   422: HttpValidationError;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type SetSkillEnabledEndpointApiSkillsInstalledSkillNamePatchError =
@@ -31593,9 +31713,17 @@ export type RefreshSkillEndpointApiSkillsInstalledSkillNameRefreshPostErrors = {
    */
   404: unknown;
   /**
+   * Installation metadata file could not be loaded
+   */
+  409: unknown;
+  /**
    * Validation Error
    */
   422: HttpValidationError;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type RefreshSkillEndpointApiSkillsInstalledSkillNameRefreshPostError =
@@ -31616,6 +31744,17 @@ export type GetMarketplaceCatalogApiSkillsMarketplaceGetData = {
   path?: never;
   query?: never;
   url: '/api/skills/marketplace';
+};
+
+export type GetMarketplaceCatalogApiSkillsMarketplaceGetErrors = {
+  /**
+   * Installation metadata file could not be loaded
+   */
+  409: unknown;
+  /**
+   * Another extension operation is in progress
+   */
+  503: unknown;
 };
 
 export type GetMarketplaceCatalogApiSkillsMarketplaceGetResponses = {
