@@ -1,7 +1,9 @@
 import asyncio
 import json
+import threading
+from contextlib import closing
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import SecretStr
@@ -492,6 +494,35 @@ def test_switch_llm_swaps_when_store_empty(empty_profile_store):
     assert conv.get_llm_call_context().prompt_cache_key == str(conv.id)
 
 
+def test_idle_switch_writes_once(empty_profile_store):
+    with closing(_make_conversation()) as conv:
+        store = conv.state._fs
+        with patch.object(store, "write", wraps=store.write) as write:
+            conv.switch_llm(_make_llm("fast-model", "fast"))
+        assert [call.args[0] for call in write.call_args_list] == [BASE_STATE]
+
+
+@pytest.mark.parametrize("use_profile", [False, True])
+def test_switch_persists_before_enclosing_step_exits(
+    tmp_path, profile_store, use_profile
+):
+    conv = LocalConversation(
+        agent=Agent(llm=_make_llm("default-model", "initial"), tools=[]),
+        workspace=tmp_path,
+        persistence_dir=str(tmp_path),
+    )
+    with closing(conv), conv.state:
+        if use_profile:
+            conv.switch_profile("fast")
+        else:
+            conv.switch_llm(_make_llm("fast-model", "fast"))
+
+        path = Path(conv.get_persistence_dir(tmp_path, conv.id)) / BASE_STATE
+        assert json.loads(path.read_text())["agent"]["llm"]["usage_id"] == (
+            "profile:fast" if use_profile else "fast"
+        )
+
+
 def test_switch_reasoning_effort_updates_conversation_llm(empty_profile_store):
     conv = _make_conversation()
     llm = _make_llm("reasoning-model", "reasoning").model_copy(
@@ -843,19 +874,8 @@ def test_duplicate_usage_ids_in_registration_loop_are_silently_deduped(tmp_path)
     assert conv.llm_registry.list_usage_ids().count("default") == 1
 
 
-def test_switch_llm_tool_during_arun_does_not_deadlock(profile_store, tmp_path):
-    """Regression for #3485: a ``switch_llm`` tool call during ``arun()`` must
-    not deadlock the conversation runtime.
-
-    ``arun()`` holds the ConversationState lock across the (async) agent step
-    while tools execute on worker threads. ``switch_llm()`` used to re-acquire
-    that lock from the tool worker thread, which deadlocked against the run
-    loop that already held it and was blocked awaiting the tool — no
-    observation was ever emitted and the conversation hung in ``running``.
-
-    The agent emits the switch and a finish in a single step, so the switch
-    happens mid-step (the deadlock site) and the run can complete.
-    """
+@pytest.fixture
+def switching_conversation(profile_store, tmp_path):
     llm = TestLLM.from_messages(
         [
             Message(
@@ -883,9 +903,28 @@ def test_switch_llm_tool_during_arun_does_not_deadlock(profile_store, tmp_path):
 
     # Resolve the tools from BUILT_IN_TOOL_CLASSES (no global registry writes).
     agent = Agent(llm=llm, include_default_tools=["FinishTool", "SwitchLLMTool"])
-    conv = LocalConversation(agent=agent, workspace=tmp_path, visualizer=None)
-    conv.send_message("please switch")
+    conv = LocalConversation(
+        agent=agent, workspace=tmp_path, visualizer=None, persistence_dir=str(tmp_path)
+    )
+    with closing(conv):
+        conv.send_message("please switch")
+        yield conv
 
+
+def test_switch_llm_tool_during_arun_does_not_deadlock(switching_conversation):
+    """Regression for #3485: a ``switch_llm`` tool call during ``arun()`` must
+    not deadlock the conversation runtime.
+
+    ``arun()`` holds the ConversationState lock across the (async) agent step
+    while tools execute on worker threads. ``switch_llm()`` used to re-acquire
+    that lock from the tool worker thread, which deadlocked against the run
+    loop that already held it and was blocked awaiting the tool — no
+    observation was ever emitted and the conversation hung in ``running``.
+
+    The agent emits the switch and a finish in a single step, so the switch
+    happens mid-step (the deadlock site) and the run can complete.
+    """
+    conv = switching_conversation
     # Bounded so a regression surfaces as a fast test failure rather than a
     # hung suite. On the fixed path arun() completes near-instantly.
     asyncio.run(asyncio.wait_for(conv.arun(), timeout=10))
@@ -893,6 +932,55 @@ def test_switch_llm_tool_during_arun_does_not_deadlock(profile_store, tmp_path):
     assert conv.state.execution_status == ConversationExecutionStatus.FINISHED
     # The switch took effect: the agent now carries the 'fast' profile's model.
     assert conv.agent.llm.model == "fast-model"
+
+
+@pytest.mark.parametrize("profile", ["fast", "slow"])
+def test_late_tool_save_cannot_undo_interrupt_or_newer_switch(
+    switching_conversation, monkeypatch, tmp_path, profile
+):
+    conv = switching_conversation
+    path = Path(conv.get_persistence_dir(tmp_path, conv.id)) / BASE_STATE
+    captured = threading.Event()
+    release = threading.Event()
+    timed_out = threading.Event()
+    dump = ConversationState.model_dump_json
+
+    def hold_tool_snapshot(state, *args, **kwargs):
+        payload = dump(state, *args, **kwargs)
+        if (
+            state is conv.state
+            and state.agent.llm.usage_id == "profile:fast"
+            and not captured.is_set()
+        ):
+            captured.set()
+            if not release.wait(10):
+                timed_out.set()
+        return payload
+
+    monkeypatch.setattr(ConversationState, "model_dump_json", hold_tool_snapshot)
+
+    async def run():
+        task = asyncio.create_task(conv.arun())
+        try:
+            assert await asyncio.to_thread(captured.wait, 5)
+            conv.switch_profile(profile)
+            assert (
+                json.loads(path.read_text())["agent"]["llm"]["usage_id"]
+                == f"profile:{profile}"
+            )
+            conv.interrupt()
+            await asyncio.wait_for(task, 5)
+            assert conv.state.execution_status == ConversationExecutionStatus.PAUSED
+        finally:
+            release.set()
+
+    # asyncio.run drains the executor, including the interrupted tool worker.
+    asyncio.run(run())
+    assert not timed_out.is_set(), "the switch or interrupt waited for the tool save"
+    saved = json.loads(path.read_text())
+    assert saved["execution_status"] == "paused"
+    assert saved["leaf_event_id"] == conv.state.leaf_event_id
+    assert saved["agent"]["llm"]["usage_id"] == f"profile:{profile}"
 
 
 def test_switch_llm_to_subscription_profile_keeps_condenser(

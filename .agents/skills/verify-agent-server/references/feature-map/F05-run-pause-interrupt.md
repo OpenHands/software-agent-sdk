@@ -867,10 +867,9 @@ control-agent-server api GET /api/conversations/count --query status=idle --chec
   first run holds the slot.
 - `GET /api/conversations/{id}` composes its answer from the autosaved
   `base_state.json`, while the events socket, the status filters of search
-  and count, and the event log come from memory. A change made during a
-  model call (the run loop has released the lock) is written at once
-  (`F05.pause-running-get`); one made on the run loop's own thread inside a
-  step is written only when the step ends (`F09.switch-llm-mid-run-get`).
+  and count, and the event log come from memory. A pause during a model
+  call is saved at once (`F05.pause-running-get`). A model switch during a
+  tool step is also saved before the switch returns (`F09.switch-llm-mid-run-get`).
 - Pause does not stop a model call that is in progress: the status flips to
   `paused` at once, but the step finishes first, and until then `/run`
   answers 409 "Wait for completion or pause first" although the conversation
