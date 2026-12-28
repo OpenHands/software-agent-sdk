@@ -325,6 +325,31 @@ def test_load_existing_profile(
     assert loaded.max_output_tokens == sample_llm.max_output_tokens
 
 
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({}, None),
+        ({"allowed_openai_params": "reasoning_effort"}, None),
+        ({"allowed_openai_params": ["reasoning_effort", 7]}, None),
+        ({"allowed_openai_params": ["reasoning_effort"]}, ["reasoning_effort"]),
+    ],
+    ids=["missing", "non-list", "non-string-item", "declared"],
+)
+def test_profile_allowed_openai_params(
+    profile_store: LLMProfileStore, config, expected
+):
+    (profile_store.base_dir / "direct.json").write_text(
+        json.dumps({"model": "custom_openai/acme-reasoner", **config}),
+        encoding="utf-8",
+    )
+
+    loaded = profile_store.load("direct")
+
+    assert loaded.allowed_openai_params == expected
+    profile_store.save("roundtrip", loaded)
+    assert profile_store.load("roundtrip").allowed_openai_params == expected
+
+
 def test_load_nonexistent_profile(profile_store: LLMProfileStore) -> None:
     """Test loading a profile that doesn't exist."""
     with pytest.raises(FileNotFoundError) as exc_info:

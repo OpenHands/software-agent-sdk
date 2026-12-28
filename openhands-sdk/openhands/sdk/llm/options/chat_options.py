@@ -49,7 +49,7 @@ def select_chat_options(
 
     out = apply_extra_headers(out, llm)
 
-    model_features = llm._model_features()
+    model_features = llm._model_features(for_chat=True)
     supports_reasoning_effort = model_features.supports_reasoning_effort
     if supports_reasoning_effort:
         if llm.reasoning_effort is not None:
@@ -111,5 +111,15 @@ def select_chat_options(
         openrouter=is_openrouter(llm),
         gateway_provider=gateway_provider,
     )
+
+    declared = [
+        param
+        for param in model_features.declared_openai_params
+        if out.get(param) is not None
+    ]
+    if declared:
+        allowed = list(out.get("allowed_openai_params") or [])
+        allowed.extend(param for param in declared if param not in allowed)
+        out["allowed_openai_params"] = allowed
 
     return out
