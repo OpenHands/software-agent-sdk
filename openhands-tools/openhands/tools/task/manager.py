@@ -155,6 +155,21 @@ class TaskManager:
             )
         return self._parent_conversation
 
+    def _merged_hook_config(
+        self, definition_hooks: HookConfig | None
+    ) -> HookConfig | None:
+        """Combine parent hooks with hooks declared by the sub-agent definition."""
+        parent_hooks = self.parent_conversation.state.hook_config
+        if parent_hooks is None:
+            parent_hooks = self.parent_conversation._pending_hook_config
+        return HookConfig.merge(
+            [
+                config
+                for config in (parent_hooks, definition_hooks)
+                if config is not None
+            ]
+        )
+
     def _generate_ids(self) -> tuple[str, uuid.UUID]:
         """Generate a unique task ID, and a conversation ID."""
         task_number = len(self._tasks) + 1
@@ -235,7 +250,7 @@ class TaskManager:
                         factory.definition.max_budget_per_run
                         or self.parent_conversation.max_budget_per_run
                     ),
-                    hook_config=factory.definition.hooks,
+                    hook_config=self._merged_hook_config(factory.definition.hooks),
                     _enable_turn_pickup=False,
                     _parent_llm_call_context=(
                         self.parent_conversation.get_llm_call_context()
@@ -300,7 +315,7 @@ class TaskManager:
                 subagent_type=subagent_type,
                 worker_agent=worker_agent,
                 conversation_id=conversation_id,
-                hook_config=factory.definition.hooks,
+                hook_config=self._merged_hook_config(factory.definition.hooks),
             )
 
             self._set_confirmation_policy(
