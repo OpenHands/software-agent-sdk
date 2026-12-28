@@ -89,7 +89,10 @@ FN_REGEX_PATTERN = r"<function=([^>]+)>\n?(.*?)</function>"
 FN_PARAM_REGEX_PATTERN = r"<parameter=([^>]+)>(.*?)</parameter>"
 
 # Add new regex pattern for tool execution results
-TOOL_RESULT_REGEX_PATTERN = r"EXECUTION RESULT of \[(.*?)\]:\n(.*)"
+# Anchored at the start of the message (or of a text part): the renderer writes the
+# marker as the whole prefix of a tool result, so a user message that only quotes one
+# further down is not a tool result.
+TOOL_RESULT_REGEX_PATTERN = r"^EXECUTION RESULT of \[(.*?)\]:\n(.*)"
 
 
 def convert_tool_call_to_string(tool_call: dict) -> str:
@@ -763,8 +766,14 @@ def _convert_user_to_fncall(
     tools: list[ChatCompletionToolParam],
     tool_call_counter: int,
     is_first_user_message: bool,
+    pending_tool_call: bool = False,
 ) -> tuple[dict, bool]:
     """Convert user message to function-call format.
+
+    ``pending_tool_call`` is True when the previous message was an assistant turn
+    with a tool call this message answers: only then is a rendered tool result a
+    tool message, since a tool result the model cannot attribute to a call is
+    rejected by the provider.
 
     Returns:
         Tuple of (converted message, whether it was a tool result).
@@ -772,7 +781,7 @@ def _convert_user_to_fncall(
     if is_first_user_message:
         content = _strip_in_context_example(content, tools)
 
-    tool_result_match = _find_tool_result_match(content)
+    tool_result_match = _find_tool_result_match(content) if pending_tool_call else None
 
     if tool_result_match:
         # Validate content has text if it's a list
@@ -902,6 +911,7 @@ def convert_non_fncall_messages_to_fncall_messages(
     converted_messages = []
     tool_call_counter = 1
     first_user_message_encountered = False
+    pending_tool_call = False
 
     for message in messages:
         role = message["role"]
@@ -917,9 +927,11 @@ def convert_non_fncall_messages_to_fncall_messages(
                 tools,
                 tool_call_counter,
                 not first_user_message_encountered,
+                pending_tool_call,
             )
             converted_messages.append(converted_msg)
             first_user_message_encountered = True
+            pending_tool_call = pending_tool_call and not was_tool_result
             # Note: tool_call_counter not incremented here since tool results
             # reference the previous counter value
         elif role == "assistant":
@@ -927,6 +939,7 @@ def convert_non_fncall_messages_to_fncall_messages(
                 message, content, tools, tool_call_counter
             )
             converted_messages.append(converted_msg)
+            pending_tool_call = bool(converted_msg.get("tool_calls"))
         else:
             raise FunctionCallConversionError(
                 f"Unexpected role {role}. Expected system, user, or assistant "
