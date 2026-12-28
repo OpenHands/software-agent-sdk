@@ -175,6 +175,28 @@
     "supports_runtime_model_switch": true,
     "supports_set_session_model": true
   },
+  "mistral-vibe": {
+    "agent_name_patterns": [
+      "vibe"
+    ],
+    "api_key_env_var": null,
+    "base_url_env_var": null,
+    "binary_name": "vibe-acp",
+    "data_dir_env_var": "VIBE_HOME",
+    "default_command": [
+      "vibe-acp"
+    ],
+    "default_session_mode": null,
+    "display_name": "Mistral Vibe",
+    "effort_config_id": null,
+    "effort_levels": [],
+    "env_conflicts": [],
+    "file_secrets": [],
+    "key": "mistral-vibe",
+    "session_meta_key": null,
+    "supports_runtime_model_switch": true,
+    "supports_set_session_model": true
+  },
   "opencode": {
     "agent_name_patterns": [
       "opencode"

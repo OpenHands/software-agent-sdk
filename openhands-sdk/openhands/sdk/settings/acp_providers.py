@@ -582,6 +582,24 @@ ACP_PROVIDERS: Mapping[str, ACPProviderInfo] = MappingProxyType(
             # Relocating HOME is the only single lever that moves all of them.
             data_dir_env_var="HOME",
         ),
+        "mistral-vibe": ACPProviderInfo(
+            key="mistral-vibe",
+            display_name="Mistral Vibe",
+            # Mistral Vibe ships a standalone native ACP server (``vibe-acp``)
+            # authenticated via the Vibe CLI's browser login.
+            default_command=("vibe-acp",),
+            # Do not bind ``MISTRAL_API_KEY`` here: exporting an API key draws
+            # on the separate API wallet instead of the Vibe subscription plan.
+            api_key_env_var=None,
+            base_url_env_var=None,
+            default_session_mode=None,
+            agent_name_patterns=("vibe",),
+            supports_set_session_model=True,
+            supports_runtime_model_switch=True,
+            session_meta_key=None,
+            binary_name="vibe-acp",
+            data_dir_env_var="VIBE_HOME",
+        ),
     }
 )
 """Read-only registry of built-in ACP providers keyed by ``acp_server`` value."""
