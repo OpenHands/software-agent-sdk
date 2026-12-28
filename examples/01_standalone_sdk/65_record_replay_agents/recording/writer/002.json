@@ -1,0 +1,10 @@
+{
+  "message": {
+    "role": "assistant",
+    "content": [
+      {
+        "text": "Release notes, v2.4\n\n- Keep working while you export: exports now run in the background.\n- Projects whose names contain an emoji no longer crash on open."
+      }
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "message": {
+    "role": "assistant",
+    "content": [
+      {
+        "text": "Say what users gain: exports no longer block the editor. Name the crash fix's trigger plainly."
+      }
+    ]
+  }
+}
