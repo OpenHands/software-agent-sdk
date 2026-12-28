@@ -2936,6 +2936,11 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         chunks: list[ModelResponseStream], messages: list[dict[str, Any]]
     ) -> ModelResponse:
         response = litellm.stream_chunk_builder(chunks, messages=messages)
+        if response is None:
+            # A stream that yields no chunks reassembles to None; raise the
+            # retryable LLMNoResponseError instead of tripping the
+            # ModelResponse assertion below (#4077 item 2).
+            raise LLMNoResponseError("Streaming response produced no chunks.")
         assert isinstance(response, ModelResponse), (
             f"Expected ModelResponse, got {type(response)}"
         )
