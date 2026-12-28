@@ -464,7 +464,10 @@ class TestRemoteConversation:
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
     )
-    def test_create_from_profile_uses_resolved_agent(self, mock_ws_client):
+    def test_create_from_profile_uses_resolved_agent(self, mock_ws_client, monkeypatch):
+        monkeypatch.setattr(
+            RemoteWorkspace, "default_conversation_tags", {"workspace": "default"}
+        )
         cid, profile_id = uuid.uuid4(), uuid.uuid4()
         hooks = HookConfig.model_validate({"stop": [{"hooks": [{"command": "true"}]}]})
         client = self.setup_mock_client(str(cid))
@@ -489,7 +492,10 @@ class TestRemoteConversation:
                 assert payload["tags"] == {"automationrun": "run-one"}
                 assert payload["stuck_detection"] is False
                 assert parsed.hook_config == hooks
-                assert payload["observability_metadata"] == {"run": "one"}
+                assert payload["observability_metadata"] == {
+                    "run": "one",
+                    "automation.run_id": "trace-only",
+                }
                 assert payload["observability_tags"] == ["automation"]
                 assert payload["observability_span_name"] == "scheduled-task"
                 assert payload["user_id"] == "operator"
@@ -511,7 +517,10 @@ class TestRemoteConversation:
                 tags={"automationrun": "run-one"},
                 stuck_detection=False,
                 hook_config=hooks,
-                observability_metadata={"run": "one"},
+                observability_metadata={
+                    "run": "one",
+                    "automation.run_id": "trace-only",
+                },
                 observability_tags=["automation"],
                 observability_span_name="scheduled-task",
                 user_id="operator",

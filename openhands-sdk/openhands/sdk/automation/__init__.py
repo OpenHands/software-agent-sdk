@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping, Sequence
 from typing import NotRequired, TypedDict
 
-from openhands.sdk.conversation.types import TraceMetadataValue
+from openhands.sdk.conversation.types import TAG_VALUE_MAX_LENGTH, TraceMetadataValue
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import (
     default_observability_span_name_from_env,
@@ -108,15 +109,20 @@ def automation_conversation_tags(
 
     automation_id = _metadata_str(merged_metadata, _AUTOMATION_ID_KEY)
     automation_name = _metadata_str(merged_metadata, _AUTOMATION_NAME_KEY)
-    automation_run_id = _metadata_str(merged_metadata, _AUTOMATION_RUN_ID_KEY)
+    automation_run_id = _metadata_str(
+        merged_metadata, _AUTOMATION_RUN_ID_KEY
+    ) or os.environ.get("AUTOMATION_RUN_ID")
     trigger_source = _metadata_str(merged_metadata, _AUTOMATION_TRIGGER_SOURCE_KEY)
 
+    if automation_run_id:
+        automation_id = automation_id or os.environ.get("AUTOMATION_ID")
+        automation_name = automation_name or os.environ.get("AUTOMATION_NAME")
     if automation_id or automation_name or automation_run_id or trigger_source:
         tags["automationtrigger"] = "automation"
     if automation_id:
         tags["automationid"] = automation_id
     if automation_name:
-        tags["automationname"] = automation_name
+        tags["automationname"] = automation_name[:TAG_VALUE_MAX_LENGTH]
     if automation_run_id:
         tags["automationrunid"] = automation_run_id
 
