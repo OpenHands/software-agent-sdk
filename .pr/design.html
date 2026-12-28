@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Design Doc — Fix #7748: Isolated Idle Eviction &amp; Bounded Ref-Counted Browser Executor</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --red: #f87171;
+      --green: #4ade80;
+      --blue: #60a5fa;
+      --code-bg: #0b1120;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      max-width: 960px;
+      margin: 32px auto;
+      padding: 0 24px 64px;
+      line-height: 1.6;
+    }
+    h1, h2, h3 { color: #f8fafc; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px 24px;
+      margin: 20px 0;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    pre, code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: var(--code-bg);
+      border-radius: 6px;
+    }
+    code { padding: 2px 6px; font-size: 0.9em; }
+    pre { padding: 14px; overflow-x: auto; border: 1px solid var(--border); font-size: 0.85em; }
+    .badge-red { color: var(--red); font-weight: 600; }
+    .badge-green { color: var(--green); font-weight: 600; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+    th, td { border: 1px solid var(--border); padding: 10px 12px; text-align: left; font-size: 0.92em; }
+    th { background: var(--code-bg); }
+  </style>
+</head>
+<body>
+  <h1>Fix #7748 — Prevent Stuck Shared Browser Turns &amp; Idle Eviction from Stalling Conversation Creation and Leaking <code>max_concurrent_runs</code> Slots</h1>
+
+  <div class="card">
+    <h2>1. Root-Cause Chain in Production (v1.73.1 &amp; <code>main</code>)</h2>
+    <ol>
+      <li><strong>No lease tracking on <code>BrowserToolSet._shared_executor</code>:</strong> Evicting any idle conversation closed the single process-wide <code>BrowserToolExecutor</code> even while another conversation was actively using it (and deleted its <code>user_data_dir</code>).</li>
+      <li><strong>Portal-loop self-deadlock on cleanup timeout:</strong> <code>BrowserToolExecutor.close()</code> called <code>AsyncExecutor.run_async(self.cleanup, timeout=30.0)</code> while holding <code>_shared_executor_creation_lock</code> and <code>_close_lock</code>. Because <code>run_async</code> relied solely on <code>anyio.fail_after(timeout)</code> running <em>on the same BlockingPortal event loop</em>, a wedged browser handler prevented the 30 s deadline from ever firing (observed 4323 s).</li>
+      <li><strong>Global lifecycle gate held across idle eviction:</strong> <code>ConversationService._evict_idle_conversations()</code> held <code>_exclusive_lifecycle()</code> across <code>_unload_locked()</code>. Every incoming <code>POST /api/conversations</code> acquired a <code>RunSlot</code> first and then blocked on <code>_conversation_lifecycle()</code> until all 10 <code>max_concurrent_runs</code> slots were exhausted (HTTP 429).</li>
+    </ol>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3 class="badge-red">Before</h3>
+      <pre>Idle Eviction Tick
+  └─ holds _exclusive_lifecycle() (GLOBAL)
+       └─ _unload_locked(conv_B)
+            └─ BrowserToolExecutor.close() [no refcount!]
+                 ├─ holds _shared_executor_creation_lock
+                 └─ run_async(cleanup, timeout=30)
+                      └─ anyio.fail_after on WEDGED loop
+                           └─ HANGS 4323s!
+
+POST /api/conversations (x9)
+  ├─ acquires RunSlot (9 + 1 active = 10/10)
+  └─ blocks in _conversation_lifecycle() -> 429s!</pre>
+    </div>
+    <div class="card">
+      <h3 class="badge-green">After</h3>
+      <pre>Idle Eviction Tick
+  └─ holds _conversation_lifecycle(conv_B) (PER-CONV)
+       └─ _unload_locked(conv_B)
+            └─ close_for_conversation(conv_B.id)
+                 ├─ conv_A still live? Release B's lease only -> 0ms!
+                 └─ last lease? Wall-clock Future.result(timeout)
+                      └─ abandons wedged portal <= cleanup_timeout,
+                         logs ERROR, kills procs, releases all locks!
+
+POST /api/conversations
+  └─ enters _conversation_lifecycle(conv_C) -> 201 Created!</pre>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>2. Interface &amp; Compatibility Impact</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Component</th>
+          <th>Change</th>
+          <th>Compatibility</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>AsyncExecutor.run_async</code></td>
+          <td>Enforces caller-side wall-clock <code>Future.result(timeout + grace)</code> via a daemon runner thread alongside <code>anyio.fail_after(timeout)</code>.</td>
+          <td>Additive / bug fix. Healthy loops still cancel in-loop first; wedged loops raise <code>TimeoutError</code> on time.</td>
+        </tr>
+        <tr>
+          <td><code>BrowserToolExecutor</code> / <code>BrowserToolSet</code></td>
+          <td>Tracks per-conversation leases (<code>_acquire_lease</code> / <code>close_for_conversation</code>); optional <code>cleanup_timeout_seconds: float = 30.0</code>; logs <code>ERROR</code> and bounds <code>_async_executor.close()</code> when cleanup times out.</td>
+          <td>Additive default parameter (<code>30.0</code> preserved). Single-owner <code>executor.close()</code> and parent+subagent sharing remain unchanged.</td>
+        </tr>
+        <tr>
+          <td><code>LocalConversation</code> / <code>registry</code></td>
+          <td>Deduplicates shared executors across toolsets on close and releases per-conversation lease under <code>with self._state:</code>.</td>
+          <td>Internal lifecycle fix; no public signature or schema change.</td>
+        </tr>
+        <tr>
+          <td><code>ConversationService._evict_idle_conversations</code></td>
+          <td>Uses per-conversation <code>_conversation_lifecycle(id)</code> with locked re-check instead of global <code>_exclusive_lifecycle()</code>.</td>
+          <td>No REST or OpenAPI contract change; full shutdown (<code>__aexit__</code> / <code>unload_conversations</code>) still serializes via <code>_exclusive_lifecycle()</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>

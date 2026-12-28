@@ -2794,20 +2794,34 @@ class ConversationService:
     async def _evict_idle_conversations(self, ttl_seconds: float) -> None:
         """Evict idle conversations, keeping the record so they re-hydrate on access.
 
-        Running or externally-subscribed conversations are skipped.
+        Running or externally-subscribed conversations are skipped. Uses
+        per-conversation lifecycle locking rather than global
+        ``_exclusive_lifecycle()`` so a slow or timed-out teardown on one
+        conversation cannot stall unrelated conversation creations (#7748).
         """
-        async with self._exclusive_lifecycle():
-            event_services = self._event_services
-            if event_services is None:
-                return
-            to_evict = [
-                conversation_id
-                for conversation_id, event_service in event_services.items()
-                if event_service.is_open()
-                and event_service.idle_seconds() >= ttl_seconds
-                and event_service.is_idle_evictable()
-            ]
-            for conversation_id in to_evict:
+        event_services = self._event_services
+        if event_services is None:
+            return
+        candidates = [
+            conversation_id
+            for conversation_id, event_service in list(event_services.items())
+            if event_service.is_open()
+            and event_service.idle_seconds() >= ttl_seconds
+            and event_service.is_idle_evictable()
+        ]
+        for conversation_id in candidates:
+            async with self._conversation_lifecycle(conversation_id):
+                current_services = self._event_services
+                if current_services is None:
+                    return
+                event_service = current_services.get(conversation_id)
+                if (
+                    event_service is None
+                    or not event_service.is_open()
+                    or event_service.idle_seconds() < ttl_seconds
+                    or not event_service.is_idle_evictable()
+                ):
+                    continue
                 if await self._unload_locked(conversation_id):
                     logger.info(
                         "Evicted idle conversation %s (idle >= %.0fs)",

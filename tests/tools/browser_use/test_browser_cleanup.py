@@ -251,3 +251,162 @@ class TestBrowserCleanup:
 
         # _close_all_sessions is still called (it's a no-op if no sessions exist)
         mock_executor._server._close_all_sessions.assert_called_once()
+
+    def test_closing_one_conversation_keeps_shared_executor_for_live_peer(
+        self, tmp_path
+    ):
+        """Closing one conversation must not tear down the shared browser
+        executor or delete its profile directory while another conversation
+        still holds a lease on it (#7748).
+        """
+        from uuid import uuid4
+
+        from pydantic import SecretStr
+
+        from openhands.sdk.agent import Agent
+        from openhands.sdk.conversation.state import ConversationState
+        from openhands.sdk.llm import LLM
+        from openhands.sdk.workspace import LocalWorkspace
+        from openhands.tools.browser_use.definition import BrowserNavigateAction
+
+        profile_dir = tmp_path / "browseruse" / "profiles" / "shared-profile"
+        profile_dir.mkdir(parents=True)
+        mock_server = MagicMock()
+        mock_server._close_all_sessions = AsyncMock()
+
+        def make_state(sub: str) -> ConversationState:
+            ws = tmp_path / sub
+            ws.mkdir()
+            agent = Agent(
+                llm=LLM(
+                    model="gpt-4o-mini",
+                    api_key=SecretStr("k"),
+                    usage_id="test-llm",
+                ),
+                tools=[],
+            )
+            return ConversationState.create(
+                id=uuid4(),
+                agent=agent,
+                workspace=LocalWorkspace(working_dir=str(ws)),
+            )
+
+        BrowserToolSet._shared_executor = None
+        try:
+            with (
+                patch.object(
+                    BrowserToolExecutor,
+                    "_ensure_chromium_available",
+                    return_value="/usr/bin/chromium",
+                ),
+                patch(
+                    "openhands.tools.browser_use.impl.CustomBrowserUseServer",
+                    return_value=mock_server,
+                ),
+            ):
+                state_a = make_state("conv_a")
+                state_b = make_state("conv_b")
+                tools_a = BrowserToolSet.create(
+                    conv_state=state_a, user_data_dir=str(profile_dir)
+                )
+                tools_b = BrowserToolSet.create(conv_state=state_b)
+                executor = tools_a[0].executor
+                assert isinstance(executor, BrowserToolExecutor)
+                assert executor is tools_b[0].executor
+
+                async def fake_execute(action):
+                    return f"visited:{action.url}"
+
+                executor._execute_action = fake_execute  # type: ignore[method-assign]
+
+                # Conversation B closes while Conversation A remains live.
+                if hasattr(executor, "close_for_conversation"):
+                    executor.close_for_conversation(state_b.id)
+                else:
+                    executor.close()
+
+                assert BrowserToolSet._shared_executor is executor
+                assert not executor._cleanup_initiated
+                assert profile_dir.exists()
+                assert (
+                    executor(BrowserNavigateAction(url="https://example.com"))
+                    == "visited:https://example.com"
+                )
+
+                # Once Conversation A also closes, full teardown runs.
+                if hasattr(executor, "close_for_conversation"):
+                    executor.close_for_conversation(state_a.id)
+                else:
+                    executor.close()
+
+                assert BrowserToolSet._shared_executor is None
+                assert executor._cleanup_initiated
+                assert not profile_dir.exists()
+        finally:
+            if BrowserToolSet._shared_executor is not None:
+                BrowserToolSet._shared_executor.close()
+                BrowserToolSet._shared_executor = None
+
+    def test_close_abandons_blocked_portal_within_cleanup_timeout(
+        self, caplog, tmp_path
+    ):
+        """When the shared portal loop is blocked inside a hung browser handler,
+        close() must abandon cleanup within cleanup_timeout_seconds, log an
+        error, and release _shared_executor_creation_lock and _close_lock (#7748).
+        """
+        import logging
+        import time
+
+        from openhands.sdk.utils.async_executor import AsyncExecutor
+
+        mock_server = MagicMock()
+        mock_server._close_all_sessions = AsyncMock()
+        real_async_executor = AsyncExecutor()
+        loop_blocked = threading.Event()
+        release_loop = threading.Event()
+
+        async def hung_browser_handler() -> None:
+            loop_blocked.set()
+            release_loop.wait(timeout=5.0)
+
+        BrowserToolSet._shared_executor = None
+        try:
+            with (
+                patch.object(
+                    BrowserToolExecutor,
+                    "_ensure_chromium_available",
+                    return_value="/usr/bin/chromium",
+                ),
+                patch(
+                    "openhands.tools.browser_use.impl.CustomBrowserUseServer",
+                    return_value=mock_server,
+                ),
+                patch(
+                    "openhands.tools.browser_use.impl.AsyncExecutor",
+                    return_value=real_async_executor,
+                ),
+            ):
+                executor = BrowserToolExecutor(cleanup_timeout_seconds=0.25)
+                BrowserToolSet._shared_executor = executor
+
+            real_async_executor.portal.start_task_soon(hung_browser_handler)
+            assert loop_blocked.wait(timeout=2.0)
+
+            start = time.monotonic()
+            with caplog.at_level(logging.ERROR):
+                executor.close()
+            elapsed = time.monotonic() - start
+
+            assert elapsed < 1.5, (
+                f"close() stalled for {elapsed:.2f}s on blocked portal"
+            )
+            assert not BrowserToolSet._shared_executor_creation_lock.locked()
+            assert not executor._close_lock.locked()
+            assert BrowserToolSet._shared_executor is None
+            assert any(record.levelno >= logging.ERROR for record in caplog.records), (
+                "Expected an error log when abandoning blocked browser cleanup"
+            )
+        finally:
+            release_loop.set()
+            BrowserToolSet._shared_executor = None
+            real_async_executor.close(timeout=1.0)

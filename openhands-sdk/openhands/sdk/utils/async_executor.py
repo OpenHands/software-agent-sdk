@@ -1,4 +1,5 @@
 import atexit
+import concurrent.futures
 import inspect
 import threading
 import weakref
@@ -99,14 +100,45 @@ class AsyncExecutor:
         else:
             raise TypeError("run_async expects a coroutine or async function")
 
-        # Apply timeout by wrapping in an async function with fail_after
+        # Apply timeout by wrapping in an async function with fail_after AND
+        # enforcing a wall-clock wait on the returned Future so a wedged portal
+        # event loop thread (which cannot advance anyio timers) still times out
+        # on the caller thread rather than blocking indefinitely (#7748).
         if timeout is not None:
+            abandoned = False
+            outcome: concurrent.futures.Future[Any] = concurrent.futures.Future()
 
             async def _with_timeout():
+                if abandoned:
+                    if inspect.iscoroutine(coro):
+                        coro.close()
+                    return None
                 with anyio.fail_after(timeout):
                     return await coro
 
-            return portal.call(_with_timeout)
+            def _runner() -> None:
+                try:
+                    res = portal.call(_with_timeout)
+                except BaseException as exc:
+                    if not outcome.done():
+                        outcome.set_exception(exc)
+                else:
+                    if not outcome.done():
+                        outcome.set_result(res)
+
+            threading.Thread(
+                target=_runner,
+                name=f"{type(self).__qualname__}-run-async",
+                daemon=True,
+            ).start()
+            wall_clock_grace = min(0.25, max(0.02, timeout * 0.1))
+            try:
+                return outcome.result(timeout=timeout + wall_clock_grace)
+            except TimeoutError:
+                abandoned = True
+                raise TimeoutError(
+                    f"AsyncExecutor operation timed out after {timeout}s"
+                ) from None
         else:
 
             async def _execute():
