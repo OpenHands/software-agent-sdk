@@ -19,13 +19,22 @@ from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
 from openhands.sdk.event.condenser import Condensation, CondensationSummaryEvent
 from openhands.sdk.event.llm_convertible import SystemPromptEvent
-from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm import LLM, Message, RouterLLM, TextContent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import observe
 from openhands.sdk.utils import maybe_truncate
 
 
 logger = get_logger(__name__)
+
+
+def condenser_source_llm(llm: LLM) -> LLM:
+    """Resolve the provider used by an agent-derived summarizing condenser."""
+    if isinstance(llm, RouterLLM):
+        # Persist a provider configuration, not the router placeholder. Calls
+        # can then use the condenser's own usage ID rather than the route's.
+        return llm.active_llm or next(iter(llm.llms_for_routing.values()))
+    return llm
 
 
 def _leading_system_prompt_index(events: Sequence[LLMConvertibleEvent]) -> int | None:
