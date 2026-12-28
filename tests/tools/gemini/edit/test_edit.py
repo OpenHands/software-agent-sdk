@@ -152,6 +152,87 @@ def test_edit_multiline_replacement(tmp_path):
     assert test_file.read_text() == "def foo():\n    print('new')\n    return 2\n"
 
 
+def test_edit_preserves_crlf_line_endings(tmp_path):
+    """Editing a CRLF file preserves CRLF line endings on every line (#7350)."""
+    test_file = tmp_path / "script.bat"
+    test_file.write_bytes(b"@echo off\r\nset A=1\r\necho %A%\r\n")
+
+    executor = EditExecutor(workspace_root=str(tmp_path))
+    obs = executor(
+        EditAction(file_path="script.bat", old_string="set A=1", new_string="set A=2")
+    )
+
+    assert not obs.is_error
+    assert obs.replacements_made == 1
+    assert test_file.read_bytes() == b"@echo off\r\nset A=2\r\necho %A%\r\n"
+
+
+def test_edit_multiline_lf_old_string_matches_crlf_and_preserves_crlf(tmp_path):
+    """A multi-line old_string using \\n matches CRLF content and writes CRLF back."""
+    test_file = tmp_path / "script.bat"
+    test_file.write_bytes(b"@echo off\r\nset A=1\r\nset B=2\r\necho done\r\n")
+
+    executor = EditExecutor(workspace_root=str(tmp_path))
+    obs = executor(
+        EditAction(
+            file_path="script.bat",
+            old_string="set A=1\nset B=2",
+            new_string="set A=10\nset B=20",
+        )
+    )
+
+    assert not obs.is_error
+    assert obs.replacements_made == 1
+    assert (
+        test_file.read_bytes()
+        == b"@echo off\r\nset A=10\r\nset B=20\r\necho done\r\n"
+    )
+
+
+def test_edit_preserves_lf_line_endings(tmp_path):
+    """Editing an LF-only file keeps LF-only bytes."""
+    test_file = tmp_path / "script.sh"
+    test_file.write_bytes(b"#!/bin/sh\nA=1\necho $A\n")
+
+    executor = EditExecutor(workspace_root=str(tmp_path))
+    obs = executor(
+        EditAction(file_path="script.sh", old_string="A=1", new_string="A=2")
+    )
+
+    assert not obs.is_error
+    assert test_file.read_bytes() == b"#!/bin/sh\nA=2\necho $A\n"
+
+
+def test_edit_crlf_failed_edit_leaves_bytes_untouched(tmp_path):
+    """A failed edit on a CRLF file leaves its bytes completely untouched."""
+    test_file = tmp_path / "script.bat"
+    original = b"@echo off\r\nset A=1\r\necho %A%\r\n"
+    test_file.write_bytes(original)
+
+    executor = EditExecutor(workspace_root=str(tmp_path))
+    obs = executor(
+        EditAction(file_path="script.bat", old_string="missing", new_string="new")
+    )
+
+    assert obs.is_error
+    assert test_file.read_bytes() == original
+
+
+def test_edit_create_new_file_writes_content_as_is(tmp_path):
+    """Creating a new file writes provided line endings verbatim without translation."""
+    executor = EditExecutor(workspace_root=str(tmp_path))
+    obs = executor(
+        EditAction(
+            file_path="new.bat",
+            old_string="",
+            new_string="@echo off\r\necho hi\r\n",
+        )
+    )
+
+    assert not obs.is_error
+    assert (tmp_path / "new.bat").read_bytes() == b"@echo off\r\necho hi\r\n"
+
+
 def test_declared_resources_locks_on_file_path(fake_conv_state):
     """declared_resources returns a file-path key for per-file locking."""
     tool = EditTool.create(conv_state=fake_conv_state)[0]
