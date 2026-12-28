@@ -231,7 +231,7 @@ RUN --mount=type=cache,target=/home/${USERNAME}/.cache,uid=${UID},gid=${GID} \
     if [ "$ENABLE_VERTEX" = "1" ]; then EXTRA_FLAGS="--extra vertex"; fi; \
     uv python install 3.13 && \
     uv venv --python-preference only-managed --python 3.13 .venv && \
-    uv sync --frozen --no-editable --managed-python --extra boto3 $EXTRA_FLAGS && \
+    uv sync --frozen --no-dev --no-editable --managed-python --extra boto3 $EXTRA_FLAGS && \
     readlink -f .venv/bin/python | grep -q '^/agent-server/uv-managed-python/'
 
 ####################################################################################
@@ -241,14 +241,17 @@ RUN --mount=type=cache,target=/home/${USERNAME}/.cache,uid=${UID},gid=${GID} \
 FROM builder AS binary-builder
 ARG USERNAME UID GID ENABLE_VERTEX
 
-# We need --dev for pyinstaller
+# Only the build group, not dev: PyInstaller bundles every installed package that
+# something imports, even optionally, so dev-only packages (e.g. streamlit's
+# pyarrow) would otherwise ship in the binary.
 RUN --mount=type=cache,target=/home/${USERNAME}/.cache,uid=${UID},gid=${GID} \
     EXTRA_FLAGS=""; \
     if [ "$ENABLE_VERTEX" = "1" ]; then EXTRA_FLAGS="--extra vertex"; fi; \
-    uv sync --frozen --dev --no-editable --extra boto3 $EXTRA_FLAGS
+    uv sync --frozen --no-dev --group build --no-editable --extra boto3 $EXTRA_FLAGS
 
+# --no-sync: a plain `uv run` would sync the default (dev) group back in.
 RUN --mount=type=cache,target=/home/${USERNAME}/.cache,uid=${UID},gid=${GID} \
-    uv run pyinstaller openhands-agent-server/openhands/agent_server/agent-server.spec
+    uv run --no-sync pyinstaller openhands-agent-server/openhands/agent_server/agent-server.spec
 # Fail fast if the expected binary is missing
 RUN test -x /agent-server/dist/openhands-agent-server
 
