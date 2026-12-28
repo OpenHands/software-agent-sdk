@@ -19,7 +19,7 @@ from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
 from openhands.sdk.event.condenser import Condensation, CondensationSummaryEvent
 from openhands.sdk.event.llm_convertible import SystemPromptEvent
-from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm import LLM, Message, RouterLLM, TextContent
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.laminar import observe
 from openhands.sdk.utils import maybe_truncate
@@ -54,10 +54,9 @@ class Reason(Enum):
 class LLMSummarizingCondenser(RollingCondenser):
     """LLM-based condenser that summarizes forgotten events.
 
-    Uses an independent LLM (stored in the `llm` attribute) for generating summaries
-    of forgotten events. The optional `agent_llm` parameter passed to condense() is
-    the LLM used by the agent for token counting purposes, and you should not assume
-    it is the same as the one defined in this condenser.
+    The optional `agent_llm` supplies token limits and, for a condenser built
+    from the agent's router, the active summary route. A separately configured
+    summary LLM remains independent of the agent's model selection.
     """
 
     llm: LLM
@@ -108,6 +107,40 @@ class LLMSummarizingCondenser(RollingCondenser):
         if self.llm.stream and not self.llm.requires_streaming:
             self.llm = self.llm.model_copy(update={"stream": False})
         return self
+
+    def _summary_llm(self, agent_llm: LLM | None, messages: list[Message]) -> LLM:
+        """Resolve the default summarizer at the time of the summary request."""
+        # The default condenser copies the router before the user chooses a
+        # route. Persisted copies can contain just the base model "router".
+        # Use the live selection in both cases, leaving dedicated LLMs alone.
+        if (
+            not isinstance(agent_llm, RouterLLM)
+            or self.llm.usage_id != "condenser"
+            or self.llm.model != agent_llm.model
+            or self.llm.api_key is not None
+            or self.llm.base_url is not None
+        ):
+            return self.llm
+
+        # A separate router can have the same model name. Copies made by the
+        # settings builder share their providers even when a route is added.
+        if isinstance(self.llm, RouterLLM) and any(
+            agent_llm.llms_for_routing.get(name) is not provider
+            for name, provider in self.llm.llms_for_routing.items()
+        ):
+            return self.llm
+
+        route = agent_llm.active_llm
+        if route is None:
+            # Auto mode before the first agent call. Consult the routing policy
+            # without changing the agent's last selected route.
+            route = agent_llm.llms_for_routing[agent_llm.select_llm(messages)]
+        return route.model_copy(
+            update={
+                "usage_id": self.llm.usage_id,
+                "stream": route.stream and route.requires_streaming,
+            }
+        )
 
     def handles_condensation_requests(self) -> bool:
         return True
@@ -230,6 +263,7 @@ class LLMSummarizingCondenser(RollingCondenser):
         forgotten_events: Sequence[LLMConvertibleEvent],
         summary_offset: int,
         max_event_str_length: int | None = None,
+        agent_llm: LLM | None = None,
     ) -> Condensation:
         """Generate a condensation by using the condenser's LLM to summarize forgotten
         events.
@@ -239,6 +273,7 @@ class LLMSummarizingCondenser(RollingCondenser):
             summary_offset: The index where the summary event should be inserted.
             max_event_str_length: Optional maximum length for each event string. If
                 provided, event strings longer than this will be truncated.
+            agent_llm: Supplies the live route for the default routed condenser.
 
         Returns:
             Condensation: The generated condensation object.
@@ -259,7 +294,9 @@ class LLMSummarizingCondenser(RollingCondenser):
         # Do not pass extra_body explicitly. The LLM handles forwarding
         # litellm_extra_body only when it is non-empty.
         try:
-            llm_response = self.llm.generate(messages=messages, store=False)
+            llm_response = self._summary_llm(agent_llm, messages).generate(
+                messages=messages, store=False
+            )
         except Exception as e:
             raise NoCondensationAvailableException(
                 f"Summarization LLM call failed: {e}"
@@ -375,7 +412,7 @@ class LLMSummarizingCondenser(RollingCondenser):
     def hard_context_reset(
         self,
         view: View,
-        agent_llm: LLM | None = None,  # noqa: ARG002
+        agent_llm: LLM | None = None,
     ) -> Condensation | None:
         """Perform a hard context reset by summarizing all events in the view.
 
@@ -400,6 +437,7 @@ class LLMSummarizingCondenser(RollingCondenser):
                     forgotten_events=forgotten_events,
                     summary_offset=summary_offset,
                     max_event_str_length=max_event_str_length,
+                    agent_llm=agent_llm,
                 )
             except Exception as e:
                 # If we haven't set a max_event_str_length yet, set it as the largest
@@ -456,6 +494,7 @@ class LLMSummarizingCondenser(RollingCondenser):
         return self._generate_condensation(
             forgotten_events=forgotten_events,
             summary_offset=summary_offset,
+            agent_llm=agent_llm,
         )
 
     # ------------------------------------------------------------------
@@ -467,6 +506,7 @@ class LLMSummarizingCondenser(RollingCondenser):
         forgotten_events: Sequence[LLMConvertibleEvent],
         summary_offset: int,
         max_event_str_length: int | None = None,
+        agent_llm: LLM | None = None,
     ) -> Condensation:
         """Async variant of :meth:`_generate_condensation`."""
         assert len(forgotten_events) > 0, "No events to condense."
@@ -479,7 +519,9 @@ class LLMSummarizingCondenser(RollingCondenser):
         messages = self._build_summary_messages(event_strings)
 
         try:
-            llm_response = await self.llm.agenerate(messages=messages, store=False)
+            llm_response = await self._summary_llm(agent_llm, messages).agenerate(
+                messages=messages, store=False
+            )
         except Exception as e:
             raise NoCondensationAvailableException(
                 f"Summarization LLM call failed: {e}"
@@ -529,12 +571,13 @@ class LLMSummarizingCondenser(RollingCondenser):
         return await self._agenerate_condensation(
             forgotten_events=forgotten_events,
             summary_offset=summary_offset,
+            agent_llm=agent_llm,
         )
 
     async def ahard_context_reset(
         self,
         view: View,
-        agent_llm: LLM | None = None,  # noqa: ARG002
+        agent_llm: LLM | None = None,
     ) -> Condensation | None:
         """Async variant of :meth:`hard_context_reset`."""
         # Preserve the leading SystemPromptEvent (see hard_context_reset).
@@ -552,6 +595,7 @@ class LLMSummarizingCondenser(RollingCondenser):
                     forgotten_events=forgotten_events,
                     summary_offset=summary_offset,
                     max_event_str_length=max_event_str_length,
+                    agent_llm=agent_llm,
                 )
             except Exception as e:
                 if max_event_str_length is None:
