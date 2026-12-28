@@ -37,6 +37,30 @@ def create_test_event(event_id: str, content: str = "Test content") -> MessageEv
     return event
 
 
+@pytest.mark.parametrize(
+    "event_id",
+    ["01ARZ3NDEKTSV4RRFFQ69G5FAV", "01arz3ndektsv4rrffq69g5fav", "7" + "Z" * 25],
+)
+def test_event_log_reloads_ulid(tmp_path: Path, event_id: str):
+    fs = LocalFileStore(root=str(tmp_path))
+    writer = EventLog(fs)
+    peer = EventLog(fs)
+    writer.append(create_test_event(event_id))
+
+    # Appending from a stale writer must count the ULID before choosing a seq.
+    child = create_test_event("feed0001").model_copy(update={"parent_id": event_id})
+    assert peer.append(child) == 1
+    reloaded = EventLog(fs)
+    assert [e.id for e in reloaded] == [event_id, child.id]
+    assert reloaded.get_seq(1) == 1
+    assert [e.id for e in reloaded.path_to_root(child.id)] == [event_id, child.id]
+
+
+@pytest.mark.parametrize("event_id", ["8" + "Z" * 25, "0" + "Z" * 24, "0" + "I" * 25])
+def test_event_log_ignores_non_ulid_names(event_id: str):
+    assert not EVENT_NAME_RE.match(EVENT_FILE_PATTERN.format(idx=0, event_id=event_id))
+
+
 def test_event_log_empty_initialization():
     """Test EventLog with empty file store."""
     fs = InMemoryFileStore()
