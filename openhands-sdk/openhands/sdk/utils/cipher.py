@@ -14,7 +14,7 @@ next time they are saved.
 """
 
 import hashlib
-from base64 import urlsafe_b64encode
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Iterable
 from typing import Final
 
@@ -25,6 +25,26 @@ from pydantic import SecretStr
 # Fernet token prefix used to distinguish ciphertext from legacy plaintext.
 # Do not shorten: a 5-char prefix collides with realistic base64 plaintext.
 FERNET_TOKEN_PREFIX: Final[str] = "gAAAAA"
+
+
+def has_fernet_layout(value: str) -> bool:
+    """Whether ``value`` is laid out as a Fernet token: URL-safe base64 of a
+    version byte, a timestamp, an IV, whole cipher blocks and an HMAC.
+
+    Stricter than the prefix: a plain value that only starts like a token is
+    not one. A token of another system does pass, whatever key it is under.
+    So does a token with a stray character outside the base64 alphabet in
+    it, because the cipher skips such characters and still reads it.
+    """
+    if not value.startswith(FERNET_TOKEN_PREFIX):
+        return False
+    try:
+        # Decode the bytes the cipher decodes, not the text: decoding the
+        # text refuses a character outside ASCII that the cipher skips.
+        raw = urlsafe_b64decode(value.encode())
+    except ValueError:  # not base64, or a lone surrogate
+        return False
+    return len(raw) >= 73 and (len(raw) - 57) % 16 == 0
 
 
 class Cipher:

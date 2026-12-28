@@ -3,10 +3,11 @@
 import hashlib
 from base64 import b64encode, urlsafe_b64encode
 
+import pytest
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
 
-from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.utils.cipher import FERNET_TOKEN_PREFIX, Cipher, has_fernet_layout
 
 
 def test_cipher_encrypt_decrypt():
@@ -274,3 +275,75 @@ def test_cipher_without_the_old_key_cannot_decrypt():
 def test_cipher_previous_keys_drop_blanks_and_the_current_key():
     cipher = Cipher("k", previous_keys=["", "  ", "k", "a", "a", "b"])
     assert cipher.previous_keys == ("a", "b")
+
+
+def _starts_like_a_token(raw_length: int) -> str:
+    """URL-safe base64 of ``raw_length`` bytes that begins with the Fernet
+    version byte, so the text starts with the token prefix."""
+    return urlsafe_b64encode(b"\x80" + bytes(raw_length - 1)).decode("ascii")
+
+
+@pytest.mark.parametrize("plaintext_length", [0, 15, 16, 1000])
+def test_has_fernet_layout_accepts_what_the_cipher_writes(plaintext_length):
+    token = Cipher("a-key").encrypt(SecretStr("x" * plaintext_length))
+
+    assert token is not None
+    assert has_fernet_layout(token)
+
+
+def test_has_fernet_layout_accepts_a_token_under_another_key():
+    token = Fernet(Fernet.generate_key()).encrypt(b"their-value").decode("ascii")
+
+    assert has_fernet_layout(token)
+
+
+@pytest.mark.parametrize(
+    "alter",
+    [
+        lambda token: token[:40] + "\u00e9" + token[40:],
+        lambda token: token + "\u00a0",
+        lambda token: token[:50] + "\u200b" + token[50:],
+    ],
+    ids=["e-acute-inside", "no-break-space-appended", "zero-width-space-inside"],
+)
+def test_has_fernet_layout_accepts_a_token_the_cipher_still_reads(alter):
+    """The cipher skips what is outside the base64 alphabet, so it still
+    reads such a token: it is an encrypted value."""
+    cipher = Cipher("a-key")
+    token = cipher.encrypt(SecretStr("value"))
+    assert token is not None
+    altered = alter(token)
+
+    assert cipher.try_decrypt_str(altered) == "value"
+    assert has_fernet_layout(altered)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "plain-value",
+        FERNET_TOKEN_PREFIX,
+        FERNET_TOKEN_PREFIX + "tenant",
+        FERNET_TOKEN_PREFIX + "B",
+        FERNET_TOKEN_PREFIX + "-ten\u00e9nt-7",
+        FERNET_TOKEN_PREFIX + "\ud800" + "A" * 94,
+        _starts_like_a_token(57),
+        _starts_like_a_token(72),
+        _starts_like_a_token(75),
+    ],
+    ids=[
+        "empty",
+        "plain",
+        "prefix-alone",
+        "short-look-alike",
+        "not-base64",
+        "look-alike-outside-ascii",
+        "lone-surrogate",
+        "header-and-hmac-without-a-cipher-block",
+        "one-byte-short-of-the-shortest-token",
+        "not-whole-cipher-blocks",
+    ],
+)
+def test_has_fernet_layout_rejects_a_string_that_cannot_be_a_token(value):
+    assert not has_fernet_layout(value)
