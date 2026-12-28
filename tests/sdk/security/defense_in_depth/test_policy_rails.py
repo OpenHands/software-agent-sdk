@@ -121,6 +121,8 @@ class TestPolicyRailAnalyzer:
         ('bash +c "$SCRIPT"', SecurityRisk.UNKNOWN),
         ("bash -oc errexit 'dd of=/dev/sda'", SecurityRisk.UNKNOWN),
         ("env -- - dd of=/dev/sda", SecurityRisk.HIGH),
+        pytest.param("rm --recur --force /", SecurityRisk.HIGH, id="abbreviated_rm"),
+        pytest.param("RM -r --forc /", SecurityRisk.HIGH, id="abbreviated_rm_casefold"),
     ],
 )
 def test_command_selection_at_analyzer_boundary(
