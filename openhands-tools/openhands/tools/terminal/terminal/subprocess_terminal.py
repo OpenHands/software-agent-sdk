@@ -29,6 +29,7 @@ from openhands.sdk.logger import get_logger
 from openhands.tools.terminal.constants import (
     CMD_OUTPUT_PS1_BEGIN,
     CMD_OUTPUT_PS1_END,
+    DISABLE_COMPLETION_COMMAND,
     HISTORY_LIMIT,
     TMUX_SESSION_HEIGHT,
     TMUX_SESSION_WIDTH,
@@ -205,7 +206,8 @@ class SubprocessTerminal(TerminalInterface):
         # Configure bash: disable history expansion, set up PS1/PS2 prompts
         marker = f"__OH_READY_{uuid.uuid4().hex}__"
         init_cmd = (
-            f"set +H; export PROMPT_COMMAND='export PS1=\"{self.PS1}\"'; "
+            f"set +H; {DISABLE_COMPLETION_COMMAND}; "
+            f"export PROMPT_COMMAND='export PS1=\"{self.PS1}\"'; "
             f"export PS2=\"\"; printf '%s%s\\n' '{marker[:16]}' '{marker[16:]}'"
         ).encode("utf-8", "ignore")
         try:
