@@ -673,7 +673,7 @@ RUN set -eux; \
     # Install Docker Engine, containerd, and Docker Compose
     for attempt in 1 2 3 4 5; do \
         apt-get ${APT_OPTS} update \
-            && apt-get ${APT_OPTS} install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
+            && apt-get ${APT_OPTS} install -y --no-install-recommends docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
             && break; \
         if [ "$attempt" = 5 ]; then echo "apt failed after 5 attempts" >&2; exit 1; fi; \
         echo "apt attempt $attempt failed; retrying in 30s" >&2; sleep 30; \
@@ -711,7 +711,7 @@ RUN set -eux; \
         > /etc/apt/sources.list.d/github-cli.list; \
     for attempt in 1 2 3 4 5; do \
         apt-get ${APT_OPTS} update \
-            && apt-get ${APT_OPTS} install -y gh \
+            && apt-get ${APT_OPTS} install -y --no-install-recommends gh \
             && break; \
         if [ "$attempt" = 5 ]; then echo "apt failed after 5 attempts" >&2; exit 1; fi; \
         echo "apt attempt $attempt failed; retrying in 30s" >&2; sleep 30; \
