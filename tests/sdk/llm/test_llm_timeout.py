@@ -90,9 +90,10 @@ class TestLLMTimeoutDefaults:
             LLM(model="gpt-4o-mini", usage_id="test-llm", timeout=-1)
 
     def test_timeout_accepts_zero(self):
-        """Test that zero timeout is valid (immediate timeout)."""
+        """Test that zero timeout is valid and disables the timeout."""
         llm = LLM(model="gpt-4o-mini", usage_id="test-llm", timeout=0)
         assert llm.timeout == 0
+        assert llm.stream_idle_timeout == 0
 
 
 class TestLLMTimeoutPassthrough:
@@ -420,7 +421,7 @@ async def test_transport_timeout_survives_both_timeout_layers(
 
 @pytest.mark.asyncio
 async def test_async_hard_timeout_expires_active_attempt() -> None:
-    llm = _streaming_llm("http://127.0.0.1", timeout=0, num_retries=1)
+    llm = _streaming_llm("http://127.0.0.1", timeout=1, num_retries=1)
 
     async def never_finishes() -> None:
         await asyncio.Event().wait()
@@ -594,3 +595,167 @@ def test_non_timeout_errors_are_reraised_unchanged() -> None:
 
     with pytest.raises(LLMNoResponseError, match="^empty response$"):
         empty()
+
+
+@asynccontextmanager
+async def _delayed_chat_completion_server(delay: float) -> AsyncIterator[str]:
+    async def completion(request: web.Request) -> web.Response:
+        await request.json()
+        await asyncio.sleep(delay)
+        return web.json_response(
+            {
+                "id": "chatcmpl-delayed",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/chat/completions", completion)
+    runner = web.AppRunner(app, shutdown_timeout=0.01)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    address = runner.addresses[0]
+    assert isinstance(address, tuple)
+    port = address[1]
+    assert isinstance(port, int)
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        await runner.cleanup()
+
+
+def _zero_retry_llm(base_url: str | None = None, **kwargs) -> LLM:
+    return LLM(
+        model="openai/test-model",
+        api_key=SecretStr("test-key"),
+        base_url=base_url,
+        usage_id="timeout-test",
+        num_retries=0,
+        retry_min_wait=0,
+        retry_max_wait=0,
+        retry_multiplier=0,
+        **kwargs,
+    )
+
+
+def test_zero_timeout_passed_to_litellm_as_disabled() -> None:
+    from litellm.types.utils import (
+        Choices,
+        Message as LiteLLMMessage,
+        ModelResponse,
+        Usage,
+    )
+
+    mock_response = ModelResponse(
+        id="test-id",
+        choices=[
+            Choices(
+                finish_reason="stop",
+                index=0,
+                message=LiteLLMMessage(content="Test response", role="assistant"),
+            )
+        ],
+        created=1234567890,
+        model="gpt-4o-mini",
+        object="chat.completion",
+        usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+    )
+    with patch(
+        "openhands.sdk.llm.llm.litellm_completion", return_value=mock_response
+    ) as mock_completion:
+        llm = LLM(
+            model="gpt-4o-mini",
+            api_key=SecretStr("test_key"),
+            usage_id="test-llm",
+            timeout=0,
+        )
+        llm.completion(
+            messages=[Message(role="user", content=[TextContent(text="Hello")])]
+        )
+
+    assert mock_completion.call_args[1]["timeout"] is None
+
+
+@pytest.mark.asyncio
+async def test_zero_timeout_disables_async_completion_timeout() -> None:
+    async with _delayed_chat_completion_server(0.3) as base_url:
+        result = await _zero_retry_llm(base_url, timeout=0).acompletion(
+            messages=[Message(role="user", content=[TextContent(text="Hello")])]
+        )
+
+    content = result.message.content[0]
+    assert isinstance(content, TextContent)
+    assert content.text == "ok"
+
+
+@pytest.mark.asyncio
+async def test_zero_timeout_disables_sync_completion_timeout() -> None:
+    async with _delayed_chat_completion_server(0.5) as base_url:
+        result = await asyncio.to_thread(
+            _zero_retry_llm(base_url, timeout=0).completion,
+            messages=[Message(role="user", content=[TextContent(text="Hello")])],
+        )
+
+    content = result.message.content[0]
+    assert isinstance(content, TextContent)
+    assert content.text == "ok"
+
+
+async def _slow_then_chunk() -> AsyncIterator[str]:
+    await asyncio.sleep(0.05)
+    yield "chunk"
+
+
+async def _consume_through_stream_timers(llm: LLM) -> list[str]:
+    async def consume() -> list[str]:
+        return [item async for item in llm._aiter_with_idle_timeout(_slow_then_chunk())]
+
+    wrapped = llm._async_hard_timeout_decorator()(consume)
+    return await wrapped()
+
+
+@pytest.mark.asyncio
+async def test_zero_timeout_disables_derived_stream_idle_timeout() -> None:
+    llm = LLM(model="gpt-4o-mini", usage_id="test-llm", timeout=0)
+    assert llm.stream_idle_timeout == 0
+
+    assert await _consume_through_stream_timers(llm) == ["chunk"]
+
+
+@pytest.mark.asyncio
+async def test_zero_stream_idle_timeout_disables_idle_timer() -> None:
+    llm = LLM(
+        model="gpt-4o-mini",
+        usage_id="test-llm",
+        timeout=300,
+        stream_idle_timeout=0,
+    )
+
+    assert await _consume_through_stream_timers(llm) == ["chunk"]
+
+
+@pytest.mark.asyncio
+async def test_sync_positive_timeout_raises_timeout_error() -> None:
+    async with _delayed_chat_completion_server(1.5) as base_url:
+        llm = _zero_retry_llm(base_url, timeout=1)
+
+        with pytest.raises(LLMTimeoutError):
+            await asyncio.to_thread(
+                llm.completion,
+                messages=[Message(role="user", content=[TextContent(text="Hello")])],
+            )
