@@ -229,7 +229,8 @@ async def install_canvas_extension_endpoint(
         )
         manager.invalidate_approval(info.name)
         return InstalledCanvasExtensionResponse.from_info(
-            info, get_installed_canvas_extension_manifest(info.name)
+            info,
+            await asyncio.to_thread(get_installed_canvas_extension_manifest, info.name),
         )
     except FileExistsError:
         raise Conflict(
@@ -313,7 +314,9 @@ async def set_canvas_extension_enabled_endpoint(
             return UpdateCanvasExtensionStateResponse(
                 name=extension_name, enabled=False
             )
-        manifest = get_installed_canvas_extension_manifest(extension_name)
+        manifest = await asyncio.to_thread(
+            get_installed_canvas_extension_manifest, extension_name
+        )
         # Legacy toggle-only clients must not implicitly download or execute code.
         if (
             manifest
@@ -325,8 +328,8 @@ async def set_canvas_extension_enabled_endpoint(
             )
         ):
             try:
-                if not request.revision or request.revision != manager.revision(
-                    extension_name
+                if not request.revision or request.revision != await asyncio.to_thread(
+                    manager.revision, extension_name
                 ):
                     raise ValueError(
                         "Review and approve the current revision before enabling"
