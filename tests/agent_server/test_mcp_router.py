@@ -7,8 +7,10 @@ import base64
 import json
 import logging
 import sys
+import threading
 import time
 from collections.abc import Generator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
 import httpx
@@ -1494,3 +1496,91 @@ def test_mcp_oauth_callback_rejects_malformed_url_with_400(
     finally:
         with _oauth_probe_jobs_lock:
             _oauth_probe_jobs.clear()
+
+
+# ---------------------------------------------------------------------------
+# Rejected credentials
+# ---------------------------------------------------------------------------
+
+
+class _StatusOnlyHandler(BaseHTTPRequestHandler):
+    """Answers every request with ``server.status`` and a JSON body."""
+
+    def _answer(self) -> None:
+        body = b'{"message": "Bad credentials"}'
+        self.send_response(self.server.status)  # type: ignore[attr-defined]
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = _answer
+    do_POST = _answer
+    do_DELETE = _answer
+
+    def log_message(self, format, *args) -> None:  # noqa: A002
+        pass
+
+
+@pytest.fixture
+def status_server():
+    servers: list[ThreadingHTTPServer] = []
+
+    def start(status: int) -> str:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _StatusOnlyHandler)
+        server.status = status  # type: ignore[attr-defined]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return f"http://127.0.0.1:{server.server_address[1]}/mcp"
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("transport", ["http", "sse"])
+@pytest.mark.parametrize("status", [401, 403])
+def test_mcp_test_rejected_credentials_are_classified(
+    client: TestClient, status_server, transport: str, status: int
+):
+    """A 401/403 from a remote server is reported with its HTTP status.
+
+    The status lets a client tell a rejected token from an unreachable server;
+    on streamable HTTP the MCP client itself reports neither.
+    """
+    url = status_server(status)
+    response = client.post(
+        "/api/mcp/test",
+        json={
+            "server": {
+                "transport": transport,
+                "url": url,
+                "auth": {"strategy": "api_key", "value": "wrong-token"},
+            },
+            "timeout": 10.0,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ok"] is False
+    assert body["http_status"] == status, body
+    assert body["error_kind"] in {"connection", "unknown"}
+    assert str(status) in body["error"]
+    assert "wrong-token" not in body["error"]
+
+
+def test_mcp_test_server_error_has_no_credentials_status(
+    client: TestClient, status_server
+):
+    url = status_server(500)
+    response = client.post(
+        "/api/mcp/test",
+        json={"server": {"transport": "http", "url": url}, "timeout": 10.0},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ok"] is False
+    assert body.get("http_status") is None

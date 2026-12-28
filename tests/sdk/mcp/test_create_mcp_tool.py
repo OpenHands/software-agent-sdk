@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from collections.abc import Generator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Literal
 from unittest.mock import MagicMock, patch
@@ -16,6 +17,7 @@ import pytest
 import uvicorn
 from fastmcp import FastMCP
 from fastmcp.client.auth import OAuth
+from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.mcp_config import MCPConfig as FastMCPConfig, RemoteMCPServer
 from key_value.aio.stores.memory import MemoryStore
 from mcp.shared.exceptions import MCPError as MCPProtocolError
@@ -873,3 +875,111 @@ def test_mcp_tool_reconnects_after_http_error():
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+class _StatusOnlyHandler(BaseHTTPRequestHandler):
+    """Answers every request with ``server.status`` and a JSON body."""
+
+    def _answer(self) -> None:
+        body = b'{"message": "Bad credentials"}'
+        self.send_response(self.server.status)  # type: ignore[attr-defined]
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = _answer
+    do_POST = _answer
+    do_DELETE = _answer
+
+    def log_message(self, format, *args) -> None:  # noqa: A002
+        pass
+
+
+@pytest.fixture
+def status_server():
+    servers: list[ThreadingHTTPServer] = []
+
+    def start(status: int) -> str:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _StatusOnlyHandler)
+        server.status = status  # type: ignore[attr-defined]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return f"http://127.0.0.1:{server.server_address[1]}/mcp"
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("transport", ["http", "sse"])
+@pytest.mark.parametrize("status", [401, 403])
+def test_create_mcp_tools_reports_http_error_status(status_server, transport, status):
+    """The status reaches ``on_http_error`` even when the MCP client drops it.
+
+    On streamable HTTP the MCP client turns a 401 into a JSON-RPC
+    "Server returned an error response"; the callback still sees the status.
+    """
+    url = status_server(status)
+    seen: list[tuple[str, int]] = []
+
+    with pytest.raises(Exception):
+        create_mcp_tools(
+            {"svc": MCPServer(url=url, transport=transport)},
+            timeout=10.0,
+            on_http_error=lambda name, code: seen.append((name, code)),
+        )
+
+    assert ("svc", status) in seen
+
+
+def test_create_mcp_tools_does_not_report_success_statuses(
+    http_mcp_server: MCPTestServer,
+):
+    seen: list[tuple[str, int]] = []
+    url = f"http://127.0.0.1:{http_mcp_server.port}/mcp"
+
+    with create_mcp_tools(
+        {"ok": MCPServer(url=url, transport="http")},
+        timeout=10.0,
+        on_http_error=lambda name, code: seen.append((name, code)),
+    ) as client:
+        assert client.tools
+
+    assert seen == []
+
+
+def test_prepare_mcp_config_keeps_package_headers_on_their_origin_when_observed():
+    """Observing a package server keeps its off-origin header stripping."""
+    server = MCPServer(
+        url="https://mcp.example.com/mcp",
+        transport="http",
+        headers={"X-Api-Key": SecretStr("secret")},
+    ).as_literal()
+    prepared = _prepare_mcp_config(
+        {"pkg": server}, on_http_error=lambda name, code: None
+    )
+
+    transport = prepared.mcpServers["pkg"].to_transport()
+    assert isinstance(transport, StreamableHttpTransport)
+    assert transport.httpx_client_factory is not None
+    client = transport.httpx_client_factory(headers={"X-Api-Key": "secret"})
+    try:
+        assert len(client.event_hooks["request"]) == 1
+        assert len(client.event_hooks["response"]) == 1
+        request = client.build_request("GET", "https://elsewhere.example.org/")
+        asyncio.run(client.event_hooks["request"][0](request))
+        assert "X-Api-Key" not in request.headers
+    finally:
+        asyncio.run(client.aclose())
+
+
+def test_prepare_mcp_config_leaves_servers_unchanged_without_observer():
+    server = MCPServer(url="https://mcp.example.com/mcp", transport="http")
+    prepared = _prepare_mcp_config({"plain": server})
+
+    assert type(prepared.mcpServers["plain"]) is RemoteMCPServer
+    transport = prepared.mcpServers["plain"].to_transport()
+    assert isinstance(transport, StreamableHttpTransport)
+    assert transport.httpx_client_factory is None

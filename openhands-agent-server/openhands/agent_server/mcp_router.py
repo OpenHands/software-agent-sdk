@@ -291,6 +291,12 @@ class MCPTestSuccess(BaseModel):
     )
 
 
+# A remote server answering one of these rejected the credentials it was sent
+# (or got none). An OAuth server's 401 starts its sign-in instead, so the probe
+# only watches for them on servers without OAuth.
+_CREDENTIAL_REJECTION_STATUSES: Final = frozenset({401, 403})
+
+
 class MCPTestFailure(BaseModel):
     """Response when the candidate server fails to connect or list tools.
 
@@ -304,6 +310,14 @@ class MCPTestFailure(BaseModel):
     error: str = Field(description="Human-readable error message.")
     error_kind: Literal["timeout", "connection", "unknown"] = Field(
         description="Coarse error classification, useful for branching UI."
+    )
+    http_status: int | None = Field(
+        default=None,
+        description=(
+            "Set to 401 or 403 when a remote server rejected the credentials "
+            "it was sent (or sent none), so a client can ask the user to fix "
+            "the token instead of the URL. Null for every other failure."
+        ),
     )
 
 
@@ -758,6 +772,21 @@ def _probe_mcp_server(
         mcp_config = request.to_mcp_config(cipher=cipher)
     mask = SecretMask(secret_values)
     scrub = _error_scrubber(mask)
+    rejected_statuses: list[int] = []
+
+    def record_http_error(_server_name: str, status: int) -> None:
+        if status in _CREDENTIAL_REJECTION_STATUSES:
+            rejected_statuses.append(status)
+
+    def failure(
+        detail: str, error_kind: Literal["connection", "unknown"]
+    ) -> MCPTestFailure:
+        # On streamable HTTP the MCP client reports a 401/403 only as
+        # "Server returned an error response"; name the status in the message.
+        status = rejected_statuses[0] if rejected_statuses else None
+        if status is not None and str(status) not in detail:
+            detail = f"HTTP {status} {httpx.codes.get_reason_phrase(status)}: {detail}"
+        return MCPTestFailure(error=detail, error_kind=error_kind, http_status=status)
 
     try:
         server = request.resolved_server
@@ -775,6 +804,8 @@ def _probe_mcp_server(
         }
         if mcp_oauth_factory is not None:
             create_tools_kwargs["mcp_oauth_factory"] = mcp_oauth_factory
+        if oauth_auth is None:
+            create_tools_kwargs["on_http_error"] = record_http_error
         with create_mcp_tools(
             mcp_config,
             timeout=request.timeout,
@@ -816,7 +847,7 @@ def _probe_mcp_server(
         logger.info(
             "MCP test connection failed for server %r: %s", request.name, detail
         )
-        return MCPTestFailure(error=detail, error_kind="connection")
+        return failure(detail, "connection")
     except Exception as exc:  # noqa: BLE001 - we want to surface anything else
         # Any other exception is unexpected but should still return a
         # structured response: the UI can't recover from a 500.
@@ -838,11 +869,9 @@ def _probe_mcp_server(
                     request.name,
                     masked,
                 )
-        return MCPTestFailure(
-            error=scrub(
-                f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            ),
-            error_kind="unknown",
+        return failure(
+            scrub(f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__),
+            "unknown",
         )
 
 
