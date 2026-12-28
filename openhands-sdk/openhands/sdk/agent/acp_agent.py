@@ -4449,6 +4449,20 @@ class ACPAgent(AgentBase):
         on_event(MessageEvent(source="agent", llm_message=error_message))
         state.transition(ConversationExecutionStatus.ERROR, "ACP prompt timed out")
 
+    async def _aresolve_secrets_for_masking(
+        self, conversation: LocalConversation
+    ) -> None:
+        """Resolve uncached secret sources off the event loop.
+
+        ``mask_secrets_in_output`` resolves uncached sources first, and a
+        ``LookupSecret`` does that with a blocking HTTP request. Run it in a
+        thread before masking on the loop, as ``Agent`` does: values found here
+        are cached and failed lookups back off, so masking does no lookup.
+        """
+        registry = conversation.state.secret_registry
+        async with conversation._released_state_lock_during_io():
+            await asyncio.to_thread(registry.resolve_uncached_values)
+
     def _emit_turn_error(
         self,
         exc: BaseException,
@@ -4946,6 +4960,7 @@ class ACPAgent(AgentBase):
 
             elapsed = time.monotonic() - t0
             logger.info("ACP prompt returned in %.1fs (async)", elapsed)
+            await self._aresolve_secrets_for_masking(conversation)
             # ``on_event`` may be LocalConversation._on_event_with_state_lock,
             # which re-acquires this same FIFOLock. This is safe because astep()
             # finalization runs on the event-loop thread and FIFOLock is
@@ -4997,6 +5012,7 @@ class ACPAgent(AgentBase):
             try:
                 await self._arequest_session_cancel()
                 drain_result = await self._drain_cancelled_prompt(prompt_future)
+                await self._aresolve_secrets_for_masking(conversation)
             except asyncio.CancelledError:
                 with state:
                     elapsed = time.monotonic() - t0
@@ -5021,6 +5037,7 @@ class ACPAgent(AgentBase):
                     self._emit_turn_timeout(elapsed, state, on_event)
                     self._restart_session_on_next_turn = True
         except Exception as e:
+            await self._aresolve_secrets_for_masking(conversation)
             with state:
                 self._emit_turn_error(e, state, on_event)
             raise

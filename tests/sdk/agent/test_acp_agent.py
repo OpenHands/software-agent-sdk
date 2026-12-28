@@ -24,7 +24,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 from acp.exceptions import RequestError as ACPRequestError
 from acp.schema import NewSessionResponse, PromptResponse
-from pydantic import SecretStr
+from pydantic import PrivateAttr, SecretStr
 
 import openhands.sdk.agent.acp_agent as acp_agent_module
 import openhands.sdk.agent.acp_file_credentials as acp_file_credentials_module
@@ -128,6 +128,25 @@ class _FakeLookupSecret(SecretSource):
     stored_value: str
 
     def get_value(self) -> str | None:
+        return self.stored_value
+
+
+class _BlockingLookupSecret(SecretSource):
+    """``LookupSecret`` stand-in whose lookup blocks until the test releases it.
+
+    ``_released`` records whether the release came in while the lookup waited,
+    which the caller's event loop can only do if the lookup is not running on
+    it. Module scope for the same reason as ``_FakeLookupSecret``.
+    """
+
+    stored_value: str
+    _entered: threading.Event = PrivateAttr(default_factory=threading.Event)
+    _release: threading.Event = PrivateAttr(default_factory=threading.Event)
+    _released: list[bool] = PrivateAttr(default_factory=list)
+
+    def get_value(self) -> str | None:
+        self._entered.set()
+        self._released.append(self._release.wait(2.0))
         return self.stored_value
 
 
@@ -2601,6 +2620,72 @@ class TestACPAgentAstep:
             f"expected one ConversationErrorEvent, got {emitted}"
         )
         assert conversation.state.execution_status == ConversationExecutionStatus.ERROR
+
+    @pytest.mark.parametrize("prompt_fails", [True, False], ids=["error", "finish"])
+    def test_astep_masks_turn_output_without_lookup_on_caller_loop(
+        self, tmp_path, prompt_fails
+    ):
+        """Masking a turn's output must not resolve a secret on the caller loop.
+
+        A ``LookupSecret`` resolves with a blocking HTTP request, so a lookup
+        there stalls every request the agent-server serves on that loop (#7759).
+        """
+        agent = _make_agent()
+        conversation = self._make_conversation_with_message(tmp_path)
+        secret = _BlockingLookupSecret(stored_value="s3cr3t-value")
+        conversation.state.secret_registry.update_secrets({"SLOW_TOKEN": secret})
+        emitted: list = []
+
+        mock_client = _OpenHandsACPBridge()
+        mock_client.get_turn_usage_update = MagicMock(return_value=object())
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "test-session"
+
+        async def _fake_prompt(session_id, prompt):  # noqa: ARG001
+            if prompt_fails:
+                raise RuntimeError("upstream echoed s3cr3t-value")
+            mock_client.accumulated_text.append("token is s3cr3t-value")
+            return None
+
+        _agent_conn(agent).prompt = _fake_prompt
+
+        async def _run() -> None:
+            task = asyncio.create_task(
+                agent.astep(conversation, on_event=emitted.append)
+            )
+            assert await asyncio.to_thread(secret._entered.wait, 5.0)
+            secret._release.set()
+            if prompt_fails:
+                with pytest.raises(RuntimeError, match="upstream echoed"):
+                    await task
+            else:
+                await task
+
+        executor = AsyncExecutor()
+        try:
+            agent._executor = executor
+            asyncio.run(_run())
+        finally:
+            executor.close()
+
+        assert secret._released == [True]
+        if prompt_fails:
+            message = next(e for e in emitted if isinstance(e, MessageEvent))
+            error = next(e for e in emitted if isinstance(e, ConversationErrorEvent))
+            content = message.llm_message.content[0]
+            assert isinstance(content, TextContent)
+            texts = [content.text, error.detail]
+            expected_status = ConversationExecutionStatus.ERROR
+        else:
+            action = next(e for e in emitted if isinstance(e, ActionEvent))
+            assert isinstance(action.action, FinishAction)
+            texts = [action.action.message]
+            expected_status = ConversationExecutionStatus.FINISHED
+        for text in texts:
+            assert "s3cr3t-value" not in text
+            assert "<secret-hidden>" in text
+        assert conversation.state.execution_status == expected_status
 
     def test_astep_times_out_when_idle_with_inflight_tool_call(self, tmp_path):
         """The idle timeout fires when a tool call hangs with no further updates.
