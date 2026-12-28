@@ -27,11 +27,13 @@ VERIFIED_OPENAI_MODELS = [
     "gpt-5.2-codex",
 ]
 
-# Opus: 5.5 and 5. Sonnet: 5.5 and 5. Haiku: 5.5 and 4.5.
+# Opus: 5.6, 5.5 and 5. Sonnet: 5.6, 5.5 and 5. Haiku: 5.5 and 4.5.
 # Fable: 5.2 and 5.1; 5 remains available for existing users.
 VERIFIED_ANTHROPIC_MODELS = [
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-haiku-5-5",
@@ -47,9 +49,10 @@ VERIFIED_MISTRAL_MODELS = [
     "devstral-medium-2512",
 ]
 
-# Gemini 4: Argon, Carbon, Hydrogen and Neon. Pro: 3.1. Flash: 3.8 and 3.7.
-# Flash-lite: 3.5 and 3.1.
+# Gemini: Helium and 4 (Argon, Carbon, Hydrogen and Neon). Pro: 3.1.
+# Flash: 3.8 and 3.7. Flash-lite: 3.5 and 3.1.
 VERIFIED_GEMINI_MODELS = [
+    "gemini-helium",
     "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
@@ -130,7 +133,9 @@ VERIFIED_QWEN_MODELS = [
 # corresponds to ``openrouter/anthropic/claude-opus-5``). Keep only the frontier
 # routes the OpenHands proxy serves, using OpenRouter's actual model ids.
 VERIFIED_OPENROUTER_MODELS = [
+    "anthropic/claude-opus-5.6",
     "anthropic/claude-opus-5",
+    "anthropic/claude-sonnet-5.6",
     "anthropic/claude-sonnet-5.5",
     "anthropic/claude-sonnet-5",
     "anthropic/claude-haiku-5.5",
@@ -147,6 +152,8 @@ VERIFIED_OPENROUTER_MODELS = [
     "deepseek/deepseek-chat",
     "deepseek/deepseek-v4-pro",
     "deepseek/deepseek-v4-flash",
+    "deepseek/deepseek-v4.1-flash-1214",
+    "google/gemini-helium",
     "google/gemini-4-argon",
     "google/gemini-4-carbon",
     "google/gemini-4-hydrogen",
@@ -188,8 +195,10 @@ VERIFIED_DIGITALOCEAN_MODELS = [
 # What the ``openhands/`` provider serves. Same rule; every entry must also be in
 # a provider list above, except OpenHands-only models.
 VERIFIED_OPENHANDS_MODELS = [
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-fable-5-2",
