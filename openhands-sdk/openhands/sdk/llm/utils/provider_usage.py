@@ -8,7 +8,7 @@ from functools import cache
 from typing import Any, Literal, TypedDict
 
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import ModelResponse, Usage
 from pydantic import ValidationError
 
 
@@ -75,17 +75,63 @@ def is_unverified_responses_unit_cost(usage: object) -> bool:
     )
 
 
-def response_without_usage_cost(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
-    usage: object = response.usage
-    if isinstance(usage, ResponseAPIUsage):
-        usage = usage.model_copy(update={"cost": None})
-    elif isinstance(usage, Mapping):
+# Hidden params through which LiteLLM carries a reported or computed charge.
+# LiteLLM 1.109+ bills ``usage.cost`` (zero included) and its upstream copy
+# ``upstream_usage_cost`` ahead of the price map, so a response priced from
+# tokens must not carry them.
+_HIDDEN_COST_PARAMS = frozenset(
+    {"headers", "additional_headers", "response_cost", "upstream_usage_cost"}
+)
+
+
+def _usage(response: ModelResponse | ResponsesAPIResponse) -> object:
+    # ``ModelResponse`` keeps ``usage`` in its extra mapping, not its fields.
+    if isinstance(response, ResponsesAPIResponse):
+        return response.usage
+    return (response.model_extra or {}).get("usage")
+
+
+def _usage_cost(usage: object) -> object:
+    if isinstance(usage, Mapping):
+        return usage.get("cost")
+    if isinstance(usage, (Usage, ResponseAPIUsage)):
+        # LiteLLM deletes absent optional Usage attributes after construction.
+        try:
+            return usage.cost
+        except AttributeError:
+            return None
+    return None
+
+
+def carries_reported_charge(response: ModelResponse | ResponsesAPIResponse) -> bool:
+    """Whether LiteLLM would bill ``response`` from a reported charge."""
+    if _usage_cost(_usage(response)) is not None:
+        return True
+    try:
+        hidden = response._hidden_params or {}
+    except AttributeError:  # a response without LiteLLM's private state
+        return False
+    return any(
+        hidden.get(key) is not None for key in ("response_cost", "upstream_usage_cost")
+    )
+
+
+def response_without_usage_cost[R: ModelResponse | ResponsesAPIResponse](
+    response: R,
+) -> R:
+    """Return a copy of ``response`` that LiteLLM can only price from tokens."""
+    usage = _usage(response)
+    if isinstance(usage, Mapping):
         usage = {key: value for key, value in usage.items() if key != "cost"}
+    elif (
+        isinstance(usage, (Usage, ResponseAPIUsage)) and _usage_cost(usage) is not None
+    ):
+        usage = usage.model_copy(update={"cost": None})
     result = response.model_copy(update={"usage": usage})
     result._hidden_params = {
         key: value
         for key, value in (response._hidden_params or {}).items()
-        if key not in {"headers", "additional_headers", "response_cost"}
+        if key not in _HIDDEN_COST_PARAMS
     }
     return result
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Collection
+import json
+from collections.abc import Collection, Mapping
 from typing import Final
 
 from litellm.exceptions import (
@@ -15,6 +16,7 @@ from litellm.exceptions import (
     OpenAIError,
     PermissionDeniedError,
 )
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from openai import APIError as OpenAIAPIError, RateLimitError as OpenAIRateLimitError
 
 from .types import (
@@ -147,6 +149,34 @@ def is_prompt_cache_too_small(exception: Exception) -> bool:
     return any(p in s for p in PROMPT_CACHE_TOO_SMALL_PATTERNS)
 
 
+def _structured_error_codes(exception: BaseException) -> set[str]:
+    """``code`` and ``type`` of the provider error body that a raw LiteLLM
+    provider exception carries, either parsed (``body``) or as JSON text.
+
+    LiteLLM 1.109+ maps a Responses API 429 from the raw HTTP error, so the
+    chain holds the provider body but no ``openai.APIError`` with its code.
+    """
+    if not isinstance(exception, BaseLLMException):
+        return set()
+    body: object = exception.body
+    if not isinstance(body, Mapping):
+        text = exception.message
+        if not text.lstrip().startswith("{"):
+            return set()
+        try:
+            body = json.loads(text)
+        except ValueError:
+            return set()
+    if not isinstance(body, Mapping):
+        return set()
+    error = body.get("error", body)
+    if not isinstance(error, Mapping):
+        return set()
+    return {
+        value for key in ("code", "type") if isinstance(value := error.get(key), str)
+    }
+
+
 def _has_rate_limit_code(exception: BaseException, codes: Collection[str]) -> bool:
     if not isinstance(exception, (OpenAIRateLimitError, LLMRateLimitError)):
         return False
@@ -159,6 +189,8 @@ def _has_rate_limit_code(exception: BaseException, codes: Collection[str]) -> bo
         if isinstance(current, OpenAIAPIError) and (
             current.code in codes or current.type in codes
         ):
+            return True
+        if any(code in codes for code in _structured_error_codes(current)):
             return True
         current = current.__cause__ or (
             None if current.__suppress_context__ else current.__context__

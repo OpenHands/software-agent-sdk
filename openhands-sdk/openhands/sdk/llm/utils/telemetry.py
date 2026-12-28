@@ -9,7 +9,11 @@ from dataclasses import asdict, dataclass
 from typing import Any, ClassVar, Self
 
 from litellm.cost_calculator import completion_cost as litellm_completion_cost
-from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
+from litellm.types.llms.openai import (
+    InputTokensDetails,
+    ResponseAPIUsage,
+    ResponsesAPIResponse,
+)
 from litellm.types.utils import Choices, CostPerToken, ModelResponse, Usage
 from pydantic import (
     BaseModel,
@@ -28,6 +32,7 @@ from openhands.sdk.llm.utils.provider_usage import (
     ObservedCostHeader,
     ProviderUsage,
     ResponsesUsageObservation,
+    carries_reported_charge,
     is_ambiguous_responses_cost,
     is_unverified_responses_unit_cost,
     json_safe_usage,
@@ -69,6 +74,18 @@ class UsageSnapshot:
     def has_tokens(self) -> bool:
         """Whether the provider reported any prompt or completion tokens."""
         return (self.prompt_tokens or 0) > 0 or (self.completion_tokens or 0) > 0
+
+
+def _responses_cache_write_tokens(input_details: InputTokensDetails) -> object:
+    """Cache writes from Responses ``input_tokens_details``.
+
+    LiteLLM 1.109+ declares ``cache_write_tokens`` as a field; earlier releases
+    kept it as an extra key. Absent means no cache writes.
+    """
+    value = (input_details.model_extra or {}).get("cache_write_tokens")
+    if value is None and "cache_write_tokens" in type(input_details).model_fields:
+        value = input_details.cache_write_tokens
+    return 0 if value is None else value
 
 
 def _reported_token_count(value: object) -> int | None:
@@ -134,9 +151,7 @@ def normalize_usage(
                 else 0
             ),
             cache_write_tokens=(
-                _reported_token_count(
-                    (input_details.model_extra or {}).get("cache_write_tokens", 0)
-                )
+                _reported_token_count(_responses_cache_write_tokens(input_details))
                 if input_details is not None
                 else 0
             ),
@@ -633,7 +648,12 @@ class Telemetry(BaseModel):
             if cost is not None and cost > 0:
                 return cost, wire_usage.cost_source if wire_usage else "response_usage"
 
-        if wire_usage is not None and isinstance(resp, ResponsesAPIResponse):
+        # The reported charge was not used above, so price from tokens alone:
+        # LiteLLM 1.109+ would otherwise bill the same ``usage.cost`` again,
+        # including the zero placeholder this fallback exists to repair.
+        if (
+            wire_usage is not None and isinstance(resp, ResponsesAPIResponse)
+        ) or carries_reported_charge(resp):
             resp = response_without_usage_cost(resp)
         estimate = self._estimate_cost(resp, provider_info, rates)
         return estimate if estimate is not None else (None, None)
