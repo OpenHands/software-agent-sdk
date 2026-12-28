@@ -11,6 +11,7 @@ from pydantic.json_schema import SkipJsonSchema
 
 from openhands.sdk.git.models import GitChange, GitDiff
 from openhands.sdk.observability.laminar import observability_headers_from_env
+from openhands.sdk.utils.http import _raise_for_status_with_server_reason
 from openhands.sdk.utils.path import to_posix_path
 from openhands.sdk.workspace.base import _convert_path_to_str
 from openhands.sdk.workspace.models import CommandResult, FileOperationResult
@@ -148,7 +149,7 @@ class RemoteWorkspaceMixin(BaseModel):
             "headers": self._headers,
             "timeout": timeout + 5,
         }
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
         command_id = response.json().get("id")
         if not isinstance(command_id, str) or not command_id:
             raise ValueError("Agent Server returned no background command ID")
@@ -177,7 +178,7 @@ class RemoteWorkspaceMixin(BaseModel):
             "headers": self._headers,
             "timeout": timeout,
         }
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
         return response.json()
 
     def _get_command_output_generator(
@@ -199,7 +200,7 @@ class RemoteWorkspaceMixin(BaseModel):
         }
         if response.status_code == 404:
             return None
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
         return None
 
     def _runtime_lifecycle_generator(
@@ -218,7 +219,7 @@ class RemoteWorkspaceMixin(BaseModel):
         }
         if release and response.status_code == 404:
             return None
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
         if not release:
             key = response.json().get("session_api_key")
             if not isinstance(key, str) or not key:
@@ -378,7 +379,7 @@ class RemoteWorkspaceMixin(BaseModel):
                 "headers": self._headers,
                 "timeout": 60.0,
             }
-            response.raise_for_status()
+            _raise_for_status_with_server_reason(response)
             result_data = response.json()
 
             # Convert the API response to our model
@@ -430,7 +431,7 @@ class RemoteWorkspaceMixin(BaseModel):
                 "headers": self._headers,
                 "timeout": 60.0,
             }
-            response.raise_for_status()
+            _raise_for_status_with_server_reason(response)
 
             # Ensure destination directory exists
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -478,7 +479,7 @@ class RemoteWorkspaceMixin(BaseModel):
             "headers": self._headers,
             "timeout": 60.0,
         }
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
         type_adapter = TypeAdapter(list[GitChange])
         changes = type_adapter.validate_python(response.json())
         return changes
@@ -506,6 +507,6 @@ class RemoteWorkspaceMixin(BaseModel):
             "headers": self._headers,
             "timeout": 60.0,
         }
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
         diff = GitDiff.model_validate(response.json())
         return diff

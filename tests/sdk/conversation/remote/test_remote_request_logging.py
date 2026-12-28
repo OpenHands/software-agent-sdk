@@ -168,3 +168,26 @@ def test_send_request_omits_non_json_error_body(caplog):
     log_text = "\n".join(record.getMessage() for record in caplog.records)
     assert "top-secret-token" not in log_text
     assert "<non-JSON response body omitted" in log_text
+
+
+def test_send_request_error_message_includes_server_reason():
+    request = httpx.Request("POST", "http://localhost:8000/api/conversations")
+    response = httpx.Response(
+        500,
+        request=request,
+        json={
+            "detail": "Internal Server Error",
+            "exception": "Failed to fetch plugin from GitHub",
+            "error_id": "correlation-id",
+        },
+    )
+    client = Mock(spec=httpx.Client)
+    client.request.return_value = response
+
+    with pytest.raises(httpx.HTTPStatusError) as raised:
+        _send_request(client, "POST", "/api/conversations")
+
+    assert "Failed to fetch plugin from GitHub" in str(raised.value)
+    assert raised.value.request is request
+    assert raised.value.response is response
+    assert "correlation-id" not in str(raised.value)

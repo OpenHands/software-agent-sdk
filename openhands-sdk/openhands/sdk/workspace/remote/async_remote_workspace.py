@@ -8,6 +8,7 @@ import httpx
 from pydantic import PrivateAttr
 
 from openhands.sdk.git.models import GitChange, GitDiff
+from openhands.sdk.utils.http import _raise_for_status_with_server_reason
 from openhands.sdk.workspace.models import CommandResult, FileOperationResult
 from openhands.sdk.workspace.remote.remote_workspace_mixin import RemoteWorkspaceMixin
 
@@ -33,7 +34,7 @@ class AsyncRemoteWorkspace(RemoteWorkspaceMixin):
     async def get_server_info(self) -> dict[str, Any]:
         """Return server metadata, matching RemoteWorkspace.get_server_info."""
         response = await self.client.get("/server_info")
-        response.raise_for_status()
+        _raise_for_status_with_server_reason(response)
         return response.json()
 
     async def reset_client(self) -> None:

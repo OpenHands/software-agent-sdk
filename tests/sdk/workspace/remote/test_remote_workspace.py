@@ -46,6 +46,31 @@ def test_remote_workspace_initialization_without_api_key():
     assert workspace.api_key is None
 
 
+def test_get_server_info_error_includes_server_reason():
+    body = {
+        "detail": "Internal Server Error",
+        "exception": "Server configuration could not be loaded",
+        "error_id": "correlation-id",
+    }
+    client = httpx.Client(
+        base_url="http://localhost:8000",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(500, json=body, request=request)
+        ),
+    )
+    workspace = RemoteWorkspace(host="http://localhost:8000", working_dir="/tmp")
+    workspace._client = client
+
+    try:
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            workspace.get_server_info()
+    finally:
+        client.close()
+
+    assert "Server configuration could not be loaded" in str(raised.value)
+    assert "correlation-id" not in str(raised.value)
+
+
 def test_remote_workspace_host_normalization():
     """Test that host URL is normalized by removing trailing slash."""
     workspace = RemoteWorkspace(host="http://localhost:8000/", working_dir="/tmp")
