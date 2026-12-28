@@ -133,13 +133,13 @@ async def get_provider_pull_request(
         head_sha = _optional_str((pr.get("head") or {}).get("sha"))
         checks = GitPullRequestChecks.NONE
         if head_sha:
-            check_runs, statuses = await _both(
+            check_runs, status = await _both(
                 _read_check_runs(client, f"{base}/commits/{head_sha}/check-runs"),
                 _github_get(
                     client, f"{base}/commits/{head_sha}/status", for_badge=True
                 ),
             )
-            checks = _combine_checks(check_runs, statuses.json().get("statuses") or [])
+            checks = _combine_checks(check_runs, status.json())
 
     if pr.get("merged") or pr.get("merged_at"):
         state = GitPullRequestState.MERGED
@@ -203,29 +203,26 @@ async def _read_check_runs(
 
 
 def _combine_checks(
-    check_runs: list[dict[str, object]] | None, statuses: list[dict[str, object]]
+    check_runs: list[dict[str, object]] | None, status: dict[str, object]
 ) -> GitPullRequestChecks:
     """Fold check runs and commit statuses into one badge: failure wins.
 
     ``check_runs`` is None when there were more runs than were read; then a
     result short of failure is reported as pending, never as success.
     """
-    unread = check_runs is None
-    check_runs = check_runs or []
-    if not check_runs and not statuses and not unread:
+    # GitHub paginates "statuses", but "state" covers every context. With no
+    # statuses GitHub also returns "pending", which must not mask green checks.
+    state = status.get("state") if status.get("total_count") else None
+    if state == "failure":
+        return GitPullRequestChecks.FAILURE
+    if check_runs == [] and state is None:
         return GitPullRequestChecks.NONE
-    pending = unread
-    for run in check_runs:
+    pending = check_runs is None or state == "pending"
+    for run in check_runs or []:
         if run.get("status") != "completed":
             pending = True
         elif run.get("conclusion") in _FAILED_CHECK_CONCLUSIONS:
             return GitPullRequestChecks.FAILURE
-    for item in statuses:
-        state = item.get("state")
-        if state in {"failure", "error"}:
-            return GitPullRequestChecks.FAILURE
-        if state == "pending":
-            pending = True
     return GitPullRequestChecks.PENDING if pending else GitPullRequestChecks.SUCCESS
 
 

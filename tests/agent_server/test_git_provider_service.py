@@ -384,14 +384,18 @@ def _patch_pr_client(
     return calls
 
 
-def _pr_routes(pr: dict[str, object], runs: list, statuses: list) -> dict[str, Any]:
+def _pr_routes(
+    pr: dict[str, object], runs: list, status: dict[str, object] | None = None
+) -> dict[str, Any]:
     base = "/repos/o/r"
     return {
         f"{base}/pulls/7": _JSONResponse(pr),
         f"{base}/commits/abc/check-runs": _JSONResponse(
             {"total_count": len(runs), "check_runs": runs}
         ),
-        f"{base}/commits/abc/status": _JSONResponse({"statuses": statuses}),
+        f"{base}/commits/abc/status": _JSONResponse(
+            status or {"state": "pending", "total_count": 0, "statuses": []}
+        ),
     }
 
 
@@ -420,7 +424,7 @@ async def test_pull_request_open_with_green_checks(monkeypatch):
         _pr_routes(
             _OPEN_PR,
             [{"status": "completed", "conclusion": "success"}],
-            [{"state": "success"}],
+            {"state": "success", "total_count": 1, "statuses": [{"state": "success"}]},
         ),
     )
     result = await _get_pr()
@@ -439,36 +443,54 @@ async def test_pull_request_open_with_green_checks(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("runs", "statuses", "expected"),
+    ("runs", "status", "expected"),
     [
-        ([], [], "none"),
-        ([{"status": "in_progress", "conclusion": None}], [], "pending"),
-        ([], [{"state": "pending"}], "pending"),
+        ([], None, "none"),
+        ([{"status": "in_progress", "conclusion": None}], None, "pending"),
+        (
+            [],
+            {"state": "pending", "total_count": 1, "statuses": [{"state": "pending"}]},
+            "pending",
+        ),
         (
             [
                 {"status": "in_progress", "conclusion": None},
                 {"status": "completed", "conclusion": "failure"},
             ],
-            [],
+            None,
             "failure",
         ),
         (
             [{"status": "completed", "conclusion": "skipped"}],
-            [{"state": "error"}],
+            {"state": "failure", "total_count": 1, "statuses": [{"state": "error"}]},
             "failure",
         ),
-        ([{"status": "completed", "conclusion": "neutral"}], [], "success"),
+        ([{"status": "completed", "conclusion": "neutral"}], None, "success"),
     ],
 )
-async def test_pull_request_checks_are_combined(monkeypatch, runs, statuses, expected):
-    _patch_pr_client(monkeypatch, _pr_routes(_OPEN_PR, runs, statuses))
+async def test_pull_request_checks_are_combined(monkeypatch, runs, status, expected):
+    _patch_pr_client(monkeypatch, _pr_routes(_OPEN_PR, runs, status))
     assert (await _get_pr()).checks == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["failure", "pending", "success"])
+async def test_pull_request_uses_combined_status_across_pages(monkeypatch, state):
+    """The first page can be green while another context is failing or pending."""
+    status = {
+        "state": state,
+        "total_count": 31,
+        "statuses": [{"state": "success"}] * 30,
+    }
+    calls = _patch_pr_client(monkeypatch, _pr_routes(_OPEN_PR, [], status))
+    assert (await _get_pr()).checks == state
+    assert sum(path.endswith("/status") for path, _ in calls) == 1
 
 
 @pytest.mark.asyncio
 async def test_pull_request_reads_every_page_of_check_runs(monkeypatch):
     """A failure on the second page of check runs is not hidden."""
-    routes = _pr_routes(_OPEN_PR, [], [])
+    routes = _pr_routes(_OPEN_PR, [])
     green = {"status": "completed", "conclusion": "success"}
     routes["/repos/o/r/commits/abc/check-runs"] = [
         _JSONResponse({"total_count": 101, "check_runs": [green] * 100}),
@@ -494,7 +516,7 @@ async def test_pull_request_with_too_many_check_runs_is_pending(monkeypatch):
     from openhands.agent_server import git_provider_service
 
     monkeypatch.setattr(git_provider_service, "_CHECK_RUNS_MAX_PAGES", 1)
-    routes = _pr_routes(_OPEN_PR, [], [])
+    routes = _pr_routes(_OPEN_PR, [])
     green = {"status": "completed", "conclusion": "success"}
     routes["/repos/o/r/commits/abc/check-runs"] = _JSONResponse(
         {"total_count": 500, "check_runs": [green] * 100}
@@ -506,7 +528,7 @@ async def test_pull_request_with_too_many_check_runs_is_pending(monkeypatch):
 @pytest.mark.asyncio
 async def test_pull_request_merged_state(monkeypatch):
     merged = {**_OPEN_PR, "state": "closed", "merged": True, "draft": False}
-    _patch_pr_client(monkeypatch, _pr_routes(merged, [], []))
+    _patch_pr_client(monkeypatch, _pr_routes(merged, []))
     result = await _get_pr()
     assert (result.state, result.draft) == ("merged", False)
 
