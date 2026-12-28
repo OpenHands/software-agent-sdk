@@ -426,6 +426,47 @@ def test_switch_reuses_registry_entry(profile_store):
     assert llm_first is llm_second
 
 
+def test_switch_edited_profile_preserves_usage(profile_store):
+    conv = _make_conversation()
+    conv.send_message("hi")
+    conv.switch_profile("fast")
+    conv.agent.llm.metrics.add_cost(0.5)
+    conv.switch_profile("slow")
+
+    profile_store.save("fast", _make_llm("fast-model-v2", "fast"))
+    conv.switch_profile("fast")
+
+    assert conv.agent.llm.model == "fast-model-v2"
+    assert conv.state.agent.llm is conv.agent.llm
+    assert conv.llm_registry.get("profile:fast") is conv.agent.llm
+    conv.agent.llm.metrics.add_cost(0.25)
+    assert conv.state.stats.usage_to_metrics["profile:fast"].accumulated_cost == 0.75
+
+
+def test_switch_edited_profile_rotates_key_only(profile_store):
+    conv = _make_conversation()
+    for key in ("old-key", "new-key"):
+        profile_store.save(
+            "fast",
+            LLM(model="fast-model", api_key=SecretStr(key)),
+            include_secrets=True,
+        )
+        conv.switch_profile("fast")
+        assert conv.agent.llm.api_key == SecretStr(key)
+
+
+def test_switch_deleted_profile_keeps_active_llm(profile_store):
+    conv = _make_conversation()
+    conv.switch_profile("fast")
+    conv.switch_profile("slow")
+    active = conv.agent.llm
+    profile_store.delete("fast")
+
+    with pytest.raises(FileNotFoundError):
+        conv.switch_profile("fast")
+    assert conv.agent.llm is active
+
+
 def test_switch_nonexistent_raises(profile_store):
     """Switching to a nonexistent profile raises FileNotFoundError."""
     conv = _make_conversation()

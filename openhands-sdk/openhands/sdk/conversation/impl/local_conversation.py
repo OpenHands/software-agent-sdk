@@ -2494,9 +2494,9 @@ class LocalConversation(BaseConversation):
     def switch_profile(self, profile_name: str) -> None:
         """Switch the agent's LLM to a profile loaded from disk.
 
-        Loads the profile from :class:`LLMProfileStore` (cached in the
-        registry under ``profile:{profile_name}`` after first load) and
-        delegates the swap to :meth:`switch_llm`.
+        Read the current profile on every switch. :meth:`switch_llm` reuses
+        the registered LLM when the config is unchanged and keeps usage
+        under ``profile:{profile_name}`` across edits.
 
         Args:
             profile_name: Name of a profile previously saved via LLMProfileStore.
@@ -2507,13 +2507,9 @@ class LocalConversation(BaseConversation):
                 conversation's agent is an :class:`ACPAgent`.
         """
         self._reject_llm_switch_on_acp()
+        loaded = self._profile_store.load(profile_name)
         usage_id = f"profile:{profile_name}"
-        try:
-            cached = self.llm_registry.get(usage_id)
-        except KeyError:
-            loaded = self._profile_store.load(profile_name)
-            cached = loaded.model_copy(update={"usage_id": usage_id})
-        self.switch_llm(cached)
+        self.switch_llm(loaded.model_copy(update={"usage_id": usage_id}))
 
     def get_or_create_profile_llm(self, profile_name: str, usage_id: str) -> LLM:
         """Return a saved profile LLM registered for this conversation.
