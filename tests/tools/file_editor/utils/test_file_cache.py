@@ -115,19 +115,44 @@ def test_delete_removes_empty_directories(file_cache):
 
 def test_size_limit():
     with tempfile.TemporaryDirectory() as temp_dir:
-        cache = FileCache(temp_dir, size_limit=100)
+        # JSON entries are 78 bytes (key1), 88 bytes (key2), and 68 bytes (key3).
+        # Adding key2 exceeds 160 bytes and evicts key1; adding key3 stays within 160.
+        cache = FileCache(temp_dir, size_limit=160)
         val1 = "x" * 50
         val2 = "y" * 60
         cache.set("key1", val1)
         cache.set("key2", val2)
 
         val3 = "z" * 40
-        # This should cause key1 to be evicted
-        cache.set("key3", val3)  # 40 bytes
+        cache.set("key3", val3)
 
         assert "key1" not in cache
         assert "key2" in cache
         assert "key3" in cache
+        assert cache.current_size <= 160
+
+
+def test_size_limit_evicts_single_entry_for_new_key():
+    with tempfile.TemporaryDirectory() as temp_dir:
+        cache = FileCache(temp_dir, size_limit=100)
+        cache.set("key1", "x" * 50)  # 78 bytes
+        cache.set("key2", "y" * 60)  # 88 bytes; together with key1 exceeds 100 bytes
+
+        assert "key1" not in cache
+        assert "key2" in cache
+        assert len(cache) == 1
+        assert cache.current_size <= 100
+
+
+def test_size_limit_evicts_single_entry_for_oversized_new_key():
+    with tempfile.TemporaryDirectory() as temp_dir:
+        cache = FileCache(temp_dir, size_limit=100)
+        cache.set("key1", "x" * 50)  # 78 bytes
+        cache.set("big", "b" * 120)  # alone exceeds 100 bytes
+
+        assert "key1" not in cache
+        assert "big" in cache
+        assert len(cache) == 1
 
 
 def test_file_permissions(file_cache):
@@ -164,16 +189,16 @@ def test_special_characters_in_key(file_cache):
 
 def test_size_limit_with_empty_key():
     with tempfile.TemporaryDirectory() as temp_dir:
-        cache = FileCache(temp_dir, size_limit=100)  # 100 bytes limit
-        cache.set("", "x" * 50)  # 50 bytes with empty key
-        cache.set("key2", "y" * 60)  # 60 bytes
-
-        # This should cause the empty key to be evicted
-        cache.set("key3", "z" * 40)  # 40 bytes
+        # JSON entries are 74 bytes (""), 88 bytes (key2), and 68 bytes (key3).
+        cache = FileCache(temp_dir, size_limit=160)
+        cache.set("", "x" * 50)
+        cache.set("key2", "y" * 60)
+        cache.set("key3", "z" * 40)
 
         assert "" not in cache
         assert "key2" in cache
         assert "key3" in cache
+        assert cache.current_size <= 160
         assert cache.get("key2") == "y" * 60
         assert cache.get("key3") == "z" * 40
 
