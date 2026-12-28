@@ -3,7 +3,10 @@ from __future__ import annotations
 from typing import Any, Final, TypedDict
 from urllib.parse import urlsplit, urlunsplit
 
-from openhands.sdk.llm.utils.verified_models import VERIFIED_MODELS
+from openhands.sdk.llm.utils.verified_models import (
+    MINIMAX_API_MODEL_IDS,
+    VERIFIED_MODELS,
+)
 
 
 OPENHANDS_PROVIDER_PREFIX: Final[str] = "openhands/"
@@ -82,6 +85,10 @@ def litellm_call_kwargs(model: str, base_url: str | None) -> LiteLLMCallKwargs:
     if base_url is not None and is_openhands_proxy_base_url(base_url):
         bare = model.split("/", 1)[-1] if "/" in model else model
         return {"model": f"{LITELLM_PROXY_PREFIX}{bare}", "api_base": base_url}
+    if model.startswith("minimax/"):
+        api_model = MINIMAX_API_MODEL_IDS.get(model.removeprefix("minimax/").lower())
+        if api_model:
+            model = f"minimax/{api_model}"
     return {"model": model, "api_base": base_url}
 
 
