@@ -284,3 +284,16 @@ def test_experimental_projects_routes_stay_out_of_the_schema():
     paths = build_public_openapi()["paths"]
 
     assert not [path for path in paths if path.startswith("/api/projects")]
+
+
+def test_condensation_size_and_span_fields_appear_in_public_openapi() -> None:
+    """New optional Condensation metrics and summary span fields appear in OpenAPI."""
+    schemas = build_public_openapi()["components"]["schemas"]
+
+    condensation_props = schemas["Condensation"]["properties"]
+    for field_name in ("chars_before", "chars_after", "tokens_before", "tokens_after"):
+        assert field_name in condensation_props
+
+    summary_props = schemas["CondensationSummaryEvent"]["properties"]
+    for field_name in ("forgotten_event_count", "summary_offset"):
+        assert field_name in summary_props
