@@ -145,6 +145,36 @@ class LLMContentPolicyViolationError(LLMBadRequestError):
         super().__init__(message)
 
 
+class LLMNotFoundError(LLMBadRequestError):
+    """Provider reported that the requested model or resource was not found.
+
+    Subclasses LLMBadRequestError for back-compat while providing a stable,
+    distinct error code for missing models or endpoints.
+    """
+
+    def __init__(
+        self,
+        message: str = (
+            "The requested model or resource was not found. "
+            "Check the model name and provider configuration."
+        ),
+    ) -> None:
+        super().__init__(message)
+
+
+class LLMProviderError(LLMError):
+    """Fallback SDK error for unrecognized LLM provider failures."""
+
+    def __init__(
+        self,
+        message: str = (
+            "The LLM provider returned an unexpected error. "
+            "Check your model configuration or try again later."
+        ),
+    ) -> None:
+        super().__init__(message)
+
+
 # Other
 class UserCancelledError(Exception):
     def __init__(self, message: str = "User cancelled the request") -> None:

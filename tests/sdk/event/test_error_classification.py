@@ -126,3 +126,60 @@ def test_exhausted_llm_timeout_points_to_settings_not_retry():
     ) == ErrorClassification(
         kind=FailureKind.TRANSIENT, retryable=True, user_action="retry"
     )
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_kind", "expected_action"),
+    [
+        ("LLMNotFoundError", FailureKind.CONFIG, "settings"),
+        ("LLMProviderError", FailureKind.UNKNOWN, "none"),
+        ("LLMAuthenticationError", FailureKind.AUTH, "settings"),
+    ],
+)
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "",
+        "Invalid API key / unauthorized / Error code: 401",
+        "Error code: 429 rate limit exceeded",
+        "Connection timed out / bad gateway / Error code: 503",
+        "model not found / invalid params",
+        "surrogates not allowed / on_token callback",
+        "budget has been exceeded",
+    ],
+)
+def test_new_stable_codes_classify_deterministically_regardless_of_detail(
+    code: str,
+    expected_kind: FailureKind,
+    expected_action: str,
+    detail: str,
+) -> None:
+    classification = classify_error(code, detail)
+    assert classification.kind == expected_kind
+    assert classification.user_action == expected_action
+    assert classification.retryable is False
+
+
+@pytest.mark.parametrize(
+    ("code", "detail", "expected_kind"),
+    [
+        ("NotFoundError", "legacy raw provider error", FailureKind.CONFIG),
+        ("APIError", "legacy transient error", FailureKind.TRANSIENT),
+        ("LLMNotFoundError", "The requested model was not found.", FailureKind.CONFIG),
+        ("LLMProviderError", "Unexpected provider error.", FailureKind.UNKNOWN),
+    ],
+)
+def test_persisted_conversation_error_event_loads_without_schema_changes(
+    code: str, detail: str, expected_kind: FailureKind
+) -> None:
+    """Persisted error events without classification still deserialize cleanly."""
+    payload = {
+        "source": "environment",
+        "code": code,
+        "detail": detail,
+    }
+    event = ConversationErrorEvent.model_validate(payload)
+    assert event.code == code
+    assert event.detail == detail
+    assert event.classification is not None
+    assert event.classification.kind == expected_kind
