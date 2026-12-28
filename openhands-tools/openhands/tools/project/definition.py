@@ -187,7 +187,7 @@ _MESSAGE_DESCRIPTION = (
     "correct, resume or extend its task, ask it a question or relay one from the user."
     " Only workers that list_workers reports can be messaged; start a new worker with "
     "start_child_conversation for a distinct task.\n\n"
-    "A running conversation receives the message in its current run; a finished or "
+    "A running conversation is refused until it finishes or pauses; a finished or "
     "idle conversation is run to handle it, and so is a paused, errored or stuck one. "
     "A conversation waiting for the user to approve an action is refused, since "
     "running it would approve the action; tell the user what it waits on. "
