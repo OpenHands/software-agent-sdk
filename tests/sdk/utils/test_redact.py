@@ -4,6 +4,8 @@ import pytest
 
 from openhands.sdk.utils.redact import (
     SENSITIVE_URL_PARAMS,
+    ApiKeySpan,
+    iter_provider_key_spans,
     redact_api_key_literals,
     redact_text_secrets,
     redact_url_credentials,
@@ -388,3 +390,71 @@ class TestRedactApiKeyLiterals:
         result = redact_api_key_literals(text)
         assert "sk-oh-Xk9mP2vL4nR7wQ1y" not in result
         assert "ERROR runtime stderr:" in result
+
+
+_KEY_BODY = "q7Fe3Ht9P5mN8Rc2K4Vj"
+
+
+@pytest.mark.parametrize(
+    ("prefix", "length", "suffix", "kind"),
+    [
+        ("glpat-", 20, "", "gitlab_token"),
+        ("gldt-", 20, "", "gitlab_token"),
+        ("glrt-t1_", 20, "", "gitlab_token"),
+        ("glpat-", 32, ".0w00jos6f", "gitlab_token"),
+        ("glpat-", 32, ".01.0w0ebhf8i", "gitlab_token"),
+        ("glrt-", 32, ".01.0w11j825i", "gitlab_token"),
+        ("glrt-t1_", 32, ".01.0w1f3b6fu", "gitlab_token"),
+        ("AIza", 35, "", "google_api_key"),
+        ("GOCSPX-", 28, "", "google_oauth_client_secret"),
+        ("sk_live_", 24, "", "stripe_api_key"),
+        ("rk_test_", 120, "", "stripe_api_key"),
+        ("sk_org_live_", 24, "", "stripe_api_key"),
+    ],
+)
+def test_finds_and_redacts_provider_key_literals(
+    prefix: str, length: int, suffix: str, kind: str
+) -> None:
+    key = prefix + (_KEY_BODY * 6)[:length] + suffix
+    before = "⚠ copied ["
+    text = before + key + "] for debugging"
+    (span,) = iter_provider_key_spans(text)
+    assert span == ApiKeySpan(len(before), len(before) + len(key), kind)
+    assert redact_api_key_literals(text) == before + "<redacted>] for debugging"
+    assert redact_text_secrets(text) == before + "<redacted>] for debugging"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "glpat-" + _KEY_BODY[:-1],
+        "glpat-" + _KEY_BODY + "x",
+        "glpat-" + (_KEY_BODY * 2)[:32] + ".01.0w0ebhf8j",
+        "glpat-" + (_KEY_BODY * 2)[:32] + ".01.0v0j1c6wk",
+        "AIza" + (_KEY_BODY * 2)[:34],
+        "AIza" + (_KEY_BODY * 2)[:36],
+        "prefix-AIza" + (_KEY_BODY * 2)[:35],
+        "GOCSPX-" + (_KEY_BODY * 2)[:27],
+        "GOCSPX-" + (_KEY_BODY * 2)[:29],
+        "pk_live_" + _KEY_BODY,
+        "pk_test_" + _KEY_BODY,
+        "sk_test_" + "Xx" * 12,
+        "sk_live_" + _KEY_BODY + "_variable",
+        "sk_org_live_" + _KEY_BODY[:-1],
+    ],
+)
+def test_preserves_provider_key_lookalikes(value: str) -> None:
+    text = f"copied [{value}] for debugging"
+    assert list(iter_provider_key_spans(text)) == []
+    assert redact_api_key_literals(text) == text
+
+
+def test_masks_overlapping_bearer_and_provider_matches_once() -> None:
+    key = "AIza" + (_KEY_BODY * 2)[:35]
+    text = f"Authorization: Bearer {key}; bare key [{key}]."
+    spans = list(iter_provider_key_spans(text))
+    assert [text[span.start : span.end] for span in spans] == [key, key]
+    assert (
+        redact_api_key_literals(text)
+        == "Authorization: <redacted>; bare key [<redacted>]."
+    )
