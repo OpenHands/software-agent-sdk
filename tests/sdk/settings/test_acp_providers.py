@@ -52,8 +52,27 @@ class TestACPProviderInfo:
             if key == "antigravity":
                 # Google's standalone CLI ships its own native ACP server.
                 assert info.default_command == ("agy", "acp")
+            elif key == "mistral-vibe":
+                # Mistral Vibe ships a standalone native ACP binary.
+                assert info.default_command == ("vibe-acp",)
             else:
                 assert info.default_command[:3] == ("npx", "-y", "--prefer-offline")
+
+    def test_mistral_vibe_metadata(self):
+        info = ACP_PROVIDERS["mistral-vibe"]
+        assert info.key == "mistral-vibe"
+        assert info.display_name == "Mistral Vibe"
+        assert info.default_command == ("vibe-acp",)
+        assert info.api_key_env_var is None
+        assert info.base_url_env_var is None
+        assert info.default_session_mode is None
+        assert info.agent_name_patterns == ("vibe",)
+        assert info.supports_set_session_model is True
+        assert info.supports_runtime_model_switch is True
+        assert info.session_meta_key is None
+        assert info.binary_name == "vibe-acp"
+        assert info.data_dir_env_var == "VIBE_HOME"
+        assert info.file_secrets == ()
 
     def test_antigravity_metadata(self):
         info = ACP_PROVIDERS["antigravity"]
