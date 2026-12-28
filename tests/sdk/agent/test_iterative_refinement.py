@@ -325,6 +325,17 @@ class TestCheckIterativeRefinement:
             else:
                 assert should_continue is False
 
+    def test_new_user_request_resets_iteration_counter(self):
+        """A new request gets a fresh iterative-refinement retry budget."""
+        critic = MockCritic()
+        critic.iterative_refinement = IterativeRefinementConfig(max_iterations=3)
+        mixin = MockCriticMixin(critic=critic)
+        conversation = create_mock_conversation(iteration=3)
+
+        mixin._reset_iterative_refinement(conversation)
+
+        assert conversation.state.agent_state[ITERATIVE_REFINEMENT_ITERATION_KEY] == 0
+
 
 class TestShouldEvaluateWithCritic:
     """Tests for _should_evaluate_with_critic method."""
