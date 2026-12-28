@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Collection
 from typing import Final
 
@@ -15,7 +16,11 @@ from litellm.exceptions import (
     OpenAIError,
     PermissionDeniedError,
 )
-from openai import APIError as OpenAIAPIError, RateLimitError as OpenAIRateLimitError
+from openai import (
+    APIError as OpenAIAPIError,
+    APIStatusError as OpenAIAPIStatusError,
+    RateLimitError as OpenAIRateLimitError,
+)
 
 from .types import (
     LLMContextWindowExceedError,
@@ -100,6 +105,48 @@ CONTENT_POLICY_PATTERNS: Final[list[str]] = [
     "content filtering policy",
     "output blocked by content filtering",
 ]
+
+# Markers of an HTML page returned as the error body (gateway block pages,
+# Cloudflare challenges, captive portals, proxy error pages).
+HTML_PAGE_MARKERS: Final[tuple[str, ...]] = (
+    "<!doctype html",
+    "<html",
+    "<head",
+    "<body",
+    "<title",
+)
+
+
+def _status_code_of(exception: BaseException) -> int | None:
+    if isinstance(exception, (OpenAIAPIStatusError, APIError)):
+        status = exception.status_code
+        if isinstance(status, int):
+            return status
+    return None
+
+
+def _response_body_text(exception: BaseException) -> str:
+    parts = [str(exception)]
+    if isinstance(exception, (OpenAIAPIError, APIError)):
+        body = exception.body
+        if isinstance(body, str):
+            parts.append(body)
+        elif body is not None:
+            try:
+                parts.append(json.dumps(body, default=str))
+            except (TypeError, ValueError):
+                pass
+    if isinstance(exception, OpenAIAPIStatusError):
+        text = exception.response.text
+        if isinstance(text, str):
+            parts.append(text)
+    return "\n".join(parts)
+
+
+def is_html_error_body(exception: BaseException) -> bool:
+    """Return True when a provider exception carries an HTML response page."""
+    text = _response_body_text(exception).casefold()
+    return any(marker in text for marker in HTML_PAGE_MARKERS)
 
 
 def is_context_window_exceeded(exception: Exception) -> bool:
@@ -191,6 +238,11 @@ def is_quota_exhaustion_error(exception: BaseException) -> bool:
 
 
 def looks_like_auth_error(exception: Exception) -> bool:
+    # An HTML page from a gateway/intermediary (e.g. a Cloudflare block page)
+    # says nothing about credentials, even when its status is 403 or the page
+    # contains wording like "Access denied". Only a real 401 stays auth.
+    if _status_code_of(exception) != 401 and is_html_error_body(exception):
+        return False
     # Trust the typed exception when the provider/LiteLLM raised an explicit
     # 401/403 — its message text may not contain the heuristic patterns below.
     if isinstance(exception, (AuthenticationError, PermissionDeniedError)):

@@ -66,6 +66,11 @@ def classify_error(code: str, detail: str = "") -> ErrorClassification:
         return _failure(FailureKind.AUTH, user_action="settings")
     if code in {"LLMRateLimitError"}:
         return _failure(FailureKind.RATE_LIMIT, retryable=True, user_action="retry")
+    # Provider/gateway unavailability is retryable regardless of incidental
+    # wording in the upstream message (e.g. an HTML block page mentioning
+    # "Unauthorized" or "access denied").
+    if code in {"LLMServiceUnavailableError"}:
+        return _failure(FailureKind.TRANSIENT, retryable=True, user_action="retry")
     # Budget exhaustion is a quota outcome; consumers can direct users to
     # raise the configured limit rather than treating this as an SDK failure.
     if code in {"MaxBudgetReached"}:
@@ -176,7 +181,6 @@ def classify_error(code: str, detail: str = "") -> ErrorClassification:
 
     # ── fallback code-based classification (generic wrapper codes) ───────
     if code in {
-        "LLMServiceUnavailableError",
         "LLMTimeoutError",
         "ReadTimeout",
         "LLMNoResponseError",
