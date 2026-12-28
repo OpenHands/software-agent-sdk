@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.event_service import EventService
+from openhands.agent_server.launch import launch_source
 from openhands.agent_server.models import StoredConversation
 from openhands.sdk import LLM, Agent, AgentContext
 from openhands.sdk.agent.acp_agent import ACPAgent
@@ -19,8 +20,9 @@ from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
 )
-from openhands.sdk.launch import LaunchRuntime, finalize
-from openhands.sdk.profiles import OpenHandsAgentProfile
+from openhands.sdk.launch import LaunchRuntime, ResolvedLaunch, finalize
+from openhands.sdk.profiles import ACPAgentProfile, OpenHandsAgentProfile
+from openhands.sdk.settings.model import ACPAgentSettings
 from openhands.sdk.skills import Skill
 from openhands.sdk.tool.client_tool import ClientToolSpec
 from openhands.sdk.workspace import LocalWorkspace
@@ -90,6 +92,41 @@ def test_reasoning_effort_launch_addition_requires_profile_source(tmp_path):
                 selected_reasoning_effort="high"
             ),
         )
+
+
+@pytest.mark.parametrize("field", ["acp_model", "acp_effort"])
+def test_acp_launch_addition_requires_profile_source(field, tmp_path):
+    with pytest.raises(ValidationError, match=field):
+        StartConversationRequest(
+            agent=_agent("PROFILE_BASELINE"),
+            workspace=LocalWorkspace(working_dir=str(tmp_path)),
+            agent_launch_additions=AgentLaunchAdditions(**{field: "launch-value"}),
+        )
+
+
+def test_acp_launch_additions_override_profile_fields_for_one_launch():
+    profile = ACPAgentProfile(
+        name="a",
+        acp_server="custom",
+        acp_command="echo test",
+        acp_model="stored-model",
+        acp_effort="low",
+    )
+    request = StartConversationRequest(
+        agent_profile_id=profile.id,
+        workspace=LocalWorkspace(working_dir="/tmp"),
+        agent_launch_additions=AgentLaunchAdditions(
+            acp_model="launch-model", acp_effort=None
+        ),
+    )
+
+    source = launch_source(request, lambda: fakes.stores(profile), None)
+    assert isinstance(source, ResolvedLaunch)
+    assert isinstance(source.settings, ACPAgentSettings)
+    assert source.settings.acp_model == "launch-model"
+    assert source.settings.acp_effort is None
+    assert profile.acp_model == "stored-model"
+    assert profile.acp_effort == "low"
 
 
 def test_launch_addition_uses_existing_acp_prompt_path():

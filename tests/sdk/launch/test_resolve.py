@@ -343,6 +343,53 @@ def test_reasoning_effort_override_for_an_acp_profile_is_rejected():
         )
 
 
+def test_per_launch_acp_model_and_effort_override_the_resolved_settings():
+    stored = ACPAgentProfile(name="a", acp_model="stored-model", acp_effort="low")
+
+    resolved = resolve(
+        stored,
+        fakes.stores(),
+        acp_model="launch-model",
+        acp_effort="high",
+    )
+
+    assert isinstance(resolved.settings, ACPAgentSettings)
+    assert resolved.settings.acp_model == "launch-model"
+    assert resolved.settings.acp_effort == "high"
+    assert stored.acp_model == "stored-model"
+    assert stored.acp_effort == "low"
+
+
+def test_per_launch_acp_model_override_keeps_the_stored_effort():
+    stored = ACPAgentProfile(name="a", acp_model="stored-model", acp_effort="low")
+
+    resolved = resolve(stored, fakes.stores(), acp_model="launch-model")
+
+    assert isinstance(resolved.settings, ACPAgentSettings)
+    assert resolved.settings.acp_model == "launch-model"
+    assert resolved.settings.acp_effort == "low"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("acp_model", "launch-model"), ("acp_effort", "high")],
+)
+def test_acp_launch_overrides_for_an_openhands_profile_are_rejected(field, value):
+    with pytest.raises(AgentLaunchError, match="ACP"):
+        resolve(_profile(), fakes.stores(), **{field: value})
+
+
+def test_per_launch_acp_override_none_clears_the_stored_value():
+    stored = ACPAgentProfile(name="a", acp_model="stored-model", acp_effort="low")
+
+    resolved = resolve(stored, fakes.stores(), acp_model=None)
+
+    assert isinstance(resolved.settings, ACPAgentSettings)
+    assert resolved.settings.acp_model is None
+    assert resolved.settings.acp_effort == "low"
+    assert stored.acp_model == "stored-model"
+
+
 @pytest.mark.parametrize(
     ("refs", "expected"),
     [(None, ["a", "b"]), ([], []), (["b"], ["b"])],

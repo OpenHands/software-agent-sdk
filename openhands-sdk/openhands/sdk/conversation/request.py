@@ -179,6 +179,28 @@ class AgentLaunchAdditions(BaseModel):
             "`agent_profile_id` launches of OpenHands Agent Profiles."
         ),
     )
+    acp_model: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "ACP model identifier to apply to the resolved ACP agent for this "
+            "launch only, applied after profile resolution. The saved Agent "
+            "Profile is not modified. Send `null` to clear the profile's "
+            "stored model for this launch; omit it to keep the stored model. "
+            "Only valid with `agent_profile_id` launches of ACP Agent Profiles."
+        ),
+    )
+    acp_effort: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "ACP reasoning effort to apply to the resolved ACP agent for this "
+            "launch only, applied after profile resolution. The saved Agent "
+            "Profile is not modified. Send `null` to clear the profile's "
+            "stored effort for this launch; omit it to keep the stored effort. "
+            "Only valid with `agent_profile_id` launches of ACP Agent Profiles."
+        ),
+    )
 
     @model_validator(mode="after")
     def _selected_llm_aliases_agree(self) -> AgentLaunchAdditions:
@@ -583,6 +605,14 @@ class StartConversationRequest(ConversationConfig):
                 raise ValueError(
                     "`agent_launch_additions.selected_reasoning_effort` requires "
                     "`agent_profile_id`"
+                )
+            if "acp_model" in additions.model_fields_set:
+                raise ValueError(
+                    "`agent_launch_additions.acp_model` requires `agent_profile_id`"
+                )
+            if "acp_effort" in additions.model_fields_set:
+                raise ValueError(
+                    "`agent_launch_additions.acp_effort` requires `agent_profile_id`"
                 )
         return self
 

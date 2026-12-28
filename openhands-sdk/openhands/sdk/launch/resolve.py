@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 from uuid import UUID
 
 from pydantic import SecretStr
@@ -86,6 +86,8 @@ class ResolvedLaunch:
 
 AgentProfileSource = UUID | OpenHandsAgentProfile | ACPAgentProfile
 
+_UNSET = object()
+
 
 def resolve(
     source: AgentProfileSource,
@@ -94,6 +96,8 @@ def resolve(
     selected_llm_profile_ref: str | None = None,
     llm_profile_ref: str | None = None,
     selected_reasoning_effort: str | None = None,
+    acp_model: str | None | object = _UNSET,
+    acp_effort: str | None | object = _UNSET,
 ) -> ResolvedLaunch:
     """Resolve a stored profile id or a profile into a ``ResolvedLaunch``.
 
@@ -101,6 +105,10 @@ def resolve(
     needs no store. All dangling references are raised together as
     :class:`UnresolvedProfileReferences`; a store that cannot be read raises
     :class:`LaunchStoreError`; an unknown profile id raises ``ProfileNotFound``.
+
+    ``acp_model`` / ``acp_effort`` override the profile's stored values for this
+    launch only. Omit them to keep the stored values; pass ``None`` to clear a
+    stored value so the ACP server's default applies.
     """
     profile = (
         _load_stored_profile(source, stores) if isinstance(source, UUID) else source
@@ -118,6 +126,14 @@ def resolve(
             "agent_launch_additions.selected_reasoning_effort applies only to an "
             "OpenHands Agent Profile"
         )
+    if acp_model is not _UNSET and not isinstance(profile, ACPAgentProfile):
+        raise AgentLaunchError(
+            "agent_launch_additions.acp_model applies only to an ACP Agent Profile"
+        )
+    if acp_effort is not _UNSET and not isinstance(profile, ACPAgentProfile):
+        raise AgentLaunchError(
+            "agent_launch_additions.acp_effort applies only to an ACP Agent Profile"
+        )
 
     mcp_config, _, dangling_mcp = _compute_mcp_filter(
         dict(stores.mcp_config), profile.mcp_server_refs
@@ -127,8 +143,16 @@ def resolve(
         if dangling_mcp:
             raise UnresolvedProfileReferences(mcp_server_refs=dangling_mcp)
         try:
+            acp_overrides: dict[str, str | None] = {}
+            if acp_model is not _UNSET:
+                acp_overrides["acp_model"] = cast(str | None, acp_model)
+            if acp_effort is not _UNSET:
+                acp_overrides["acp_effort"] = cast(str | None, acp_effort)
             settings = _build_acp_settings(
-                profile, mcp_config, _select_skills(catalog, [])
+                profile,
+                mcp_config,
+                _select_skills(catalog, []),
+                **acp_overrides,
             )
         except ValueError as exc:
             raise AgentLaunchError(str(exc)) from exc
