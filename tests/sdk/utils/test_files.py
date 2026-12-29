@@ -89,3 +89,35 @@ def test_is_temp_file_matches_tmp_names(name: str) -> None:
 )
 def test_is_temp_file_ignores_other_names(name: str) -> None:
     assert not is_temp_file(Path(name))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires directory descriptors")
+def test_atomic_write_text_uses_pinned_directory(tmp_path: Path) -> None:
+    folder = tmp_path / "memory"
+    folder.mkdir()
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        original = folder.rename(tmp_path / "original")
+        folder.mkdir()
+        for name in (Path("../escaped"), tmp_path / "absolute", Path("sub/file")):
+            with pytest.raises(ValueError):
+                atomic_write_text(name, "private", dir_fd=fd)
+        atomic_write_text(Path("entry"), "缓存", dir_fd=fd)
+        assert (original / "entry").read_text() == "缓存"
+        assert not list(folder.iterdir())
+        assert os.path.samestat(os.fstat(fd), original.stat())
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires directory descriptors")
+def test_atomic_write_text_cleans_up_failed_replace(tmp_path: Path) -> None:
+    destination = tmp_path / "entry"
+    destination.mkdir()
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(OSError):
+            atomic_write_text(Path("entry"), "private", dir_fd=fd)
+        assert list(tmp_path.iterdir()) == [destination]
+    finally:
+        os.close(fd)
