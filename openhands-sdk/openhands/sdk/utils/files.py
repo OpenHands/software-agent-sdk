@@ -2,6 +2,7 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Final
+from uuid import uuid4
 
 
 # Suffix that marks a file as still being written. ``atomic_write_text`` writes
@@ -18,16 +19,30 @@ def is_temp_file(path: Path) -> bool:
     return path.suffix == _TEMP_SUFFIX
 
 
-def atomic_write_text(path: Path, value: str, mode: int = 0o600) -> None:
-    """Atomically write text with owner-only permissions."""
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=_TEMP_SUFFIX, dir=path.parent
-    )
-    temporary_path = Path(temporary_name)
+def atomic_write_text(
+    path: Path, value: str, mode: int = 0o600, *, dir_fd: int | None = None
+) -> None:
+    """Atomically write text, optionally relative to an open POSIX directory.
+
+    With dir_fd, pass a single filename. The caller retains the directory
+    descriptor so validation, locking and publication use the same directory.
+    """
+    if dir_fd is None:
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=_TEMP_SUFFIX, dir=path.parent
+        )
+        temporary_path = Path(temporary_name)
+    else:
+        if len(path.parts) != 1 or path.name in ("", ".."):
+            raise ValueError("Expected a single filename with dir_fd")
+        temporary_path = Path(f".{path.name}.{uuid4().hex}{_TEMP_SUFFIX}")
+        fd = os.open(
+            temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd
+        )
     try:
         fchmod = getattr(os, "fchmod", None)
         if fchmod is None:
-            os.chmod(temporary_path, mode)
+            os.chmod(temporary_path, mode, dir_fd=dir_fd)
         else:
             fchmod(fd, mode)
         file = os.fdopen(fd, "w", encoding="utf-8")
@@ -36,7 +51,10 @@ def atomic_write_text(path: Path, value: str, mode: int = 0o600) -> None:
             file.write(value)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary_path, path)
+        if dir_fd is None:
+            os.replace(temporary_path, path)
+        else:
+            os.replace(temporary_path, path, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         if fd >= 0:
             try:
@@ -44,12 +62,14 @@ def atomic_write_text(path: Path, value: str, mode: int = 0o600) -> None:
             except OSError:
                 pass
         try:
-            temporary_path.unlink(missing_ok=True)
+            os.unlink(temporary_path, dir_fd=dir_fd)
         except OSError:
             pass
         raise
 
-    if os.name == "posix":
+    if dir_fd is not None:
+        os.fsync(dir_fd)
+    elif os.name == "posix":
         directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory_fd)
