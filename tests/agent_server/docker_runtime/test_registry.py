@@ -457,19 +457,28 @@ async def test_get_or_create_reuses_container_after_failed_stop(tmp_path, monkey
 async def test_get_or_create_waits_while_container_is_stopping(tmp_path, monkeypatch):
     runtime = registry(tmp_path, monkeypatch)
     conversation_id = uuid4()
-    stop_event = asyncio.Event()
-    runtime._stopping[conversation_id] = stop_event
+    active = container(conversation_id)
+    runtime._containers[conversation_id] = active
+    stop_entered = threading.Event()
+    stop_release = threading.Event()
+
+    def stop(_self: ConversationContainer) -> None:
+        stop_entered.set()
+        assert stop_release.wait(5)
+
+    monkeypatch.setattr(ConversationContainer, "stop", stop)
     resumed = container(conversation_id)
     resumed.container_id = "rebuilt-after-stop"
     runtime._build_container = lambda conversation_id: resumed
 
+    stop_task = asyncio.create_task(runtime.stop(conversation_id))
+    assert await asyncio.to_thread(stop_entered.wait, 5)
     task = asyncio.create_task(runtime.get_or_create(conversation_id))
     await asyncio.sleep(0.01)
     assert not task.done()
 
-    runtime._stopping.pop(conversation_id, None)
-    stop_event.set()
-
+    stop_release.set()
+    await stop_task
     result = await task
     assert result is resumed
     assert result.container_id == "rebuilt-after-stop"

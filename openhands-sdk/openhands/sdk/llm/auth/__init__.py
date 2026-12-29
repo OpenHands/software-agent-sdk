@@ -11,6 +11,7 @@ from openhands.sdk.llm.auth.credentials import (
 from openhands.sdk.llm.auth.openai import (
     OPENAI_CODEX_MODELS,
     OpenAISubscriptionAuth,
+    SubscriptionLoginRequiredError,
     SupportedVendor,
     create_subscription_llm_from_config,
     inject_system_prefix,
@@ -20,6 +21,7 @@ from openhands.sdk.llm.auth.openai import (
 
 __all__ = [
     "CredentialStore",
+    "SubscriptionLoginRequiredError",
     "OAuthCredentials",
     "OpenAISubscriptionAuth",
     "OPENAI_CODEX_MODELS",

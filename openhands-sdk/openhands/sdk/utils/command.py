@@ -21,6 +21,7 @@ _SENSITIVE_ENV_VARS = frozenset(
     {
         "SESSION_API_KEY",
         "OH_SECRET_KEY",
+        "OH_SUBSCRIPTION_BROKER_TOKEN",
         "LMNR_PROJECT_API_KEY",
         "OTEL_HEADERS",
         "OTEL_EXPORTER_OTLP_HEADERS",

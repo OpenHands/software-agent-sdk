@@ -9,6 +9,7 @@ that will run the agent and is the only code that returns a
 from openhands.sdk.launch.errors import (
     AgentLaunchError,
     LaunchStoreError,
+    SubscriptionLoginRequired,
     UnresolvedProfileReferences,
 )
 from openhands.sdk.launch.finalize import (
@@ -27,6 +28,7 @@ from openhands.sdk.launch.resolve import (
 
 
 __all__ = [
+    "SubscriptionLoginRequired",
     "AgentLaunchError",
     "AgentProfileSource",
     "LaunchRuntime",

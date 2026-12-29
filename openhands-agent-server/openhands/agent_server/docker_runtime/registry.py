@@ -10,7 +10,7 @@ import subprocess
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 from urllib.error import URLError
@@ -21,6 +21,9 @@ from openhands.agent_server.config import V1_SESSION_API_KEY_ENV, Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.docker_runtime.provisioning import RuntimeProvisioningStore
 from openhands.agent_server.docker_runtime.storage import DockerRuntimeStorage
+from openhands.agent_server.docker_runtime.subscription_broker import (
+    DockerSubscriptionBroker,
+)
 from openhands.agent_server.experimental_features import (
     RUNTIME_EXPERIMENTAL_FEATURES_ENV,
 )
@@ -34,6 +37,7 @@ from openhands.agent_server.models import (
 from openhands.agent_server.persistence import ServerStores
 from openhands.agent_server.storage import Reclaimer
 from openhands.sdk.conversation.request import ConversationContainerOptions
+from openhands.sdk.llm.auth.credentials import CredentialStore
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.command import execute_command, sanitized_env
@@ -89,6 +93,7 @@ class ConversationContainer:
     host: str
     api_key: str
     container_id: str
+    broker_generation: int | None = None
 
     def stop(self) -> None:
         result = execute_command(["docker", "stop", self.container_id])
@@ -127,6 +132,18 @@ class ContainerLease:
         self.release()
 
 
+@dataclass(slots=True)
+class _StopState:
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    error: Exception | None = None
+
+
+@dataclass(slots=True)
+class _StartGate:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
 class DockerConversationRegistry(ConversationRegistry):
     def __init__(self, config: Config, stores: ServerStores) -> None:
         super().__init__(config, stores)
@@ -135,10 +152,18 @@ class DockerConversationRegistry(ConversationRegistry):
         )
         self.owner = hashlib.sha256(paths.encode()).hexdigest()[:24]
         self.provisioning = RuntimeProvisioningStore(config)
+        self.subscription_broker = DockerSubscriptionBroker(
+            credential_store=CredentialStore(stores.profile_dir / "auth"),
+            profile_dir=stores.profile_dir / "profiles",
+            bind=config.subscription_broker_bind,
+            enabled=config.subscription_broker_enabled,
+        )
         self._containers: dict[UUID, ConversationContainer] = {}
         self._starts: dict[UUID, asyncio.Task[ConversationContainer]] = {}
         self._deleting: set[UUID] = set()
-        self._stopping: dict[UUID, asyncio.Event] = {}
+        self._stopping: dict[UUID, _StopState] = {}
+        self._start_gates: dict[UUID, _StartGate] = {}
+        self._stop_tasks: set[asyncio.Task[bool]] = set()
         self._leases: dict[UUID, int] = {}
         self._lease_generations: dict[UUID, int] = {}
         self._lock = asyncio.Lock()
@@ -215,11 +240,22 @@ class DockerConversationRegistry(ConversationRegistry):
 
     async def start(self) -> None:
         await asyncio.to_thread(self.cleanup_stale_containers)
+        if self.subscription_broker.enabled:
+            try:
+                await self.subscription_broker.astart()
+            except Exception as exc:
+                logger.warning("Subscription broker unavailable: %s", exc)
         # After the cleanup: with no container left, every runtime is reclaimable.
         await self.reclaimer.start()
         ttl = self.config.conversation_idle_ttl_seconds
         if ttl and ttl > 0:
             self._eviction_task = asyncio.create_task(self._evict_idle_runtimes_loop())
+
+    async def ensure_subscription_broker(self) -> None:
+        """Start the host subscription broker or raise a clear launch error."""
+        if not self.subscription_broker.enabled:
+            raise RuntimeError("The host subscription broker is disabled")
+        await self.subscription_broker.astart()
 
     def add_execution_routes(self, router: APIRouter) -> None:
         from openhands.agent_server.docker_runtime.routers import (
@@ -392,43 +428,58 @@ class DockerConversationRegistry(ConversationRegistry):
                     )
                     self._last_access[conversation_id] = time.monotonic()
                     break
-            await stop_event.wait()
+            await stop_event.event.wait()
 
         if container is not None:
-            if await asyncio.to_thread(container.is_running):
+            stale_broker = container.broker_generation is not None and (
+                not self.subscription_broker.running
+                or self.subscription_broker.generation != container.broker_generation
+            )
+            if stale_broker:
+                await self._stop(conversation_id)
+            elif await asyncio.to_thread(container.is_running):
                 return container
-            async with self._lock:
-                if self._containers.get(conversation_id) is container:
-                    self._containers.pop(conversation_id)
+            else:
+                async with self._lock:
+                    if self._containers.get(conversation_id) is container:
+                        self._containers.pop(conversation_id)
 
         async with self._lock:
             if conversation_id in self._deleting:
                 raise RuntimeError("Conversation is being deleted")
             task = self._starts.get(conversation_id)
             if task is None:
-                task = asyncio.create_task(
-                    asyncio.to_thread(self._build_container, conversation_id)
-                )
+                task = asyncio.create_task(self._build_and_adopt(conversation_id))
                 self._starts[conversation_id] = task
 
+        container = await asyncio.shield(task)
+        async with self._lock:
+            if self._containers.get(conversation_id) is container:
+                return container
+        raise RuntimeError("Conversation container start was cancelled")
+
+    async def _build_and_adopt(self, conversation_id: UUID) -> ConversationContainer:
+        current_task = asyncio.current_task()
         try:
-            container = await asyncio.shield(task)
+            container = await asyncio.to_thread(self._build_container, conversation_id)
         except BaseException:
             async with self._lock:
-                if self._starts.get(conversation_id) is task:
+                if self._starts.get(conversation_id) is current_task:
                     self._starts.pop(conversation_id, None)
             raise
-
         async with self._lock:
             existing = self._containers.get(conversation_id)
             if existing is not None:
                 if existing is not container:
                     await asyncio.to_thread(container.stop)
                 self._last_access[conversation_id] = time.monotonic()
+                if self._starts.get(conversation_id) is current_task:
+                    self._starts.pop(conversation_id, None)
                 return existing
-            if self._starts.get(conversation_id) is not task:
-                await asyncio.to_thread(container.stop)
-                raise RuntimeError("Conversation container start was cancelled")
+            if self._starts.get(conversation_id) is not current_task:
+                # The concurrent _stop owns stopping this container and restoring
+                # it to the registry if the stop fails.
+                return container
             self._starts.pop(conversation_id, None)
             self._containers[conversation_id] = container
             self._last_access[conversation_id] = time.monotonic()
@@ -446,7 +497,31 @@ class DockerConversationRegistry(ConversationRegistry):
             self._deleting.discard(conversation_id)
 
     async def stop(self, conversation_id: UUID) -> None:
-        await self._stop(conversation_id)
+        if not await self._stop(conversation_id):
+            raise RuntimeError("Conversation runtime did not stop")
+
+    async def acquire_conversation_start(self, conversation_id: UUID) -> _StartGate:
+        gate = self._start_gates.get(conversation_id)
+        if gate is None:
+            gate = _StartGate()
+            self._start_gates[conversation_id] = gate
+        gate.users += 1
+        try:
+            await gate.lock.acquire()
+        except BaseException:
+            gate.users -= 1
+            if gate.users == 0 and self._start_gates.get(conversation_id) is gate:
+                self._start_gates.pop(conversation_id, None)
+            raise
+        return gate
+
+    def release_conversation_start(
+        self, conversation_id: UUID, gate: _StartGate
+    ) -> None:
+        gate.lock.release()
+        gate.users -= 1
+        if gate.users == 0 and self._start_gates.get(conversation_id) is gate:
+            self._start_gates.pop(conversation_id, None)
 
     async def stop_if_idle(
         self,
@@ -495,21 +570,42 @@ class DockerConversationRegistry(ConversationRegistry):
                 ):
                     return False
 
-            stop_event = self._stopping.get(conversation_id)
-            if stop_event is not None:
+            wait_state = None
+            stop_state = self._stopping.get(conversation_id)
+            if stop_state is not None:
                 wait_for_stop = True
+                wait_state = stop_state
             else:
-                stop_event = asyncio.Event()
-                self._stopping[conversation_id] = stop_event
+                wait_state = _StopState()
+                self._stopping[conversation_id] = wait_state
                 wait_for_stop = False
                 task = self._starts.pop(conversation_id, None)
                 container = self._containers.get(conversation_id)
 
+        assert wait_state is not None
         if wait_for_stop:
-            await stop_event.wait()
+            await wait_state.event.wait()
+            if wait_state.error is not None:
+                raise wait_state.error
             async with self._lock:
-                return conversation_id not in self._containers
+                if conversation_id not in self._containers:
+                    return True
+                raise RuntimeError("Conversation runtime did not stop")
 
+        stop_task = asyncio.create_task(
+            self._finish_stop(conversation_id, wait_state, task, container)
+        )
+        self._stop_tasks.add(stop_task)
+        stop_task.add_done_callback(self._stop_tasks.discard)
+        return await asyncio.shield(stop_task)
+
+    async def _finish_stop(
+        self,
+        conversation_id: UUID,
+        wait_state: _StopState,
+        task: asyncio.Task[ConversationContainer] | None,
+        container: ConversationContainer | None,
+    ) -> bool:
         try:
             if task is not None:
                 try:
@@ -525,8 +621,14 @@ class DockerConversationRegistry(ConversationRegistry):
                     self._last_access.pop(conversation_id, None)
                     self._sessions.pop(conversation_id, None)
             await self.reclaimer.on_stop(conversation_id)
+            self.subscription_broker.revoke(conversation_id)
             return True
-        except Exception:
+        except BaseException as exc:
+            wait_state.error = (
+                exc
+                if isinstance(exc, Exception)
+                else RuntimeError("Conversation stop was cancelled")
+            )
             if container is not None:
                 async with self._lock:
                     if conversation_id not in self._containers:
@@ -536,7 +638,7 @@ class DockerConversationRegistry(ConversationRegistry):
         finally:
             async with self._lock:
                 self._stopping.pop(conversation_id, None)
-                stop_event.set()
+                wait_state.event.set()
 
     def cleanup_worktree(self, conversation_id: UUID) -> None:
         """Unregister the conversation's worktrees (and its children's) from
@@ -555,7 +657,10 @@ class DockerConversationRegistry(ConversationRegistry):
             self._eviction_task = None
         ids = set(self._containers) | set(self._starts)
         await asyncio.gather(*(self.stop(cid) for cid in ids), return_exceptions=True)
+        while self._stop_tasks:
+            await asyncio.gather(*list(self._stop_tasks), return_exceptions=True)
         # Last, so it also covers the stops above; the next start sweeps them.
+        await asyncio.to_thread(self.subscription_broker.stop)
         await self.reclaimer.shutdown()
 
     # ------------------------------------------------------------------
@@ -687,6 +792,24 @@ class DockerConversationRegistry(ConversationRegistry):
                 ),
             }
         )
+        broker_env: dict[str, str] = {}
+        broker_generation: int | None = None
+        if identity.subscription_enabled:
+            try:
+                self.subscription_broker.ensure_started()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Subscription broker is unavailable: {exc}"
+                ) from exc
+            broker_env, broker_generation = (
+                self.subscription_broker.container_env_with_generation(
+                    conversation_id,
+                    models=frozenset(identity.subscription_models) or None,
+                )
+            )
+            if not broker_env or broker_generation is None:
+                raise RuntimeError("Subscription broker did not issue a grant")
+        env.update(broker_env)
         if "DEBUG" in os.environ:
             env["DEBUG"] = os.environ["DEBUG"]
 
@@ -716,6 +839,7 @@ class DockerConversationRegistry(ConversationRegistry):
         forwarded_env_names.extend(
             name for name in _OBSERVABILITY_ENV_VARS if name in env
         )
+        forwarded_env_names.extend(name for name in broker_env if name in env)
         for name in forwarded_env_names:
             if name in env:
                 flags.extend(("-e", name))
@@ -779,10 +903,15 @@ class DockerConversationRegistry(ConversationRegistry):
             "--port",
             "8000",
         ]
-        result = subprocess.run(
-            command, env=env, capture_output=True, text=True, check=False
-        )
+        try:
+            result = subprocess.run(
+                command, env=env, capture_output=True, text=True, check=False
+            )
+        except BaseException:
+            self.subscription_broker.revoke(conversation_id)
+            raise
         if result.returncode != 0:
+            self.subscription_broker.revoke(conversation_id)
             raise RuntimeError(result.stderr.strip() or "docker run failed")
 
         container_id = result.stdout.strip()
@@ -795,10 +924,12 @@ class DockerConversationRegistry(ConversationRegistry):
                 host=f"http://127.0.0.1:{int(port)}",
                 api_key=identity.api_key.get_secret_value(),
                 container_id=container_id,
+                broker_generation=broker_generation,
             )
             self._wait_until_ready(container)
             return container
         except BaseException:
+            self.subscription_broker.revoke(conversation_id)
             execute_command(["docker", "stop", container_id])
             raise
 

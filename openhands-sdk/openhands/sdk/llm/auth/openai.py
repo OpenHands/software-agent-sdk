@@ -11,22 +11,26 @@ callback server.
 from __future__ import annotations
 
 import asyncio
+import os
 import platform
 import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from aiohttp import web
 from authlib.common.security import generate_token
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
+from filelock import FileLock
 from httpx import AsyncClient, Client
 from joserfc import jwk, jwt
 from joserfc.errors import JoseError
+from pydantic import SecretStr
 
 from openhands.sdk.llm.auth.credentials import (
     CredentialStore,
@@ -48,6 +52,24 @@ SupportedVendor = Literal["openai"]
 OpenAIAuthMethod = Literal["browser", "device_code"]
 
 logger = get_logger(__name__)
+
+SUBSCRIPTION_LOGIN_REQUIRED = "OpenAI subscription login is required"
+SUBSCRIPTION_BROKER_URL_ENV = "OH_SUBSCRIPTION_BROKER_URL"
+SUBSCRIPTION_BROKER_TOKEN_ENV = "OH_SUBSCRIPTION_BROKER_TOKEN"
+
+
+class SubscriptionLoginRequiredError(ValueError):
+    """No usable OpenAI subscription credential is available on this host."""
+
+
+_refresh_locks_guard = threading.Lock()
+_refresh_locks: dict[Path, threading.Lock] = {}
+
+
+def _thread_refresh_lock(directory: Path) -> threading.Lock:
+    with _refresh_locks_guard:
+        return _refresh_locks.setdefault(directory.resolve(), threading.Lock())
+
 
 # =========================================================================
 # Consent banner constants
@@ -379,9 +401,15 @@ async def _poll_device_code(device_code: DeviceCode) -> dict[str, Any]:
     raise RuntimeError("Device auth timed out after 15 minutes")
 
 
+def _refresh_failure(status_code: int) -> Exception:
+    if status_code in (400, 401, 403):
+        return SubscriptionLoginRequiredError(SUBSCRIPTION_LOGIN_REQUIRED)
+    return RuntimeError(f"Token refresh failed: {status_code}")
+
+
 async def _refresh_access_token(refresh_token: str) -> dict[str, Any]:
     """Refresh the access token using a refresh token."""
-    async with AsyncClient() as client:
+    async with AsyncClient(timeout=30) as client:
         response = await client.post(
             f"{ISSUER}/oauth/token",
             data={
@@ -392,13 +420,13 @@ async def _refresh_access_token(refresh_token: str) -> dict[str, Any]:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         if not response.is_success:
-            raise RuntimeError(f"Token refresh failed: {response.status_code}")
+            raise _refresh_failure(response.status_code)
         return response.json()
 
 
 def _refresh_access_token_sync(refresh_token: str) -> dict[str, Any]:
     """Synchronously refresh the access token using a refresh token."""
-    with Client() as client:
+    with Client(timeout=30) as client:
         response = client.post(
             f"{ISSUER}/oauth/token",
             data={
@@ -409,7 +437,7 @@ def _refresh_access_token_sync(refresh_token: str) -> dict[str, Any]:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         if not response.is_success:
-            raise RuntimeError(f"Token refresh failed: {response.status_code}")
+            raise _refresh_failure(response.status_code)
         return response.json()
 
 
@@ -476,8 +504,14 @@ class OpenAISubscriptionAuth:
             credential_store: Optional custom credential store.
             oauth_port: Port for the local OAuth callback server.
         """
-        self._credential_store = credential_store or CredentialStore()
+        self._credential_store_value: CredentialStore | None = credential_store
         self._oauth_port = oauth_port
+
+    @property
+    def _credential_store(self) -> CredentialStore:
+        if self._credential_store_value is None:
+            self._credential_store_value = CredentialStore()
+        return self._credential_store_value
 
     @property
     def vendor(self) -> str:
@@ -493,31 +527,93 @@ class OpenAISubscriptionAuth:
         creds = self.get_credentials()
         return creds is not None and not creds.is_expired()
 
-    async def refresh_if_needed(self) -> OAuthCredentials | None:
-        """Refresh credentials if they are expired.
+    @staticmethod
+    def _refresh_release(
+        file_lock: FileLock, thread_lock: threading.Lock
+    ) -> Callable[[], None]:
+        released = False
 
-        Returns:
-            Updated credentials, or None if no credentials exist.
+        def release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            try:
+                file_lock.release()
+            finally:
+                thread_lock.release()
 
-        Raises:
-            RuntimeError: If token refresh fails.
-        """
-        creds = self.get_credentials()
-        if creds is None:
-            return None
+        return release
 
-        if not creds.is_expired():
-            return creds
+    def _acquire_refresh_lock(self) -> Callable[[], None]:
+        directory = self._credential_store.credentials_dir.resolve()
+        thread_lock = _thread_refresh_lock(directory)
+        thread_lock.acquire()
+        file_lock = FileLock(
+            str(directory / f".{self.vendor}-refresh.lock"), timeout=30
+        )
+        try:
+            file_lock.acquire()
+        except BaseException:
+            thread_lock.release()
+            raise
+        return self._refresh_release(file_lock, thread_lock)
 
-        logger.info("Refreshing OpenAI access token")
-        tokens = await _refresh_access_token(creds.refresh_token)
-        updated = self._credential_store.update_tokens(
+    def _delete_if_unchanged(self, creds: OAuthCredentials) -> None:
+        current = self.get_credentials()
+        if (
+            current is not None
+            and current.refresh_token == creds.refresh_token
+            and current.access_token == creds.access_token
+        ):
+            self._credential_store.delete(self.vendor)
+
+    def _store_refreshed_tokens(
+        self, tokens: dict[str, Any]
+    ) -> OAuthCredentials | None:
+        return self._credential_store.update_tokens(
             vendor=self.vendor,
             access_token=tokens["access_token"],
             refresh_token=tokens.get("refresh_token"),
             expires_in=tokens.get("expires_in", 3600),
         )
-        return updated
+
+    async def refresh_if_needed(self) -> OAuthCredentials | None:
+        """Refresh credentials if they are expired.
+
+        Lock acquisition, the provider call, and the credential write all run in
+        a worker thread so the event loop never blocks on the cross-thread lock.
+
+        Returns:
+            Updated credentials, or None if no credentials exist.
+
+        Raises:
+            SubscriptionLoginRequiredError: If the grant was revoked.
+            RuntimeError: If token refresh fails for a transient reason.
+        """
+        creds = self.get_credentials()
+        if creds is None or not creds.is_expired():
+            return creds
+        return await asyncio.to_thread(self._refresh_if_needed_in_worker)
+
+    def _refresh_if_needed_in_worker(self) -> OAuthCredentials | None:
+        release = self._acquire_refresh_lock()
+        try:
+            creds = self.get_credentials()
+            if creds is None:
+                return None
+            if not creds.is_expired():
+                return creds
+
+            logger.info("Refreshing OpenAI access token")
+            try:
+                tokens = asyncio.run(_refresh_access_token(creds.refresh_token))
+            except SubscriptionLoginRequiredError:
+                self._delete_if_unchanged(creds)
+                raise
+            return self._store_refreshed_tokens(tokens)
+        finally:
+            release()
 
     def refresh_if_needed_sync(self) -> OAuthCredentials | None:
         """Synchronously refresh credentials if they are expired."""
@@ -528,14 +624,23 @@ class OpenAISubscriptionAuth:
         if not creds.is_expired():
             return creds
 
-        logger.info("Refreshing OpenAI access token")
-        tokens = _refresh_access_token_sync(creds.refresh_token)
-        return self._credential_store.update_tokens(
-            vendor=self.vendor,
-            access_token=tokens["access_token"],
-            refresh_token=tokens.get("refresh_token"),
-            expires_in=tokens.get("expires_in", 3600),
-        )
+        release = self._acquire_refresh_lock()
+        try:
+            creds = self.get_credentials()
+            if creds is None:
+                return None
+            if not creds.is_expired():
+                return creds
+
+            logger.info("Refreshing OpenAI access token")
+            try:
+                tokens = _refresh_access_token_sync(creds.refresh_token)
+            except SubscriptionLoginRequiredError:
+                self._delete_if_unchanged(creds)
+                raise
+            return self._store_refreshed_tokens(tokens)
+        finally:
+            release()
 
     async def login(
         self,
@@ -672,7 +777,7 @@ class OpenAISubscriptionAuth:
                 refresh_token=tokens["refresh_token"],
                 expires_at=expires_at,
             )
-            self._credential_store.save(credentials)
+            await asyncio.to_thread(self.save_credentials, credentials)
             logger.info("OpenAI OAuth login successful")
             return credentials
 
@@ -741,13 +846,17 @@ class OpenAISubscriptionAuth:
             expires_at=expires_at,
         )
         if persist:
-            self.save_credentials(credentials)
+            await asyncio.to_thread(self.save_credentials, credentials)
         logger.info("OpenAI device-code login successful")
         return credentials
 
     def save_credentials(self, credentials: OAuthCredentials) -> None:
-        """Persist OpenAI subscription credentials."""
-        self._credential_store.save(credentials)
+        """Persist OpenAI subscription credentials under the refresh lock."""
+        release = self._acquire_refresh_lock()
+        try:
+            self._credential_store.save(credentials)
+        finally:
+            release()
 
     def extract_chatgpt_account_id(self, credentials: OAuthCredentials) -> str | None:
         """Return the ChatGPT account id for request headers, if present."""
@@ -759,13 +868,20 @@ class OpenAISubscriptionAuth:
         Returns:
             True if credentials were removed, False if none existed.
         """
-        return self._credential_store.delete(self.vendor)
+        release = self._acquire_refresh_lock()
+        try:
+            return self._credential_store.delete(self.vendor)
+        finally:
+            release()
 
     def create_llm(
         self,
         model: str = "gpt-5.5",
         credentials: OAuthCredentials | None = None,
         instructions: str | None = None,
+        *,
+        broker_url: str | None = None,
+        broker_token: str | None = None,
         **llm_kwargs: Any,
     ) -> LLM:
         """Create an LLM instance configured for Codex subscription access.
@@ -774,6 +890,9 @@ class OpenAISubscriptionAuth:
             model: The OpenAI model ID to request from the Codex endpoint.
             credentials: OAuth credentials to use. If None, uses stored credentials.
             instructions: Optional instructions for the Codex model.
+            broker_url: Base URL of a host-owned subscription broker. When set,
+                requests go through the broker and never carry an OAuth token.
+            broker_token: Conversation-scoped credential presented to the broker.
             **llm_kwargs: Additional arguments to pass to LLM constructor.
 
         Returns:
@@ -790,18 +909,25 @@ class OpenAISubscriptionAuth:
                 "Expected a non-empty OpenAI model ID without spaces or slashes"
             )
 
-        creds = credentials or self.get_credentials()
-        if creds is None:
-            raise ValueError(
-                "No credentials available. Call login() first or provide credentials."
-            )
-
-        account_id = _extract_chatgpt_account_id(creds.access_token)
-        if not account_id:
-            logger.warning(
-                "Could not extract chatgpt_account_id from access token. "
-                "API requests may fail."
-            )
+        broker = broker_token is not None
+        if broker:
+            if not broker_url:
+                raise ValueError("Subscription broker URL is required")
+            creds: OAuthCredentials | None = None
+            account_id: str | None = None
+        else:
+            creds = credentials or self.get_credentials()
+            if creds is None:
+                raise ValueError(
+                    "No credentials available. Call login() first or provide "
+                    "credentials."
+                )
+            account_id = _extract_chatgpt_account_id(creds.access_token)
+            if not account_id:
+                logger.warning(
+                    "Could not extract chatgpt_account_id from access token. "
+                    "API requests may fail."
+                )
 
         # Build extra_body with Codex-specific params
         extra_body: dict[str, Any] = {"store": False}
@@ -816,8 +942,6 @@ class OpenAISubscriptionAuth:
             "OpenAI-Beta": "responses=experimental",
             "User-Agent": f"openhands-sdk ({platform.system()}; {platform.machine()})",
         }
-        if account_id:
-            extra_headers["chatgpt-account-id"] = account_id
 
         # The Codex endpoint speaks Responses even for IDs unknown to LiteLLM.
         if llm_kwargs.get("api_mode", "auto") == "auto":
@@ -826,7 +950,7 @@ class OpenAISubscriptionAuth:
         # Codex API requires streaming and doesn't support temperature/max_output_tokens
         llm = LLM(
             model=f"openai/{model}",
-            base_url=CODEX_API_ENDPOINT.rsplit("/", 1)[0],
+            base_url=broker_url if broker else CODEX_API_ENDPOINT.rsplit("/", 1)[0],
             api_key=None,
             extra_headers=extra_headers,
             litellm_extra_body=extra_body,
@@ -844,8 +968,14 @@ class OpenAISubscriptionAuth:
         llm.temperature = None
         llm.auth_type = "subscription"
         llm.subscription_vendor = "openai"
-        llm._subscription_credential_store = self._credential_store
-        llm._subscription_credentials = creds
+        if broker:
+            assert broker_token is not None
+            llm._subscription_credential_store = None
+            llm._subscription_credentials = None
+            llm._subscription_broker_token = SecretStr(broker_token)
+        else:
+            llm._subscription_credential_store = self._credential_store
+            llm._subscription_credentials = creds
         return llm
 
 
@@ -909,22 +1039,91 @@ async def subscription_login_async(
     return auth.create_llm(model=model, credentials=creds, **llm_kwargs)
 
 
+def _subscription_broker_config() -> tuple[str, str] | None:
+    """Read the host-injected broker endpoint and conversation-scoped token."""
+    broker_url = os.environ.get(SUBSCRIPTION_BROKER_URL_ENV, "").strip()
+    broker_token = os.environ.get(SUBSCRIPTION_BROKER_TOKEN_ENV, "").strip()
+    if not broker_url and not broker_token:
+        return None
+    if not broker_url or not broker_token:
+        raise ValueError("Incomplete subscription broker configuration")
+    parsed = urlsplit(broker_url)
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid subscription broker URL") from exc
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or any(c.isspace() for c in broker_token)
+    ):
+        raise ValueError("Invalid subscription broker configuration")
+    return broker_url.rstrip("/"), broker_token
+
+
+def rehydrate_subscription_broker(llm: LLM) -> None:
+    """Reattach the process-scoped broker capability after LLM deserialization."""
+    if (
+        llm.auth_type != "subscription"
+        or llm._subscription_credentials is not None
+        or llm._subscription_broker_token is not None
+    ):
+        return
+    broker = _subscription_broker_config()
+    if broker is None:
+        return
+    broker_url, broker_token = broker
+    old_path = urlsplit(llm.base_url or "").path.rstrip("/")
+    new_path = urlsplit(broker_url).path.rstrip("/")
+    marker = "/conversations/"
+    matches = old_path == new_path or (
+        marker in old_path
+        and marker in new_path
+        and old_path.rsplit(marker, 1)[-1] == new_path.rsplit(marker, 1)[-1]
+    )
+    if not matches:
+        return
+    llm.base_url = broker_url
+    llm._subscription_broker_token = SecretStr(broker_token)
+
+
 def create_subscription_llm_from_config(llm: LLM) -> LLM:
-    """Create a runtime subscription LLM from a serialized LLM config."""
+    """Create runtime subscription LLMs from serialized configs.
+
+    Router-backed agents hydrate every subscription route. In a conversation
+    container with a broker configured, each route talks to the host broker
+    with its conversation-scoped token instead of reading a local login.
+    """
+    from openhands.sdk.llm.router.base import RouterLLM
+
+    if isinstance(llm, RouterLLM):
+        updates: dict[str, LLM] = {}
+        for route_name, route_llm in llm.llms_for_routing.items():
+            resolved = create_subscription_llm_from_config(route_llm)
+            if resolved is not route_llm:
+                updates[route_name] = resolved
+        if not updates:
+            return llm
+        return llm.model_copy(
+            update={"llms_for_routing": {**llm.llms_for_routing, **updates}}
+        )
+
     if llm.auth_type != "subscription":
         return llm
     # Serialized configs restore the flag but not runtime-only credentials.
-    if llm.is_subscription and llm._subscription_credentials is not None:
+    if llm.is_subscription and (
+        llm._subscription_credentials is not None
+        or llm._subscription_broker_token is not None
+    ):
         return llm
 
     vendor = llm.subscription_vendor or "openai"
     if vendor != "openai":
         raise ValueError(f"Unsupported subscription vendor: {vendor}")
-
-    auth = OpenAISubscriptionAuth()
-    credentials = auth.refresh_if_needed_sync()
-    if credentials is None:
-        raise ValueError("OpenAI subscription login is required")
 
     llm_kwargs = llm.model_dump(
         exclude_none=True,
@@ -945,6 +1144,21 @@ def create_subscription_llm_from_config(llm: LLM) -> LLM:
     llm_kwargs["usage_id"] = llm.usage_id
     if "reasoning_effort" in llm.model_fields_set:
         llm_kwargs["reasoning_effort"] = llm.reasoning_effort
+
+    auth = OpenAISubscriptionAuth()
+    broker = _subscription_broker_config()
+    if broker is not None:
+        broker_url, broker_token = broker
+        return auth.create_llm(
+            model=llm.model,
+            broker_url=broker_url,
+            broker_token=broker_token,
+            **llm_kwargs,
+        )
+
+    credentials = auth.refresh_if_needed_sync()
+    if credentials is None:
+        raise SubscriptionLoginRequiredError(SUBSCRIPTION_LOGIN_REQUIRED)
 
     return auth.create_llm(
         model=llm.model,

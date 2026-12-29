@@ -57,7 +57,9 @@ async def _forward(
 ) -> tuple[dict[str, Any], Any, RuntimeIdentity]:
     registry = _registry(runtime_config)
     body = request.model_dump(mode="json", context={"expose_secrets": True})
-    payload, launched, _, _ = await _prepare_forward(body, registry, existing=existing)
+    payload, launched, _, _, _ = await _prepare_forward(
+        body, registry, existing=existing
+    )
     provisioning = RuntimeProvisioningStore(runtime_config)
     identity = provisioning.create(uuid4())
     return payload(identity.cipher), launched, identity
@@ -73,7 +75,7 @@ async def test_forward_preserves_worktree_flag(tmp_path, monkeypatch, worktree):
         agent=Agent(llm=LLM(model="test", api_key=SecretStr("model-key"))),
         worktree=worktree,
     )
-    payload, _, _, forwarded_worktree = await _prepare_forward(
+    payload, _, _, forwarded_worktree, _ = await _prepare_forward(
         request.model_dump(mode="json", context={"expose_secrets": True}),
         registry,
         existing=False,
@@ -173,7 +175,7 @@ async def test_every_encrypted_field_reaches_the_container_decryptable(
     body = request.model_dump(mode="json", context={"cipher": runtime_config.cipher})
     registry = _registry(runtime_config)
 
-    payload, _, _, _ = await _prepare_forward(body, registry, existing=False)
+    payload, _, _, _, _ = await _prepare_forward(body, registry, existing=False)
     identity = RuntimeProvisioningStore(runtime_config).create(uuid4())
     received = StartConversationRequest.model_validate(
         payload(identity.cipher), context={"cipher": identity.cipher}

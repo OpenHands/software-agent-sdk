@@ -19,6 +19,7 @@ from openhands.sdk.llm.auth.openai import (
     OPENAI_CODEX_MODELS,
     DeviceCode,
     OpenAISubscriptionAuth,
+    SubscriptionLoginRequiredError,
 )
 from openhands.sdk.llm.utils.unverified_models import (
     _extract_model_and_provider,
@@ -201,9 +202,14 @@ async def get_openai_subscription_status() -> SubscriptionStatusResponse:
     auth = _get_openai_subscription_auth()
     try:
         await auth.refresh_if_needed()
-    except (RuntimeError, httpx.HTTPError):
-        # A rejected refresh (RuntimeError) or an unreachable auth.openai.com
-        # (httpx transport error) both leave no usable login right now.
+    except (
+        RuntimeError,
+        httpx.HTTPError,
+        SubscriptionLoginRequiredError,
+        TimeoutError,
+    ):
+        # A revoked grant, rejected refresh, unreachable auth.openai.com, or
+        # credential-lock timeout leaves no usable login right now.
         return SubscriptionStatusResponse(connected=False)
     return _status_from_auth(auth)
 
@@ -272,7 +278,7 @@ async def poll_openai_subscription_device_login(
             return SubscriptionStatusResponse(connected=False)
         if pending.epoch != current_epoch:
             return SubscriptionStatusResponse(connected=False)
-        auth.save_credentials(credentials)
+        await asyncio.to_thread(auth.save_credentials, credentials)
         return SubscriptionStatusResponse(
             connected=True, expires_at=credentials.expires_at
         )
@@ -289,5 +295,5 @@ async def logout_openai_subscription() -> SubscriptionStatusResponse:
     async with _OPENAI_DEVICE_LOGIN_LOCK:
         _OPENAI_DEVICE_LOGIN_EPOCH += 1
         _PENDING_OPENAI_DEVICE_LOGINS.clear()
-        auth.logout()
+        await asyncio.to_thread(auth.logout)
     return SubscriptionStatusResponse(connected=False)
