@@ -1,6 +1,6 @@
 """Critics inside running conversations.
 
-Usage: refinement_run.py [scripted|live]
+Usage: refinement_run.py [scripted|live|per-request]
 
 Scenarios (scripted agent unless noted):
   refine     a scoring critic (0.2, 0.3, 0.1) with threshold 0.6, max 2
@@ -12,6 +12,9 @@ Scenarios (scripted agent unless noted):
   api        APIBasedCritic built from settings, against a local stand-in for
              the critic service's /classify endpoint (first reply HTTP 500)
 In `live` mode only `api` runs, with the run's real model as the agent.
+In `per-request` mode only `per_request` runs: a critic that always scores
+0.2 (threshold 0.6, max 3) over two user requests in one conversation, each
+`send_message` + `run()`; the script has four finishes for each request.
 """
 
 import hashlib
@@ -103,6 +106,50 @@ def run(critic, script, *, hook_config=None, message="Write out.txt, then finish
 touch = {"tool": "terminal", "args": {"command": "echo hi > out.txt"}}
 fin = {"finish": "done"}
 result: dict = {"ok": True}
+
+if MODE == "per-request":
+    SCORES[:] = [0.2] * 8
+    conversation = Conversation(
+        agent=Agent(
+            llm=make_llm([touch, fin, fin, fin, fin, fin, fin, fin, fin]),
+            tools=[Tool(name=TerminalTool.name)],
+            critic=ScoringCritic(
+                iterative_refinement=IterativeRefinementConfig(
+                    success_threshold=0.6, max_iterations=3
+                )
+            ),
+        ),
+        workspace=str(ws),
+        visualizer=None,
+    )
+    for name, text in [
+        ("first", "Write out.txt, then finish."),
+        ("second", "Now append a line to out.txt, then finish."),
+    ]:
+        start = len(conversation.state.events)
+        conversation.send_message(text)
+        conversation.run()
+        events = list(conversation.state.events)[start:]
+        result[name] = {
+            "status": conversation.state.execution_status.value,
+            "counter": conversation.state.agent_state.get(
+                ITERATIVE_REFINEMENT_ITERATION_KEY, 0
+            ),
+            "finish_scores": [
+                e.critic_result.score if e.critic_result else None
+                for e in events
+                if isinstance(e, ActionEvent) and e.tool_name == "finish"
+            ],
+            "followups": [
+                "".join(c.text for c in e.llm_message.content)
+                for e in events
+                if isinstance(e, MessageEvent) and e.source == "user"
+            ][1:],
+            "script_left": len(conversation.agent.llm._scripted_responses),  # type: ignore[attr-defined]
+        }
+    conversation.close()
+    emit(result)
+    sys.exit(0)
 
 if MODE == "scripted":
     refine = IterativeRefinementConfig(success_threshold=0.6, max_iterations=2)
