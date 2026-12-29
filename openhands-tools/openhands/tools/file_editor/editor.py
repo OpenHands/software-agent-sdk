@@ -52,10 +52,14 @@ def _is_encodable(text: str, encoding: str) -> bool:
     return True
 
 
-def _uses_crlf(path: Path) -> bool:
-    """Return True if the file's first line ends with CRLF."""
-    with open(path, "rb") as f:
-        return f.readline().endswith(b"\r\n")
+def _uses_crlf(path: Path, encoding: str) -> bool:
+    """Return True if the file's first line ends with CRLF.
+
+    The line is read in the file's own encoding: in UTF-16 a CRLF is not the
+    byte sequence ``b"\\r\\n"``, so a raw byte check would miss it.
+    """
+    with open(path, encoding=encoding, errors="replace", newline="\n") as f:
+        return f.readline().endswith("\r\n")
 
 
 def _occurrence_starts(text: str, needle: str) -> list[int]:
@@ -511,6 +515,11 @@ class FileEditor:
         if path.is_symlink():
             path = path.resolve()
 
+        # file_text uses "\n", as read_file returns it; keep a CRLF file CRLF.
+        # Check before the UTF-8 fallback below: it must read the original file
+        # with the encoding it was written in.
+        newline = "\r\n" if path.exists() and _uses_crlf(path, encoding) else None
+
         default = self._encoding_manager.default_encoding
         if encoding != default and not _is_encodable(file_text, encoding):
             logger.warning(
@@ -519,8 +528,6 @@ class FileEditor:
             )
             encoding = default
 
-        # file_text uses "\n", as read_file returns it; keep a CRLF file CRLF.
-        newline = "\r\n" if path.exists() and _uses_crlf(path) else None
         with self._temp_file(path, file_text, encoding, newline) as tmp_path:
             # Preserve the original file's permission bits when it already exists.
             if path.exists():
