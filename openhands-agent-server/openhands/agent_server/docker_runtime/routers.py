@@ -231,6 +231,30 @@ async def start_docker_conversation(
     *,
     include_skills: bool = False,
 ) -> tuple[int, Any, UUID]:
+    """Start a Docker conversation with per-conversation serialized prepare/accept."""
+    body = body.copy()
+    try:
+        conversation_id = (
+            UUID(body["conversation_id"]) if body.get("conversation_id") else uuid4()
+        )
+    except (TypeError, ValueError) as exc:
+        raise Invalid("Invalid conversation_id") from exc
+    body["conversation_id"] = str(conversation_id)
+    gate = await registry.acquire_conversation_start(conversation_id)
+    try:
+        return await _start_docker_conversation_serialized(
+            body, registry, include_skills=include_skills
+        )
+    finally:
+        registry.release_conversation_start(conversation_id, gate)
+
+
+async def _start_docker_conversation_serialized(
+    body: dict[str, Any],
+    registry: DockerConversationRegistry,
+    *,
+    include_skills: bool = False,
+) -> tuple[int, Any, UUID]:
     """Start a Docker conversation through the same path as the REST route."""
     body = body.copy()
     if body.pop("conversation_runtime", None) not in (None, "docker"):

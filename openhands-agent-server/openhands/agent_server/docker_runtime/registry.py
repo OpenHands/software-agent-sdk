@@ -10,7 +10,7 @@ import subprocess
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 from urllib.error import URLError
@@ -132,6 +132,18 @@ class ContainerLease:
         self.release()
 
 
+@dataclass(slots=True)
+class _StopState:
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    error: Exception | None = None
+
+
+@dataclass(slots=True)
+class _StartGate:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
 class DockerConversationRegistry(ConversationRegistry):
     def __init__(self, config: Config, stores: ServerStores) -> None:
         super().__init__(config, stores)
@@ -149,7 +161,8 @@ class DockerConversationRegistry(ConversationRegistry):
         self._containers: dict[UUID, ConversationContainer] = {}
         self._starts: dict[UUID, asyncio.Task[ConversationContainer]] = {}
         self._deleting: set[UUID] = set()
-        self._stopping: dict[UUID, asyncio.Event] = {}
+        self._stopping: dict[UUID, _StopState] = {}
+        self._start_gates: dict[UUID, _StartGate] = {}
         self._leases: dict[UUID, int] = {}
         self._lease_generations: dict[UUID, int] = {}
         self._lock = asyncio.Lock()
@@ -414,7 +427,7 @@ class DockerConversationRegistry(ConversationRegistry):
                     )
                     self._last_access[conversation_id] = time.monotonic()
                     break
-            await stop_event.wait()
+            await stop_event.event.wait()
 
         if container is not None:
             stale_broker = container.broker_generation is not None and (
@@ -483,7 +496,31 @@ class DockerConversationRegistry(ConversationRegistry):
             self._deleting.discard(conversation_id)
 
     async def stop(self, conversation_id: UUID) -> None:
-        await self._stop(conversation_id)
+        if not await self._stop(conversation_id):
+            raise RuntimeError("Conversation runtime did not stop")
+
+    async def acquire_conversation_start(self, conversation_id: UUID) -> _StartGate:
+        gate = self._start_gates.get(conversation_id)
+        if gate is None:
+            gate = _StartGate()
+            self._start_gates[conversation_id] = gate
+        gate.users += 1
+        try:
+            await gate.lock.acquire()
+        except BaseException:
+            gate.users -= 1
+            if gate.users == 0 and self._start_gates.get(conversation_id) is gate:
+                self._start_gates.pop(conversation_id, None)
+            raise
+        return gate
+
+    def release_conversation_start(
+        self, conversation_id: UUID, gate: _StartGate
+    ) -> None:
+        gate.lock.release()
+        gate.users -= 1
+        if gate.users == 0 and self._start_gates.get(conversation_id) is gate:
+            self._start_gates.pop(conversation_id, None)
 
     async def stop_if_idle(
         self,
@@ -532,20 +569,27 @@ class DockerConversationRegistry(ConversationRegistry):
                 ):
                     return False
 
-            stop_event = self._stopping.get(conversation_id)
-            if stop_event is not None:
+            wait_state = None
+            stop_state = self._stopping.get(conversation_id)
+            if stop_state is not None:
                 wait_for_stop = True
+                wait_state = stop_state
             else:
-                stop_event = asyncio.Event()
-                self._stopping[conversation_id] = stop_event
+                wait_state = _StopState()
+                self._stopping[conversation_id] = wait_state
                 wait_for_stop = False
                 task = self._starts.pop(conversation_id, None)
                 container = self._containers.get(conversation_id)
 
+        assert wait_state is not None
         if wait_for_stop:
-            await stop_event.wait()
+            await wait_state.event.wait()
+            if wait_state.error is not None:
+                raise wait_state.error
             async with self._lock:
-                return conversation_id not in self._containers
+                if conversation_id not in self._containers:
+                    return True
+                raise RuntimeError("Conversation runtime did not stop")
 
         try:
             if task is not None:
@@ -564,7 +608,8 @@ class DockerConversationRegistry(ConversationRegistry):
             await self.reclaimer.on_stop(conversation_id)
             self.subscription_broker.revoke(conversation_id)
             return True
-        except Exception:
+        except Exception as exc:
+            wait_state.error = exc
             if container is not None:
                 async with self._lock:
                     if conversation_id not in self._containers:
@@ -574,7 +619,7 @@ class DockerConversationRegistry(ConversationRegistry):
         finally:
             async with self._lock:
                 self._stopping.pop(conversation_id, None)
-                stop_event.set()
+                wait_state.event.set()
 
     def cleanup_worktree(self, conversation_id: UUID) -> None:
         """Unregister the conversation's worktrees (and its children's) from

@@ -1256,9 +1256,13 @@ async def test_parallel_stop_failure_restores_container_in_registry(
     assert await asyncio.to_thread(entered.wait, 5)
     stop_task = asyncio.create_task(registry.stop(conversation_id))
     await asyncio.sleep(0.05)
+    waiter_task = asyncio.create_task(registry.stop(conversation_id))
+    await asyncio.sleep(0.05)
     release.set()
     with pytest.raises(RuntimeError, match="docker stop failed"):
         await stop_task
+    with pytest.raises(RuntimeError, match="docker stop failed"):
+        await waiter_task
     await asyncio.gather(get_task, return_exceptions=True)
     assert registry.get(conversation_id) is built
     assert conversation_id not in registry._starts
@@ -1318,5 +1322,147 @@ async def test_unaccepted_subscription_container_is_replaced_when_retry_changes_
             .joinpath("meta.json")
             .exists()
         )
+    finally:
+        registry.subscription_broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_scope_replacement_aborts_when_stop_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openhands.agent_server.docker_runtime.registry import ConversationContainer
+
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    registry = DockerConversationRegistry(config, stores)
+    registry.subscription_broker.ensure_started()
+    conversation_id = uuid4()
+    identity = registry.provisioning.create(conversation_id).model_copy(
+        update={"subscription_enabled": True, "subscription_models": [MODEL]}
+    )
+    registry.provisioning.save(identity)
+    old = ConversationContainer("http://old", "old-key", "old-container")
+    registry._containers[conversation_id] = old
+
+    def failed_stop(self) -> None:
+        raise RuntimeError("docker stop failed")
+
+    monkeypatch.setattr(ConversationContainer, "stop", failed_stop)
+    body = {
+        "conversation_id": str(conversation_id),
+        "conversation_runtime": "docker",
+        "workspace": {"kind": "LocalWorkspace", "working_dir": "/workspace"},
+        "agent_settings": OpenHandsAgentSettings(
+            llm=LLM(model="gpt-4o", api_key="api-key")
+        ).model_dump(mode="json", context={"expose_secrets": True}),
+    }
+    try:
+        with pytest.raises(RuntimeError, match="docker stop failed"):
+            await start_docker_conversation(body, registry)
+        stored = registry.provisioning.load(conversation_id)
+        assert stored.subscription_enabled is True
+        assert stored.subscription_models == [MODEL]
+        assert registry.get(conversation_id) is old
+    finally:
+        registry.subscription_broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_parallel_posts_same_uuid_serialize_prepare_and_accept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openhands.agent_server.docker_runtime import routers as docker_routers
+    from openhands.agent_server.docker_runtime.registry import ConversationContainer
+
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    CredentialStore(credentials_dir=stores.profile_dir / "auth").save(
+        OAuthCredentials(
+            vendor="openai",
+            access_token=HOST_ACCESS_TOKEN,
+            refresh_token=HOST_REFRESH_TOKEN,
+            expires_at=int(time.time() * 1000) + 3_600_000,
+        )
+    )
+    registry = DockerConversationRegistry(config, stores)
+    conversation_id = uuid4()
+    builds: list[str] = []
+    stopped: list[str] = []
+    post_calls = 0
+    entered = threading.Event()
+    release = threading.Event()
+
+    def build(_cid: UUID) -> ConversationContainer:
+        builds.append("built")
+        return ConversationContainer(
+            f"http://container-{len(builds)}", "inner-key", f"container-{len(builds)}"
+        )
+
+    monkeypatch.setattr(registry, "_build_container", build)
+    monkeypatch.setattr(
+        ConversationContainer, "stop", lambda self: stopped.append(self.container_id)
+    )
+    monkeypatch.setattr(ConversationContainer, "is_running", lambda self: True)
+
+    class FakeResponse:
+        status_code = 200
+        content = b"{}"
+        is_error = False
+
+        def json(self):
+            return {}
+
+    class FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+        async def post(self, *args: Any, **kwargs: Any):
+            nonlocal post_calls
+            post_calls += 1
+            if post_calls == 1:
+                entered.set()
+                await asyncio.to_thread(release.wait, 5)
+                conv_dir = registry.conversation_dir(conversation_id)
+                conv_dir.mkdir(parents=True, exist_ok=True)
+                (conv_dir / "meta.json").write_text("{}")
+            return FakeResponse()
+
+    monkeypatch.setattr(docker_routers.httpx, "AsyncClient", FakeClient)
+    first_body = {
+        "conversation_id": str(conversation_id),
+        "conversation_runtime": "docker",
+        "workspace": {"kind": "LocalWorkspace", "working_dir": "/workspace"},
+        "agent_settings": OpenHandsAgentSettings(
+            llm=LLM(model="openai/gpt-5.5", auth_type="subscription")
+        ).model_dump(mode="json", context={"expose_secrets": True}),
+    }
+    second_body = {
+        "conversation_id": str(conversation_id),
+        "conversation_runtime": "docker",
+        "workspace": {"kind": "LocalWorkspace", "working_dir": "/workspace"},
+        "agent_settings": OpenHandsAgentSettings(
+            llm=LLM(model="gpt-4o", api_key="api-key")
+        ).model_dump(mode="json", context={"expose_secrets": True}),
+    }
+    try:
+        first = asyncio.create_task(start_docker_conversation(first_body, registry))
+        assert await asyncio.to_thread(entered.wait, 5)
+        second = asyncio.create_task(start_docker_conversation(second_body, registry))
+        await asyncio.sleep(0.05)
+        assert not second.done()
+        release.set()
+        results = await asyncio.gather(first, second)
+        assert [result[0] for result in results] == [200, 200]
+        assert builds == ["built"]
+        assert stopped == []
+        stored = registry.provisioning.load(conversation_id)
+        assert stored.subscription_enabled is True
+        assert stored.subscription_models == ["gpt-5.5"]
     finally:
         registry.subscription_broker.stop()
