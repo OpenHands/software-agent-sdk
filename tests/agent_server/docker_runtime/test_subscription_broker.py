@@ -1515,17 +1515,21 @@ async def test_reprovision_waits_for_per_uuid_start_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from openhands.agent_server.docker_runtime import routers as docker_routers
+    from openhands.agent_server.docker_runtime.registry import ConversationContainer
 
     config = _docker_env_setup(tmp_path, monkeypatch)
     stores = ServerStores.from_config(config)
     registry = DockerConversationRegistry(config, stores)
     conversation_id = uuid4()
+    registry.provisioning.create(conversation_id)
     entered = asyncio.Event()
+    expected = ConversationContainer("http://container", "key", "container-id")
 
-    async def blocked_container(_registry, _cid) -> None:
+    async def fake_get_or_create(_cid: UUID) -> ConversationContainer:
         entered.set()
+        return expected
 
-    monkeypatch.setattr(docker_routers, "_container", blocked_container)
+    monkeypatch.setattr(registry, "get_or_create", fake_get_or_create)
     gate = await registry.acquire_conversation_start(conversation_id)
     task = asyncio.create_task(
         docker_routers.reprovision_runtime(conversation_id, registry)
@@ -1534,5 +1538,78 @@ async def test_reprovision_waits_for_per_uuid_start_gate(
     assert not task.done()
     assert not entered.is_set()
     registry.release_conversation_start(conversation_id, gate)
-    await task
+    info = await task
     assert entered.is_set()
+    assert info.runtime_status.value == "available"
+
+
+@pytest.mark.asyncio
+async def test_shared_container_waits_for_per_uuid_start_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openhands.agent_server.docker_runtime import routers as docker_routers
+    from openhands.agent_server.docker_runtime.registry import ConversationContainer
+
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    registry = DockerConversationRegistry(config, stores)
+    conversation_id = uuid4()
+    registry.provisioning.create(conversation_id)
+    entered = asyncio.Event()
+    expected = ConversationContainer("http://container", "key", "container-id")
+
+    async def fake_get_or_create(_cid: UUID) -> ConversationContainer:
+        entered.set()
+        return expected
+
+    monkeypatch.setattr(registry, "get_or_create", fake_get_or_create)
+    gate = await registry.acquire_conversation_start(conversation_id)
+    task = asyncio.create_task(docker_routers._container(registry, conversation_id))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    assert not entered.is_set()
+    registry.release_conversation_start(conversation_id, gate)
+    assert await task is expected
+    assert entered.is_set()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_background_stop_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openhands.agent_server.docker_runtime.registry import ConversationContainer
+
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    registry = DockerConversationRegistry(config, stores)
+    conversation_id = uuid4()
+    registry.provisioning.create(conversation_id)
+    entered = threading.Event()
+    release = threading.Event()
+    built = ConversationContainer("http://built", "key", "built-container")
+    stopped: list[str] = []
+
+    def build(_cid: UUID) -> ConversationContainer:
+        entered.set()
+        assert release.wait(5)
+        return built
+
+    monkeypatch.setattr(
+        ConversationContainer, "stop", lambda self: stopped.append(self.container_id)
+    )
+    monkeypatch.setattr(registry, "_build_container", build)
+    get_task = asyncio.create_task(registry.get_or_create(conversation_id))
+    assert await asyncio.to_thread(entered.wait, 5)
+    owner = asyncio.create_task(registry.stop(conversation_id))
+    await asyncio.sleep(0.05)
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    shutdown_task = asyncio.create_task(registry.shutdown())
+    await asyncio.sleep(0.05)
+    assert not shutdown_task.done()
+    release.set()
+    await shutdown_task
+    assert stopped == ["built-container"]
+    assert not registry.subscription_broker.running
+    await asyncio.gather(get_task, return_exceptions=True)

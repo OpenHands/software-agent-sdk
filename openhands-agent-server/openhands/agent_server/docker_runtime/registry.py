@@ -657,6 +657,8 @@ class DockerConversationRegistry(ConversationRegistry):
             self._eviction_task = None
         ids = set(self._containers) | set(self._starts)
         await asyncio.gather(*(self.stop(cid) for cid in ids), return_exceptions=True)
+        while self._stop_tasks:
+            await asyncio.gather(*list(self._stop_tasks), return_exceptions=True)
         # Last, so it also covers the stops above; the next start sweeps them.
         await asyncio.to_thread(self.subscription_broker.stop)
         await self.reclaimer.shutdown()

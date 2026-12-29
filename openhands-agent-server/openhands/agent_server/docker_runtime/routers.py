@@ -108,22 +108,28 @@ def _is_conversation_archived(
 async def _container(
     registry: DockerConversationRegistry, conversation_id: UUID
 ) -> ConversationContainer:
-    if not registry.provisioning.manifest_path(conversation_id).is_file():
-        raise NotFound("Conversation not found")
-    if _is_conversation_archived(registry, conversation_id):
-        raise Conflict(
-            "Conversation is archived; unarchive it before using its runtime"
-        )
+    gate = await registry.acquire_conversation_start(conversation_id)
     try:
-        return await registry.get_or_create(conversation_id)
-    except RuntimeExpiredError as exc:
-        raise Gone(
-            "Conversation runtime expired; unarchiving cannot restore its workspace; "
-            "history is read-only",
-        ) from exc
-    except Exception as exc:
-        logger.exception("Could not start conversation container %s", conversation_id)
-        raise UpstreamFailed("Could not start conversation container") from exc
+        if not registry.provisioning.manifest_path(conversation_id).is_file():
+            raise NotFound("Conversation not found")
+        if _is_conversation_archived(registry, conversation_id):
+            raise Conflict(
+                "Conversation is archived; unarchive it before using its runtime"
+            )
+        try:
+            return await registry.get_or_create(conversation_id)
+        except RuntimeExpiredError as exc:
+            raise Gone(
+                "Conversation runtime expired; unarchiving cannot restore its "
+                "workspace; history is read-only",
+            ) from exc
+        except Exception as exc:
+            logger.exception(
+                "Could not start conversation container %s", conversation_id
+            )
+            raise UpstreamFailed("Could not start conversation container") from exc
+    finally:
+        registry.release_conversation_start(conversation_id, gate)
 
 
 def _upstream_path(request: Request, path: str) -> str:
@@ -526,11 +532,7 @@ async def reprovision_runtime(
     conversation_registry: ConversationRegistry = Depends(get_conversation_registry),
 ) -> ConversationRuntimeInfo:
     registry = get_registry(conversation_registry)
-    gate = await registry.acquire_conversation_start(conversation_id)
-    try:
-        await _container(registry, conversation_id)
-    finally:
-        registry.release_conversation_start(conversation_id, gate)
+    await _container(registry, conversation_id)
     return ConversationRuntimeInfo(
         runtime_status=ConversationRuntimeStatus.AVAILABLE, can_resume=True
     )
