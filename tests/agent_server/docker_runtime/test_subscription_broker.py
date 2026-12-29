@@ -712,3 +712,124 @@ def test_subscription_launch_error_is_exported() -> None:
     error = SubscriptionLoginRequired("OpenAI subscription login is required")
     assert isinstance(error, AgentLaunchError)
     assert error.code == "subscription_login_required"
+
+
+@pytest.mark.asyncio
+async def test_broker_rejects_chunked_body_without_content_length(
+    make_broker,
+    upstream: FakeUpstream,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(broker_module, "MAX_REQUEST_BYTES", 32)
+    broker = make_broker()
+    url, token = _target(broker, uuid4())
+
+    async def chunks():
+        yield b'{"model":"' + b"x" * 24
+        yield b"x" * 24
+
+    async with httpx.AsyncClient(timeout=10) as client:
+        response = await client.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            content=chunks(),
+        )
+    assert response.status_code == 413
+    assert upstream.requests == []
+
+
+def test_broker_recovers_after_listener_thread_dies(
+    make_broker, upstream: FakeUpstream
+) -> None:
+    broker = make_broker()
+    assert broker.running
+    server = broker._server
+    thread = broker._thread
+    assert server is not None and thread is not None
+    server.should_exit = True
+    thread.join(timeout=5)
+
+    assert not broker.running
+    assert broker.container_env(uuid4()) == {}
+
+    broker.ensure_started()
+    assert broker.running
+    url, token = _target(broker, uuid4())
+    assert _post(url, token).status_code == 200
+
+
+def test_subscription_container_build_requires_running_broker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    registry = DockerConversationRegistry(config, stores)
+    conversation_id = uuid4()
+    identity = registry.provisioning.create(conversation_id).model_copy(
+        update={"subscription_enabled": True, "subscription_models": [MODEL]}
+    )
+    registry.provisioning.save(identity)
+    commands = _mock_docker_run(registry, monkeypatch)
+
+    def broker_down() -> None:
+        raise RuntimeError("listener unavailable")
+
+    monkeypatch.setattr(registry.subscription_broker, "ensure_started", broker_down)
+    with pytest.raises(RuntimeError, match="Subscription broker is unavailable"):
+        registry._build_container(conversation_id)
+    assert commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested_model", [None, "gpt-4o"])
+async def test_existing_conversation_keeps_its_subscription_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requested_model: str | None,
+) -> None:
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    CredentialStore(credentials_dir=stores.profile_dir / "auth").save(
+        OAuthCredentials(
+            vendor="openai",
+            access_token=HOST_ACCESS_TOKEN,
+            refresh_token=HOST_REFRESH_TOKEN,
+            expires_at=int(time.time() * 1000) + 3_600_000,
+        )
+    )
+    registry = DockerConversationRegistry(config, stores)
+    conversation_id = uuid4()
+    identity = registry.provisioning.create(conversation_id).model_copy(
+        update={"subscription_enabled": True, "subscription_models": [MODEL]}
+    )
+    registry.provisioning.save(identity)
+    conversation_dir = registry.conversation_dir(conversation_id)
+    conversation_dir.mkdir(parents=True, exist_ok=True)
+    (conversation_dir / "meta.json").write_text("{}")
+
+    async def stop_here(_conversation_id: UUID):
+        raise RuntimeError("stop-here")
+
+    monkeypatch.setattr(registry, "get_or_create", stop_here)
+    llm = LLM(
+        model=f"openai/{requested_model or MODEL}",
+        auth_type="subscription",
+    )
+    body = {
+        "conversation_id": str(conversation_id),
+        "conversation_runtime": "docker",
+        "workspace": {"kind": "LocalWorkspace", "working_dir": "/workspace"},
+        "agent_settings": OpenHandsAgentSettings(llm=llm).model_dump(mode="json"),
+    }
+    try:
+        with pytest.raises(Exception) as exc_info:
+            await start_docker_conversation(body, registry)
+        assert exc_info.value.__class__.__name__ == "UpstreamFailed"
+        stored = registry.provisioning.load(conversation_id)
+        assert stored.subscription_enabled is True
+        assert stored.subscription_models == [MODEL]
+    finally:
+        await asyncio.to_thread(registry.subscription_broker.stop)

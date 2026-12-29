@@ -273,19 +273,19 @@ async def start_docker_conversation(
             worktree,
             subscription_models,
         ) = await _prepare_forward(body, registry, existing=existing)
-        if subscription_models:
+        if not existing and subscription_models:
             await _ensure_subscription_broker(registry)
         identity = await run_store(
             registry.provisioning.create, conversation_id, host_workspace
         )
-        if identity.subscription_enabled and not subscription_models:
+        if existing and identity.subscription_enabled:
             await _ensure_subscription_broker(registry)
         updates: dict[str, Any] = {}
-        if (
-            subscription_models
-            and tuple(identity.subscription_models) != subscription_models
+        if not existing and (
+            identity.subscription_enabled != bool(subscription_models)
+            or tuple(identity.subscription_models) != subscription_models
         ):
-            updates["subscription_enabled"] = True
+            updates["subscription_enabled"] = bool(subscription_models)
             updates["subscription_models"] = list(subscription_models)
         if worktree:
             updates.update(

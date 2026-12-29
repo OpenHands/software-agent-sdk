@@ -28,6 +28,7 @@ from pydantic import (
     SerializeAsAny,
     Tag,
     TypeAdapter,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -1534,13 +1535,16 @@ class OpenHandsAgentSettings(AgentSettingsBase):
 
     @model_validator(mode="before")
     @classmethod
-    def _restore_router_llm(cls, data: Any) -> Any:
+    def _restore_router_llm(cls, data: Any, info: ValidationInfo) -> Any:
         if isinstance(data, dict):
             llm = data.get("llm")
             if isinstance(llm, dict) and "llms_for_routing" in llm:
                 from openhands.sdk.llm.router import RouterLLM
 
-                data = {**data, "llm": RouterLLM.model_validate_router(llm)}
+                data = {
+                    **data,
+                    "llm": RouterLLM.model_validate_router(llm, context=info.context),
+                }
         return data
 
     agent_kind: Literal["openhands"] = Field(  # type: ignore[reportIncompatibleVariableOverride]

@@ -710,14 +710,20 @@ class DockerConversationRegistry(ConversationRegistry):
                 ),
             }
         )
-        broker_env = (
-            self.subscription_broker.container_env(
+        broker_env: dict[str, str] = {}
+        if identity.subscription_enabled:
+            try:
+                self.subscription_broker.ensure_started()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Subscription broker is unavailable: {exc}"
+                ) from exc
+            broker_env = self.subscription_broker.container_env(
                 conversation_id,
                 models=frozenset(identity.subscription_models) or None,
             )
-            if identity.subscription_enabled
-            else {}
-        )
+            if not broker_env:
+                raise RuntimeError("Subscription broker did not issue a grant")
         env.update(broker_env)
         if "DEBUG" in os.environ:
             env["DEBUG"] = os.environ["DEBUG"]

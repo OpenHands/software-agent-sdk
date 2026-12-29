@@ -65,3 +65,24 @@ chatgpt.com/backend-api/codex/responses
   `subscription_broker_bind` (default auto-discover Docker bridge gateway).
 - Additive `RuntimeIdentity` fields default to disabled/empty for old manifests.
 - No changed REST response shapes, events, or persisted LLM profile shapes.
+
+## Trust boundary and container env contract
+
+- The broker token is a conversation-scoped capability, not an OAuth credential.
+  It is injected as `OH_SUBSCRIPTION_BROKER_TOKEN` alongside the broker URL and
+  therefore appears in the container's environment and in Docker container
+  metadata (`docker inspect`) while the container exists (`--rm` removes it on
+  stop). It is stripped from agent terminal-command subprocess environments by
+  `sanitized_env`.
+- Host principals with Docker daemon/socket access or root access already sit
+  outside the sandbox trust boundary; the broker does not defend against a
+  compromised Docker host. The capability limits a sandbox to the broker proxy
+  for its own conversation path and launched subscription model set, and it is
+  revoked when the container stops or fails to start. It does not expose host
+  OAuth tokens, refresh tokens, or the host credential file.
+- The broker listener is never bound to a wildcard address. Runtime builds that
+  need subscription access require a live broker listener and a freshly issued
+  grant; a dead listener invalidates grants and is restarted before a new build.
+- All OAuth credential mutations (login save, logout, refresh rotation, and
+  revocation cleanup) share the same per-credential-directory thread + file lock;
+  revocation cleanup only deletes the exact credential snapshot that failed.

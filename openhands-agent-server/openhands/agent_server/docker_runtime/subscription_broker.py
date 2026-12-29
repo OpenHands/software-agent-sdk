@@ -106,6 +106,18 @@ def _normalize_model(model: str) -> str:
     return model.strip().removeprefix("openai/")
 
 
+async def _read_bounded_body(request: Request, limit: int) -> bytes | None:
+    """Read a request stream while refusing to buffer more than ``limit``."""
+    body = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(body) + len(chunk) > limit:
+            return None
+        body.extend(chunk)
+    return bytes(body)
+
+
 def _docker_bridge_gateway() -> str:
     try:
         result = subprocess.run(
@@ -161,6 +173,7 @@ class DockerSubscriptionBroker:
         self._allowed_models_provider = allowed_models
         self._enabled = enabled
         self._start_lock = threading.Lock()
+        self._state_lock = threading.RLock()
         self._grants_lock = threading.Lock()
         self._grants: dict[bytes, _Grant] = {}
         self._digests: dict[UUID, bytes] = {}
@@ -179,11 +192,17 @@ class DockerSubscriptionBroker:
 
     @property
     def running(self) -> bool:
-        return self._server is not None
+        with self._state_lock:
+            return (
+                self._server is not None
+                and self._thread is not None
+                and self._thread.is_alive()
+            )
 
     @property
     def port(self) -> int | None:
-        return self._port
+        with self._state_lock:
+            return self._port
 
     async def astart(self) -> None:
         await asyncio.to_thread(self.ensure_started)
@@ -193,8 +212,23 @@ class DockerSubscriptionBroker:
         if not self._enabled:
             raise RuntimeError("The subscription broker is disabled")
         with self._start_lock:
-            if self._server is not None:
-                return
+            stale_server = False
+            with self._state_lock:
+                if (
+                    self._server is not None
+                    and self._thread is not None
+                    and self._thread.is_alive()
+                ):
+                    return
+                if self._server is not None:
+                    stale_server = True
+                self._server = None
+                self._thread = None
+                self._port = None
+            if stale_server:
+                with self._grants_lock:
+                    self._grants.clear()
+                    self._digests.clear()
             bind = self._resolve_bind()
             sock = self._bind_socket(bind)
             port = sock.getsockname()[1]
@@ -214,28 +248,49 @@ class DockerSubscriptionBroker:
                 name="openhands-subscription-broker",
                 daemon=True,
             )
+            with self._state_lock:
+                self._server = server
+                self._thread = thread
+                self._port = port
             thread.start()
             deadline = time.monotonic() + 5.0
             while not server.ready.wait(0.05):
                 if not thread.is_alive():
+                    self._clear_if_server(server)
                     sock.close()
                     raise RuntimeError("Subscription broker failed to start")
                 if time.monotonic() > deadline:
                     server.should_exit = True
                     thread.join(timeout=2)
+                    self._clear_if_server(server)
                     sock.close()
                     raise RuntimeError("Subscription broker startup timed out")
-            self._server = server
-            self._thread = thread
-            self._port = port
+            if not thread.is_alive():
+                self._clear_if_server(server)
+                sock.close()
+                raise RuntimeError("Subscription broker failed to start")
             logger.info("Docker subscription broker listening on %s:%s", bind, port)
+
+    def _clear_if_server(self, server: _BrokerServer) -> None:
+        cleared = False
+        with self._state_lock:
+            if self._server is server:
+                self._server = None
+                self._thread = None
+                self._port = None
+                cleared = True
+        if cleared:
+            with self._grants_lock:
+                self._grants.clear()
+                self._digests.clear()
 
     def stop(self) -> None:
         with self._start_lock:
-            server, thread = self._server, self._thread
-            self._server = None
-            self._thread = None
-            self._port = None
+            with self._state_lock:
+                server, thread = self._server, self._thread
+                self._server = None
+                self._thread = None
+                self._port = None
             with self._grants_lock:
                 self._grants.clear()
                 self._digests.clear()
@@ -249,6 +304,8 @@ class DockerSubscriptionBroker:
             server.run(sockets=[sock])
         except BaseException:
             logger.warning("Subscription broker listener stopped", exc_info=True)
+        finally:
+            self._clear_if_server(server)
 
     def _resolve_bind(self) -> str:
         candidate = self._bind or _docker_bridge_gateway()
@@ -319,12 +376,19 @@ class DockerSubscriptionBroker:
         self, conversation_id: UUID, *, models: frozenset[str] | None = None
     ) -> dict[str, str]:
         """Environment for a container; empty unless the broker is listening."""
-        if self._server is None or self._port is None:
-            return {}
-        token = self.grant(conversation_id, models)
+        allowed = self.allowed_models() if models is None else models
+        with self._state_lock:
+            if (
+                self._server is None
+                or self._thread is None
+                or not self._thread.is_alive()
+                or self._port is None
+            ):
+                return {}
+            port = self._port
+            token = self.grant(conversation_id, allowed)
         broker_url = (
-            f"http://{self._container_host}:{self._port}"
-            f"/conversations/{conversation_id.hex}"
+            f"http://{self._container_host}:{port}/conversations/{conversation_id.hex}"
         )
         return {
             SUBSCRIPTION_BROKER_URL_ENV: broker_url,
@@ -424,8 +488,8 @@ class DockerSubscriptionBroker:
                     return self._error(413, "Request body too large")
             except ValueError:
                 return self._error(400, "Invalid request")
-        body = await request.body()
-        if len(body) > MAX_REQUEST_BYTES:
+        body = await _read_bounded_body(request, MAX_REQUEST_BYTES)
+        if body is None:
             return self._error(413, "Request body too large")
         try:
             payload = json.loads(body)

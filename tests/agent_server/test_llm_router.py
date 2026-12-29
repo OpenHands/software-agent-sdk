@@ -14,7 +14,10 @@ from openhands.agent_server.llm_router import (
     list_verified_models,
 )
 from openhands.sdk.errors import DomainError
-from openhands.sdk.llm.auth.openai import OPENAI_CODEX_MODELS
+from openhands.sdk.llm.auth.openai import (
+    OPENAI_CODEX_MODELS,
+    SubscriptionLoginRequiredError,
+)
 from openhands.sdk.llm.utils.verified_models import VERIFIED_MODELS
 
 
@@ -246,6 +249,33 @@ def test_openai_subscription_status_offline_refresh_reads_disconnected(
         "account_email": None,
         "expires_at": None,
     }
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        SubscriptionLoginRequiredError("OpenAI subscription login is required"),
+        TimeoutError("Timed out waiting for the OpenAI token refresh lock"),
+    ],
+    ids=["revoked", "lock-timeout"],
+)
+def test_openai_subscription_status_revoked_or_locked_reads_disconnected(
+    client, monkeypatch, error
+):
+    """Revoked grants and lock timeouts read as disconnected, not HTTP 500."""
+    from openhands.agent_server import llm_router
+
+    class FakeAuth:
+        async def refresh_if_needed(self):
+            raise error
+
+        def get_credentials(self):
+            raise AssertionError("status must not read credentials after failure")
+
+    monkeypatch.setattr(llm_router, "_get_openai_subscription_auth", FakeAuth)
+    response = client.get("/api/llm/subscription/openai/status")
+    assert response.status_code == 200
+    assert response.json()["connected"] is False
 
 
 def test_openai_subscription_device_start_returns_opaque_poll_token(

@@ -1125,6 +1125,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             llm = handler(data)
             if _serialized_is_subscription.get():
                 llm._is_subscription = True
+            from openhands.sdk.llm.auth.openai import rehydrate_subscription_broker
+
+            rehydrate_subscription_broker(llm)
             return llm
         finally:
             _serialized_is_subscription.reset(token)

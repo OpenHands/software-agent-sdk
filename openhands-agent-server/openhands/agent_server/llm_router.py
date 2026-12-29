@@ -19,6 +19,7 @@ from openhands.sdk.llm.auth.openai import (
     OPENAI_CODEX_MODELS,
     DeviceCode,
     OpenAISubscriptionAuth,
+    SubscriptionLoginRequiredError,
 )
 from openhands.sdk.llm.utils.unverified_models import (
     _extract_model_and_provider,
@@ -201,9 +202,14 @@ async def get_openai_subscription_status() -> SubscriptionStatusResponse:
     auth = _get_openai_subscription_auth()
     try:
         await auth.refresh_if_needed()
-    except (RuntimeError, httpx.HTTPError):
-        # A rejected refresh (RuntimeError) or an unreachable auth.openai.com
-        # (httpx transport error) both leave no usable login right now.
+    except (
+        RuntimeError,
+        httpx.HTTPError,
+        SubscriptionLoginRequiredError,
+        TimeoutError,
+    ):
+        # A revoked grant, rejected refresh, unreachable auth.openai.com, or
+        # credential-lock timeout leaves no usable login right now.
         return SubscriptionStatusResponse(connected=False)
     return _status_from_auth(auth)
 
