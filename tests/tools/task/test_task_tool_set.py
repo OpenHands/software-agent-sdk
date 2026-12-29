@@ -5,6 +5,7 @@ from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event.llm_convertible.observation import ObservationEvent
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.subagent.registry import _reset_registry_for_tests, register_agent
+from openhands.sdk.subagent.schema import AgentDefinition
 from openhands.sdk.testing import TestLLM
 from openhands.tools.task import TaskToolSet
 from openhands.tools.task.definition import TASK_TOOL_EXAMPLES, TaskObservation
@@ -206,6 +207,57 @@ class TestTaskToolSetIntegration:
         resumed_obs = all_observations[1]
         assert resumed_obs.task_id == task_id
         assert "Correct" in resumed_obs.text
+
+    def test_resumed_task_stopped_at_limit_omits_previous_answer(self, tmp_path):
+        """A resumed task that stops at its iteration limit without a summary
+        reports the limit alone, not the previous turn's answer (#7811)."""
+        think = Message(
+            role="assistant",
+            content=[TextContent(text="")],
+            tool_calls=[
+                MessageToolCall(
+                    id="think_1",
+                    name="think",
+                    arguments=json.dumps({"thought": "writing page1"}),
+                    origin="completion",
+                )
+            ],
+        )
+        sub_llm = TestLLM.from_messages([_text_message("ARCHIVE_ALPHA"), think])
+        register_agent(
+            name="pager",
+            factory_func=lambda llm: Agent(llm=sub_llm, tools=[]),
+            description=AgentDefinition(
+                name="pager", description="Writes pages.", max_iteration_per_run=1
+            ),
+        )
+        parent_llm = TestLLM.from_messages(
+            [
+                _task_tool_call("call_1", prompt="Receipt?", subagent_type="pager"),
+                _task_tool_call(
+                    "call_2",
+                    prompt="Write two pages.",
+                    subagent_type="pager",
+                    resume="task_00000001",
+                ),
+                _text_message("Done."),
+            ]
+        )
+        agent = Agent(llm=parent_llm, tools=[Tool(name=TaskToolSet.name)])
+        conversation = Conversation(
+            agent=agent, workspace=str(tmp_path), visualizer=None
+        )
+
+        conversation.send_message("Delegate.")
+        conversation.run()
+
+        first, resumed = _get_task_observations(conversation)
+        assert first.text == "ARCHIVE_ALPHA"
+        assert resumed.task_id == first.task_id
+        assert resumed.is_error
+        assert "maximum iterations limit" in resumed.text
+        assert "ARCHIVE_ALPHA" not in resumed.text
+        assert "Partial result" not in resumed.text
 
     # ── Error handling ──────────────────────────────────────────────
 

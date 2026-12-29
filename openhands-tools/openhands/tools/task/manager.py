@@ -432,6 +432,9 @@ class TaskManager:
             parent_name = getattr(parent._visualizer, "_name", None)
 
         try:
+            # Where this invocation starts: a resumed task's history also holds
+            # earlier turns, whose answers must not pass for this turn's output.
+            first_event = len(task.conversation.state.events)
             task.conversation.send_message(prompt, sender=parent_name)
             rejected = self._run_until_finished(task.id, task.conversation)
             status = task.conversation.state.execution_status
@@ -450,7 +453,9 @@ class TaskManager:
                 # Any non-FINISHED terminal status (run-limit, stuck, paused, ...)
                 # is surfaced as an error, not an empty "completed"; the detail
                 # keeps partial output so the parent can use/retry it.
-                task.set_error(self._run_stop_detail(task.conversation, status))
+                task.set_error(
+                    self._run_stop_detail(task.conversation, status, first_event)
+                )
                 logger.warning(f"Task '{task.id}' stopped: status '{status.value}'.")
         except Exception as e:
             task.set_error(str(e))
@@ -465,20 +470,21 @@ class TaskManager:
     def _run_stop_detail(
         conversation: LocalConversation,
         status: ConversationExecutionStatus,
+        first_event: int = 0,
     ) -> str:
         """Why a sub-agent stopped without finishing (run-limit, stuck, paused, ...),
-        plus any partial output so the parent isn't left with nothing to use."""
-        errors = [
-            e
-            for e in conversation.state.events
-            if isinstance(e, ConversationErrorEvent)
-        ]
+        plus any partial output so the parent isn't left with nothing to use.
+
+        Only events from ``first_event`` on (this invocation) are read, so a
+        resumed task never reports an earlier turn's error or answer."""
+        events = list(conversation.state.events)[first_event:]
+        errors = [e for e in events if isinstance(e, ConversationErrorEvent)]
         reason = (
             errors[-1].detail
             if errors
             else f"Sub-agent stopped without finishing (status: {status.value})."
         )
-        partial = get_agent_final_response(conversation.state.events)
+        partial = get_agent_final_response(events)
         return f"{reason}\nPartial result:\n{partial}" if partial else reason
 
     def _run_until_finished(self, task_id: str, conversation: LocalConversation) -> int:
