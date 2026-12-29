@@ -936,6 +936,10 @@ def test_broker_body_admission_enforces_per_grant_global_and_budget(
         broker_module.MAX_TOTAL_REQUEST_BYTES_PER_GRANT
         < broker_module.MAX_TOTAL_REQUEST_BYTES
     )
+    assert (
+        broker_module.MAX_TOTAL_REQUEST_BYTES_PER_GRANT
+        <= broker_module.MAX_TOTAL_REQUEST_BYTES - broker_module.MAX_REQUEST_BYTES
+    )
     monkeypatch.setattr(broker_module, "MAX_CONCURRENT_BODY_READS", 2)
     monkeypatch.setattr(broker_module, "MAX_CONCURRENT_BODY_READS_PER_GRANT", 1)
     monkeypatch.setattr(broker_module, "MAX_TOTAL_REQUEST_BYTES", 12)
@@ -1076,7 +1080,7 @@ async def test_per_grant_budget_blocks_same_conversation_but_not_other_and_relea
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(broker_module, "MAX_REQUEST_BYTES", 100)
-    monkeypatch.setattr(broker_module, "MAX_TOTAL_REQUEST_BYTES_PER_GRANT", 120)
+    monkeypatch.setattr(broker_module, "MAX_TOTAL_REQUEST_BYTES_PER_GRANT", 100)
     monkeypatch.setattr(broker_module, "MAX_TOTAL_REQUEST_BYTES", 200)
     monkeypatch.setattr(broker_module, "MAX_CONCURRENT_BODY_READS", 8)
     monkeypatch.setattr(broker_module, "MAX_CONCURRENT_BODY_READS_PER_GRANT", 4)
@@ -1107,7 +1111,14 @@ async def test_per_grant_budget_blocks_same_conversation_but_not_other_and_relea
     assert broker.in_flight_body_bytes_for(conversation_a) == 100
 
     assert _post(url_a, token_a).status_code == 413
-    assert _post(url_b, token_b).status_code == 200
+    max_body = json.dumps({"model": MODEL, "input": "", "stream": True}).encode()
+    filler = 100 - len(max_body)
+    assert filler > 0
+    max_body = json.dumps(
+        {"model": MODEL, "input": "x" * filler, "stream": True}
+    ).encode()
+    assert len(max_body) == 100
+    assert _post(url_b, token_b, content=max_body).status_code == 200
     for _ in range(100):
         if broker.in_flight_body_bytes == 0 and broker.active_body_reads == 0:
             break
