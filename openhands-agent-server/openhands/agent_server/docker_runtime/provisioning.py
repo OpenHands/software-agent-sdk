@@ -11,7 +11,7 @@ from typing import Annotated
 from uuid import UUID
 
 from filelock import FileLock
-from pydantic import BaseModel, ConfigDict, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from openhands.agent_server.config import Config
 from openhands.agent_server.persistence.store import _get_persistence_dir
@@ -31,6 +31,8 @@ class RuntimeIdentity(BaseModel):
     worktree_repository_path: Path | None = None
     worktree_git_common_dir_path: Path | None = None
     launched_agent_profile: LaunchedAgentProfile | None = None
+    subscription_enabled: bool = False
+    subscription_models: list[str] = Field(default_factory=list)
     container: ConversationContainerOptions | None = None
 
     @property

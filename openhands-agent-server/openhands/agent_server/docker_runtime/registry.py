@@ -21,6 +21,9 @@ from openhands.agent_server.config import V1_SESSION_API_KEY_ENV, Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.docker_runtime.provisioning import RuntimeProvisioningStore
 from openhands.agent_server.docker_runtime.storage import DockerRuntimeStorage
+from openhands.agent_server.docker_runtime.subscription_broker import (
+    DockerSubscriptionBroker,
+)
 from openhands.agent_server.experimental_features import (
     RUNTIME_EXPERIMENTAL_FEATURES_ENV,
 )
@@ -34,6 +37,7 @@ from openhands.agent_server.models import (
 from openhands.agent_server.persistence import ServerStores
 from openhands.agent_server.storage import Reclaimer
 from openhands.sdk.conversation.request import ConversationContainerOptions
+from openhands.sdk.llm.auth.credentials import CredentialStore
 from openhands.sdk.logger import get_logger
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.command import execute_command, sanitized_env
@@ -135,6 +139,12 @@ class DockerConversationRegistry(ConversationRegistry):
         )
         self.owner = hashlib.sha256(paths.encode()).hexdigest()[:24]
         self.provisioning = RuntimeProvisioningStore(config)
+        self.subscription_broker = DockerSubscriptionBroker(
+            credential_store=CredentialStore(stores.profile_dir / "auth"),
+            profile_dir=stores.profile_dir / "profiles",
+            bind=config.subscription_broker_bind,
+            enabled=config.subscription_broker_enabled,
+        )
         self._containers: dict[UUID, ConversationContainer] = {}
         self._starts: dict[UUID, asyncio.Task[ConversationContainer]] = {}
         self._deleting: set[UUID] = set()
@@ -215,11 +225,22 @@ class DockerConversationRegistry(ConversationRegistry):
 
     async def start(self) -> None:
         await asyncio.to_thread(self.cleanup_stale_containers)
+        if self.subscription_broker.enabled:
+            try:
+                await self.subscription_broker.astart()
+            except Exception as exc:
+                logger.warning("Subscription broker unavailable: %s", exc)
         # After the cleanup: with no container left, every runtime is reclaimable.
         await self.reclaimer.start()
         ttl = self.config.conversation_idle_ttl_seconds
         if ttl and ttl > 0:
             self._eviction_task = asyncio.create_task(self._evict_idle_runtimes_loop())
+
+    async def ensure_subscription_broker(self) -> None:
+        """Start the host subscription broker or raise a clear launch error."""
+        if not self.subscription_broker.enabled:
+            raise RuntimeError("The host subscription broker is disabled")
+        await self.subscription_broker.astart()
 
     def add_execution_routes(self, router: APIRouter) -> None:
         from openhands.agent_server.docker_runtime.routers import (
@@ -525,6 +546,7 @@ class DockerConversationRegistry(ConversationRegistry):
                     self._last_access.pop(conversation_id, None)
                     self._sessions.pop(conversation_id, None)
             await self.reclaimer.on_stop(conversation_id)
+            self.subscription_broker.revoke(conversation_id)
             return True
         except Exception:
             if container is not None:
@@ -556,6 +578,7 @@ class DockerConversationRegistry(ConversationRegistry):
         ids = set(self._containers) | set(self._starts)
         await asyncio.gather(*(self.stop(cid) for cid in ids), return_exceptions=True)
         # Last, so it also covers the stops above; the next start sweeps them.
+        await asyncio.to_thread(self.subscription_broker.stop)
         await self.reclaimer.shutdown()
 
     # ------------------------------------------------------------------
@@ -687,6 +710,15 @@ class DockerConversationRegistry(ConversationRegistry):
                 ),
             }
         )
+        broker_env = (
+            self.subscription_broker.container_env(
+                conversation_id,
+                models=frozenset(identity.subscription_models) or None,
+            )
+            if identity.subscription_enabled
+            else {}
+        )
+        env.update(broker_env)
         if "DEBUG" in os.environ:
             env["DEBUG"] = os.environ["DEBUG"]
 
@@ -716,6 +748,7 @@ class DockerConversationRegistry(ConversationRegistry):
         forwarded_env_names.extend(
             name for name in _OBSERVABILITY_ENV_VARS if name in env
         )
+        forwarded_env_names.extend(name for name in broker_env if name in env)
         for name in forwarded_env_names:
             if name in env:
                 flags.extend(("-e", name))
@@ -783,6 +816,7 @@ class DockerConversationRegistry(ConversationRegistry):
             command, env=env, capture_output=True, text=True, check=False
         )
         if result.returncode != 0:
+            self.subscription_broker.revoke(conversation_id)
             raise RuntimeError(result.stderr.strip() or "docker run failed")
 
         container_id = result.stdout.strip()
@@ -799,6 +833,7 @@ class DockerConversationRegistry(ConversationRegistry):
             self._wait_until_ready(container)
             return container
         except BaseException:
+            self.subscription_broker.revoke(conversation_id)
             execute_command(["docker", "stop", container_id])
             raise
 

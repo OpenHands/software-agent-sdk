@@ -478,6 +478,22 @@ class Config(BaseModel):
     conversation_container_cpus: float | None = Field(default=2.0, gt=0)
     conversation_container_pids_limit: int | None = Field(default=512, gt=0)
     conversation_container_startup_timeout: float = Field(default=120, gt=0)
+    subscription_broker_enabled: bool = Field(
+        default=True,
+        description=(
+            "Host conversations with OpenAI subscription LLMs through a local "
+            "host-owned broker so sandboxes never receive OAuth tokens. Set false "
+            "to disable the broker."
+        ),
+    )
+    subscription_broker_bind: str | None = Field(
+        default=None,
+        description=(
+            "Host IP address for the Docker subscription broker listener. Unset "
+            "discovers the Docker bridge gateway (the address behind "
+            "host.docker.internal). Must not be a wildcard address."
+        ),
+    )
     conversation_storage_disk_budget: float | None = Field(
         default=None,
         gt=0,

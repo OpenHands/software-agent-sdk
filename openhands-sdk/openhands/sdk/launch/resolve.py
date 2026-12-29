@@ -10,6 +10,7 @@ from pydantic import SecretStr
 from openhands.sdk.launch.errors import (
     AgentLaunchError,
     LaunchStoreError,
+    SubscriptionLoginRequired,
     UnresolvedProfileReferences,
 )
 from openhands.sdk.llm.meta_profile_store import MetaProfile
@@ -324,6 +325,16 @@ def _load_llm(stores: LaunchStores, name: str) -> LLM | None:
     except TimeoutError as exc:
         raise LaunchStoreError("LLM profile store is busy", retryable=True) from exc
     except (OSError, ValueError) as exc:
+        from openhands.sdk.llm.auth.openai import SubscriptionLoginRequiredError
+
+        cause = (
+            exc if isinstance(exc, SubscriptionLoginRequiredError) else exc.__cause__
+        )
+        if isinstance(cause, SubscriptionLoginRequiredError):
+            raise SubscriptionLoginRequired(
+                f"LLM profile {name!r} requires a valid OpenAI subscription "
+                "login on this host"
+            ) from exc
         raise LaunchStoreError(f"Could not load LLM profile {name!r}: {exc}") from exc
 
 

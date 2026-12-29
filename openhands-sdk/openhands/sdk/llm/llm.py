@@ -739,6 +739,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     _is_subscription: bool = PrivateAttr(default=False)
     _subscription_credential_store: Any = PrivateAttr(default=None)
     _subscription_credentials: Any = PrivateAttr(default=None)
+    _subscription_broker_token: SecretStr | None = PrivateAttr(default=None)
     _provider_info: LLMProvider | None = PrivateAttr(default=None)
     _effective_max_input_tokens: int | None = PrivateAttr(default=None)
     _effective_max_output_tokens: int | None = PrivateAttr(default=None)
@@ -2841,22 +2842,26 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         api_key_value: str | None = None
         extra_headers: dict[str, str] = {}
         if self.is_subscription:
-            from openhands.sdk.llm.auth.openai import OpenAISubscriptionAuth
+            broker_token = self._subscription_broker_token
+            if broker_token is not None:
+                api_key_value = broker_token.get_secret_value()
+            else:
+                from openhands.sdk.llm.auth.openai import OpenAISubscriptionAuth
 
-            auth = OpenAISubscriptionAuth(
-                credential_store=self._subscription_credential_store
-            )
-            credentials = self._subscription_credentials
-            if credentials is None or credentials.is_expired():
-                credentials = auth.refresh_if_needed_sync()
-            if credentials is None:
+                auth = OpenAISubscriptionAuth(
+                    credential_store=self._subscription_credential_store
+                )
                 credentials = self._subscription_credentials
-            if credentials is None:
-                raise ValueError("OpenAI subscription login is required")
-            api_key_value = self._subscription_api_key_from_credentials(credentials)
-            extra_headers = self._subscription_headers_from_credentials(
-                auth, credentials
-            )
+                if credentials is None or credentials.is_expired():
+                    credentials = auth.refresh_if_needed_sync()
+                if credentials is None:
+                    credentials = self._subscription_credentials
+                if credentials is None:
+                    raise ValueError("OpenAI subscription login is required")
+                api_key_value = self._subscription_api_key_from_credentials(credentials)
+                extra_headers = self._subscription_headers_from_credentials(
+                    auth, credentials
+                )
         elif self.api_key:
             api_key_value = self._get_api_key_value()
 
@@ -2869,6 +2874,13 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     async def _aget_litellm_auth_values(self) -> tuple[str | None, dict[str, str]]:
         if not self.is_subscription:
             return self._get_litellm_auth_values()
+
+        broker_token = self._subscription_broker_token
+        if broker_token is not None:
+            return (
+                self._normalize_litellm_api_key_value(broker_token.get_secret_value()),
+                {},
+            )
 
         from openhands.sdk.llm.auth.openai import OpenAISubscriptionAuth
 

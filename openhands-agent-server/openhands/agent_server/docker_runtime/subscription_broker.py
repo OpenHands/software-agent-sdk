@@ -1,0 +1,526 @@
+"""Host-owned OpenAI subscription broker for per-conversation Docker runtimes.
+
+The host keeps the OAuth credential store. Each conversation container gets a
+random conversation-scoped bearer token and an endpoint bound to that
+conversation id; the broker swaps the token for the host's live OAuth access
+token only when forwarding a Responses API request to the Codex backend.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import ipaddress
+import json
+import secrets
+import socket
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+from uuid import UUID
+
+import httpx
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from openhands.sdk.llm.auth.credentials import CredentialStore, OAuthCredentials
+from openhands.sdk.llm.auth.openai import (
+    CODEX_API_ENDPOINT,
+    SUBSCRIPTION_BROKER_TOKEN_ENV,
+    SUBSCRIPTION_BROKER_URL_ENV,
+    SUBSCRIPTION_LOGIN_REQUIRED,
+    OpenAISubscriptionAuth,
+    SubscriptionLoginRequiredError,
+)
+from openhands.sdk.logger import get_logger
+
+
+logger = get_logger(__name__)
+
+CONTAINER_BROKER_HOST: Final[str] = "host.docker.internal"
+MAX_REQUEST_BYTES: Final[int] = 32 * 1024 * 1024
+_UPSTREAM_TIMEOUT: Final[httpx.Timeout] = httpx.Timeout(
+    connect=10.0, read=600.0, write=60.0, pool=10.0
+)
+_UPSTREAM_REQUEST_HEADERS: Final[frozenset[str]] = frozenset(
+    {
+        "accept",
+        "content-type",
+        "openai-beta",
+        "originator",
+        "session-id",
+        "thread-id",
+        "user-agent",
+    }
+)
+_RESPONSE_DROP_HEADERS: Final[frozenset[str]] = frozenset(
+    {
+        "connection",
+        "content-encoding",
+        "content-length",
+        "date",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "server",
+        "set-cookie",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "www-authenticate",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _HostCredential:
+    access_token: str
+    account_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Grant:
+    conversation_id: UUID
+    models: frozenset[str]
+
+
+class _BrokerServer(uvicorn.Server):
+    def __init__(self, config: uvicorn.Config) -> None:
+        super().__init__(config)
+        self.ready = threading.Event()
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        self.ready.set()
+
+
+def _normalize_model(model: str) -> str:
+    return model.strip().removeprefix("openai/")
+
+
+def _docker_bridge_gateway() -> str:
+    try:
+        result = subprocess.run(
+            [
+                "docker",
+                "network",
+                "inspect",
+                "bridge",
+                "--format",
+                "{{range .IPAM.Config}}{{.Gateway}} {{end}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            f"Could not inspect the Docker bridge network: {exc}"
+        ) from exc
+    if result.returncode != 0:
+        raise RuntimeError("Could not inspect the Docker bridge network")
+    for candidate in result.stdout.split():
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if not address.is_unspecified:
+            return candidate
+    raise RuntimeError(
+        "Could not determine the Docker bridge gateway; "
+        "set subscription_broker_bind explicitly"
+    )
+
+
+class DockerSubscriptionBroker:
+    """Own the host credential lifecycle and a conversation-scoped proxy."""
+
+    def __init__(
+        self,
+        *,
+        credential_store: CredentialStore,
+        profile_dir: Path | None = None,
+        bind: str | None = None,
+        container_host: str = CONTAINER_BROKER_HOST,
+        allowed_models: Callable[[], frozenset[str]] | None = None,
+        enabled: bool = True,
+    ) -> None:
+        self._credential_store = credential_store
+        self._profile_dir = profile_dir
+        self._bind = bind
+        self._container_host = container_host
+        self._allowed_models_provider = allowed_models
+        self._enabled = enabled
+        self._start_lock = threading.Lock()
+        self._grants_lock = threading.Lock()
+        self._grants: dict[bytes, _Grant] = {}
+        self._digests: dict[UUID, bytes] = {}
+        self._models_lock = threading.Lock()
+        self._models_cache: tuple[tuple[tuple[str, int, int], ...], frozenset[str]] = (
+            (),
+            frozenset(),
+        )
+        self._server: _BrokerServer | None = None
+        self._thread: threading.Thread | None = None
+        self._port: int | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def running(self) -> bool:
+        return self._server is not None
+
+    @property
+    def port(self) -> int | None:
+        return self._port
+
+    async def astart(self) -> None:
+        await asyncio.to_thread(self.ensure_started)
+
+    def ensure_started(self) -> None:
+        """Start the broker listener if it is not already running."""
+        if not self._enabled:
+            raise RuntimeError("The subscription broker is disabled")
+        with self._start_lock:
+            if self._server is not None:
+                return
+            bind = self._resolve_bind()
+            sock = self._bind_socket(bind)
+            port = sock.getsockname()[1]
+            config = uvicorn.Config(
+                self._build_app(),
+                lifespan="off",
+                loop="asyncio",
+                log_level="warning",
+                access_log=False,
+                log_config=None,
+                timeout_keep_alive=5,
+            )
+            server = _BrokerServer(config)
+            thread = threading.Thread(
+                target=self._serve,
+                args=(server, sock),
+                name="openhands-subscription-broker",
+                daemon=True,
+            )
+            thread.start()
+            deadline = time.monotonic() + 5.0
+            while not server.ready.wait(0.05):
+                if not thread.is_alive():
+                    sock.close()
+                    raise RuntimeError("Subscription broker failed to start")
+                if time.monotonic() > deadline:
+                    server.should_exit = True
+                    thread.join(timeout=2)
+                    sock.close()
+                    raise RuntimeError("Subscription broker startup timed out")
+            self._server = server
+            self._thread = thread
+            self._port = port
+            logger.info("Docker subscription broker listening on %s:%s", bind, port)
+
+    def stop(self) -> None:
+        with self._start_lock:
+            server, thread = self._server, self._thread
+            self._server = None
+            self._thread = None
+            self._port = None
+            with self._grants_lock:
+                self._grants.clear()
+                self._digests.clear()
+            if server is not None:
+                server.should_exit = True
+                if thread is not None and thread is not threading.current_thread():
+                    thread.join(timeout=5)
+
+    def _serve(self, server: _BrokerServer, sock: socket.socket) -> None:
+        try:
+            server.run(sockets=[sock])
+        except BaseException:
+            logger.warning("Subscription broker listener stopped", exc_info=True)
+
+    def _resolve_bind(self) -> str:
+        candidate = self._bind or _docker_bridge_gateway()
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError as exc:
+            raise RuntimeError("Invalid subscription broker bind address") from exc
+        if address.is_unspecified:
+            raise RuntimeError("Subscription broker cannot bind a wildcard address")
+        return candidate
+
+    @staticmethod
+    def _bind_socket(bind: str) -> socket.socket:
+        family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((bind, 0))
+            sock.listen(128)
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+
+    def _build_app(self) -> Starlette:
+        return Starlette(
+            routes=[
+                Route(
+                    "/conversations/{conversation_id}/responses",
+                    self._handle_responses,
+                    methods=["POST"],
+                )
+            ],
+            debug=False,
+        )
+
+    def grant(self, conversation_id: UUID, models: frozenset[str] | None = None) -> str:
+        allowed = self.allowed_models() if models is None else models
+        token = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(token.encode()).digest()
+        with self._grants_lock:
+            previous = self._digests.get(conversation_id)
+            if previous is not None:
+                self._grants.pop(previous, None)
+            self._digests[conversation_id] = digest
+            self._grants[digest] = _Grant(conversation_id, allowed)
+        return token
+
+    def revoke(self, conversation_id: UUID) -> None:
+        with self._grants_lock:
+            digest = self._digests.pop(conversation_id, None)
+            if digest is not None:
+                self._grants.pop(digest, None)
+
+    def authorize(
+        self, token: str | None, conversation_id: UUID
+    ) -> frozenset[str] | None:
+        if not token:
+            return None
+        digest = hashlib.sha256(token.encode()).digest()
+        with self._grants_lock:
+            grant = self._grants.get(digest)
+            if grant is None or grant.conversation_id != conversation_id:
+                return None
+            return grant.models
+
+    def container_env(
+        self, conversation_id: UUID, *, models: frozenset[str] | None = None
+    ) -> dict[str, str]:
+        """Environment for a container; empty unless the broker is listening."""
+        if self._server is None or self._port is None:
+            return {}
+        token = self.grant(conversation_id, models)
+        broker_url = (
+            f"http://{self._container_host}:{self._port}"
+            f"/conversations/{conversation_id.hex}"
+        )
+        return {
+            SUBSCRIPTION_BROKER_URL_ENV: broker_url,
+            SUBSCRIPTION_BROKER_TOKEN_ENV: token,
+        }
+
+    def allowed_models(self) -> frozenset[str]:
+        if self._allowed_models_provider is not None:
+            return self._allowed_models_provider()
+        if self._profile_dir is None or not self._profile_dir.is_dir():
+            return frozenset()
+        try:
+            files = sorted(self._profile_dir.glob("*.json"))
+            stamp = tuple(
+                (path.name, path.stat().st_mtime_ns, path.stat().st_size)
+                for path in files
+            )
+        except OSError:
+            return frozenset()
+        with self._models_lock:
+            if self._models_cache[0] == stamp:
+                return self._models_cache[1]
+            models: set[str] = set()
+            for path in files:
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("auth_type") != "subscription":
+                    continue
+                if (payload.get("subscription_vendor") or "openai") != "openai":
+                    continue
+                model = payload.get("model")
+                if isinstance(model, str):
+                    normalized = _normalize_model(model)
+                    if normalized:
+                        models.add(normalized)
+            self._models_cache = (stamp, frozenset(models))
+            return self._models_cache[1]
+
+    def _host_credential(self, *, extract_account_id: bool = True) -> _HostCredential:
+        auth = OpenAISubscriptionAuth(credential_store=self._credential_store)
+        credentials: OAuthCredentials | None = auth.refresh_if_needed_sync()
+        if credentials is None:
+            raise SubscriptionLoginRequiredError(SUBSCRIPTION_LOGIN_REQUIRED)
+        return _HostCredential(
+            access_token=credentials.access_token,
+            account_id=(
+                auth.extract_chatgpt_account_id(credentials)
+                if extract_account_id
+                else None
+            ),
+        )
+
+    def check_host_login(self) -> None:
+        """Raise if the host has no usable subscription credential."""
+        if not self._enabled:
+            raise RuntimeError("The subscription broker is disabled")
+        self._host_credential(extract_account_id=False)
+
+    @staticmethod
+    def _error(
+        status_code: int,
+        message: str,
+        *,
+        code: str | None = None,
+    ) -> JSONResponse:
+        error: dict[str, str] = {"message": message}
+        if code is not None:
+            error["code"] = code
+        return JSONResponse(
+            {"error": error},
+            status_code=status_code,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def _handle_responses(self, request: Request) -> Response:
+        raw_conversation_id = request.path_params.get("conversation_id", "")
+        try:
+            conversation_id = UUID(raw_conversation_id)
+        except ValueError:
+            return self._error(404, "Not found")
+        authorization = request.headers.get("authorization", "")
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer":
+            token = ""
+        allowed_models = self.authorize(token.strip(), conversation_id)
+        if allowed_models is None:
+            return self._error(401, "Unauthorized")
+
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > MAX_REQUEST_BYTES:
+                    return self._error(413, "Request body too large")
+            except ValueError:
+                return self._error(400, "Invalid request")
+        body = await request.body()
+        if len(body) > MAX_REQUEST_BYTES:
+            return self._error(413, "Request body too large")
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            return self._error(400, "Invalid JSON body")
+        if not isinstance(payload, dict):
+            return self._error(400, "Invalid JSON body")
+        raw_model = payload.get("model")
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            return self._error(400, "model is required")
+        model = _normalize_model(raw_model)
+        if model not in allowed_models:
+            return self._error(403, "Model is not enabled for subscription access")
+
+        try:
+            credential = await asyncio.to_thread(self._host_credential)
+        except SubscriptionLoginRequiredError:
+            logger.warning(
+                "Subscription broker has no usable host login for conversation %s",
+                conversation_id.hex,
+            )
+            return self._error(
+                401,
+                SUBSCRIPTION_LOGIN_REQUIRED,
+                code="subscription_login_required",
+            )
+        except Exception:
+            logger.warning(
+                "Subscription broker credential refresh failed for conversation %s",
+                conversation_id.hex,
+            )
+            return self._error(502, "Subscription credential unavailable")
+
+        upstream_headers: dict[str, str] = {
+            name: value
+            for name, value in request.headers.items()
+            if name.lower() in _UPSTREAM_REQUEST_HEADERS
+        }
+        upstream_headers.setdefault("content-type", "application/json")
+        upstream_headers["Authorization"] = f"Bearer {credential.access_token}"
+        upstream_headers["Accept-Encoding"] = "identity"
+        if credential.account_id:
+            upstream_headers["chatgpt-account-id"] = credential.account_id
+
+        client = httpx.AsyncClient(
+            timeout=_UPSTREAM_TIMEOUT,
+            follow_redirects=False,
+        )
+        try:
+            upstream_request = client.build_request(
+                "POST",
+                CODEX_API_ENDPOINT,
+                content=body,
+                headers=upstream_headers,
+            )
+            upstream = await client.send(upstream_request, stream=True)
+        except httpx.HTTPError:
+            await client.aclose()
+            logger.warning(
+                "Subscription broker upstream request failed for conversation %s",
+                conversation_id.hex,
+            )
+            return self._error(502, "Subscription upstream request failed")
+
+        if upstream.status_code in (401, 403):
+            await upstream.aclose()
+            await client.aclose()
+            logger.warning(
+                "Subscription broker upstream rejected the host login for "
+                "conversation %s",
+                conversation_id.hex,
+            )
+            return self._error(
+                401,
+                SUBSCRIPTION_LOGIN_REQUIRED,
+                code="subscription_login_required",
+            )
+
+        response_headers = {
+            name: value
+            for name, value in upstream.headers.items()
+            if name.lower() not in _RESPONSE_DROP_HEADERS
+        }
+
+        async def stream_body():
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    if chunk:
+                        yield chunk
+            finally:
+                await upstream.aclose()
+                await client.aclose()
+
+        return StreamingResponse(
+            stream_body(),
+            status_code=upstream.status_code,
+            headers=response_headers,
+        )

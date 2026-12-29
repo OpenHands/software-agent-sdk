@@ -64,10 +64,19 @@ from openhands.sdk.errors import (
 )
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
-from openhands.sdk.launch import AgentLaunchError, LaunchStoreError, ResolvedLaunch
+from openhands.sdk.launch import (
+    AgentLaunchError,
+    LaunchStoreError,
+    ResolvedLaunch,
+    SubscriptionLoginRequired,
+)
+from openhands.sdk.llm.auth.openai import SubscriptionLoginRequiredError
+from openhands.sdk.llm.llm import LLM
+from openhands.sdk.llm.router import RouterLLM
 from openhands.sdk.logger import get_logger
 from openhands.sdk.profiles.agent_profile import LaunchedAgentProfile
 from openhands.sdk.profiles.resolver import ProfileNotFound
+from openhands.sdk.settings.model import OpenHandsAgentSettings
 from openhands.sdk.utils.cipher import Cipher
 from openhands.sdk.utils.pydantic_secrets import cipher_context, client_context
 from openhands.sdk.workspace import LocalWorkspace
@@ -257,13 +266,27 @@ async def start_docker_conversation(
         )
     release = None
     try:
-        payload, launched, options, worktree = await _prepare_forward(
-            body, registry, existing=existing
-        )
+        (
+            payload,
+            launched,
+            options,
+            worktree,
+            subscription_models,
+        ) = await _prepare_forward(body, registry, existing=existing)
+        if subscription_models:
+            await _ensure_subscription_broker(registry)
         identity = await run_store(
             registry.provisioning.create, conversation_id, host_workspace
         )
+        if identity.subscription_enabled and not subscription_models:
+            await _ensure_subscription_broker(registry)
         updates: dict[str, Any] = {}
+        if (
+            subscription_models
+            and tuple(identity.subscription_models) != subscription_models
+        ):
+            updates["subscription_enabled"] = True
+            updates["subscription_models"] = list(subscription_models)
         if worktree:
             updates.update(
                 await asyncio.to_thread(_worktree_git_paths, identity.workspace_path)
@@ -318,6 +341,48 @@ async def start_docker_conversation(
     return response.status_code, content, conversation_id
 
 
+def _subscription_models_llm(llm: LLM) -> tuple[str, ...]:
+    if llm.auth_type == "subscription":
+        model = llm.model.strip().removeprefix("openai/")
+        return (model,) if model else ()
+    if isinstance(llm, RouterLLM):
+        models: list[str] = []
+        for route in llm.llms_for_routing.values():
+            models.extend(_subscription_models_llm(route))
+        return tuple(dict.fromkeys(models))
+    return ()
+
+
+def _subscription_models_source(source: Any) -> tuple[str, ...]:
+    if source is None:
+        return ()
+    if isinstance(source, ResolvedLaunch):
+        settings = source.settings
+        if isinstance(settings, OpenHandsAgentSettings):
+            return _subscription_models_llm(settings.llm)
+        return ()
+    return _subscription_models_llm(source.llm)
+
+
+async def _ensure_subscription_broker(registry: DockerConversationRegistry) -> None:
+    try:
+        await registry.ensure_subscription_broker()
+    except Exception as exc:
+        raise AgentLaunchError(
+            f"OpenAI subscription access is unavailable: {exc}"
+        ) from exc
+    try:
+        await asyncio.to_thread(registry.subscription_broker.check_host_login)
+    except SubscriptionLoginRequiredError as exc:
+        raise SubscriptionLoginRequired(
+            "OpenAI subscription login is required on this host"
+        ) from exc
+    except Exception as exc:
+        raise AgentLaunchError(
+            f"OpenAI subscription credential unavailable: {exc}"
+        ) from exc
+
+
 async def _prepare_forward(
     body: dict[str, Any], registry: DockerConversationRegistry, *, existing: bool
 ) -> tuple[
@@ -325,6 +390,7 @@ async def _prepare_forward(
     LaunchedAgentProfile | None,
     ConversationContainerOptions | None,
     bool,
+    tuple[str, ...],
 ]:
     """Resolve the start request with this host's stores; the container finalizes.
 
@@ -368,7 +434,13 @@ async def _prepare_forward(
         )
 
     launched = source.profile if isinstance(source, ResolvedLaunch) else None
-    return payload, launched, start.container, start.worktree
+    return (
+        payload,
+        launched,
+        start.container,
+        start.worktree,
+        _subscription_models_source(source),
+    )
 
 
 @docker_conversation_router.get(

@@ -77,6 +77,12 @@ class UnresolvedProfileReferences(AgentLaunchError):
         }
 
 
+class SubscriptionLoginRequired(AgentLaunchError):
+    """The host has no usable OpenAI subscription login for this launch."""
+
+    code = "subscription_login_required"
+
+
 class LaunchStoreError(RuntimeError):
     """A store needed by the launch could not be read."""
 

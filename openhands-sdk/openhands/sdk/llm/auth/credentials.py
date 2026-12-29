@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 import warnings
 from pathlib import Path
@@ -97,23 +98,31 @@ class CredentialStore:
             return None
 
     def save(self, credentials: OAuthCredentials) -> None:
-        """Save credentials for a vendor.
-
-        Args:
-            credentials: The OAuth credentials to save
-        """
+        """Save credentials for a vendor atomically."""
         creds_file = self._get_credentials_file(credentials.vendor)
-        with open(creds_file, "w", encoding="utf-8") as f:
-            json.dump(credentials.model_dump(), f, indent=2)
-        # Set restrictive permissions (owner read/write only)
-        # Note: On Windows, NTFS ACLs should be used instead
-        if os.name != "nt":  # Not Windows
-            creds_file.chmod(0o600)
-        else:
-            warnings.warn(
-                "File permissions on Windows should be manually restricted",
-                stacklevel=2,
-            )
+        fd, temporary = tempfile.mkstemp(
+            dir=creds_file.parent, prefix=f".{creds_file.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(credentials.model_dump(), f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            # Set restrictive permissions (owner read/write only).
+            # On Windows, NTFS ACLs should be used instead.
+            if os.name != "nt":  # Not Windows
+                os.chmod(temporary, 0o600)
+            else:
+                warnings.warn(
+                    "File permissions on Windows should be manually restricted",
+                    stacklevel=2,
+                )
+            os.replace(temporary, creds_file)
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
 
     def delete(self, vendor: str) -> bool:
         """Delete stored credentials for a vendor.
