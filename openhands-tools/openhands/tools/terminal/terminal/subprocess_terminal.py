@@ -1,5 +1,6 @@
 """PTY-based terminal backend implementation (replaces pipe-based subprocess)."""
 
+import contextlib
 import errno
 import os
 import platform
@@ -526,17 +527,38 @@ class SubprocessTerminal(TerminalInterface):
                 )
 
     def interrupt(self) -> bool:
-        """Send SIGINT to the PTY process group (fallback to signal-based interrupt)."""
+        """Send SIGINT, like Ctrl+C, to the command in the foreground.
+
+        With job control on (the default for an interactive Bash), Bash runs
+        each command in its own process group and makes it the PTY's
+        foreground group, so signalling only the shell's group never reaches
+        it. Signal the PTY's foreground group too, when it differs.
+        """
         if not self._initialized or not self.process:
             return False
 
         try:
-            os.killpg(os.getpgid(self.process.pid), signal.SIGINT)
+            shell_group = os.getpgid(self.process.pid)
+            foreground = self._foreground_process_group()
+            if foreground is not None and foreground != shell_group:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(foreground, signal.SIGINT)
+            os.killpg(shell_group, signal.SIGINT)
             self._current_command_running = False
             return True
         except Exception as e:
             logger.error(f"Failed to interrupt subprocess: {e}", exc_info=True)
             return False
+
+    def _foreground_process_group(self) -> int | None:
+        """The PTY's foreground process group, or None if it cannot be read."""
+        if self._pty_master_fd is None:
+            return None
+        try:
+            group = os.tcgetpgrp(self._pty_master_fd)
+        except OSError:
+            return None
+        return group if group > 0 else None
 
     def is_running(self) -> bool:
         """Heuristic: command running if not at PS1 prompt and process alive."""
