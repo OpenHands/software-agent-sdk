@@ -928,9 +928,18 @@ async def test_broker_slow_chunked_client_times_out_and_releases_state(
 def test_broker_body_admission_enforces_per_grant_global_and_budget(
     make_broker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert (
+        broker_module.MAX_TOTAL_REQUEST_BYTES_PER_GRANT
+        >= broker_module.MAX_REQUEST_BYTES
+    )
+    assert (
+        broker_module.MAX_TOTAL_REQUEST_BYTES_PER_GRANT
+        < broker_module.MAX_TOTAL_REQUEST_BYTES
+    )
     monkeypatch.setattr(broker_module, "MAX_CONCURRENT_BODY_READS", 2)
     monkeypatch.setattr(broker_module, "MAX_CONCURRENT_BODY_READS_PER_GRANT", 1)
-    monkeypatch.setattr(broker_module, "MAX_TOTAL_REQUEST_BYTES", 10)
+    monkeypatch.setattr(broker_module, "MAX_TOTAL_REQUEST_BYTES", 12)
+    monkeypatch.setattr(broker_module, "MAX_TOTAL_REQUEST_BYTES_PER_GRANT", 7)
     broker = make_broker()
     first, second, third = uuid4(), uuid4(), uuid4()
 
@@ -943,12 +952,15 @@ def test_broker_body_admission_enforces_per_grant_global_and_budget(
     broker._release_body_slot(first)
     broker._release_body_slot(third)
 
-    assert broker._reserve_body_bytes(6)
-    assert broker._reserve_body_bytes(4)
-    assert not broker._reserve_body_bytes(1)
-    broker._release_body_bytes(6)
-    assert broker._reserve_body_bytes(1)
-    broker._release_body_bytes(5)
+    assert broker._reserve_body_bytes(first, 6)
+    assert not broker._reserve_body_bytes(first, 2)
+    assert broker._reserve_body_bytes(second, 4)
+    assert broker._reserve_body_bytes(second, 2)
+    assert not broker._reserve_body_bytes(third, 1)
+    broker._release_body_bytes(first, 6)
+    assert broker._reserve_body_bytes(third, 1)
+    broker._release_body_bytes(second, 6)
+    broker._release_body_bytes(third, 1)
     assert broker.in_flight_body_bytes == 0
     assert broker.active_body_reads == 0
 
@@ -1055,3 +1067,150 @@ def test_build_revokes_grant_when_docker_run_raises(
         assert registry.subscription_broker._digests.get(conversation_id) is None
     finally:
         registry.subscription_broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_per_grant_budget_blocks_same_conversation_but_not_other_and_releases(
+    make_broker,
+    upstream: FakeUpstream,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(broker_module, "MAX_REQUEST_BYTES", 100)
+    monkeypatch.setattr(broker_module, "MAX_TOTAL_REQUEST_BYTES_PER_GRANT", 120)
+    monkeypatch.setattr(broker_module, "MAX_TOTAL_REQUEST_BYTES", 200)
+    monkeypatch.setattr(broker_module, "MAX_CONCURRENT_BODY_READS", 8)
+    monkeypatch.setattr(broker_module, "MAX_CONCURRENT_BODY_READS_PER_GRANT", 4)
+    monkeypatch.setattr(broker_module, "BODY_READ_TIMEOUT_SECONDS", 0.3)
+    broker = make_broker()
+    conversation_a, conversation_b = uuid4(), uuid4()
+    url_a, token_a = _target(broker, conversation_a)
+    url_b, token_b = _target(broker, conversation_b)
+    port = broker.port
+    assert port is not None
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(
+        (
+            f"POST /conversations/{conversation_a.hex}/responses HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {token_a}\r\n"
+            "Content-Type: application/json\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "64\r\n" + "x" * 100 + "\r\n"
+        ).encode()
+    )
+    await writer.drain()
+    for _ in range(100):
+        if broker.in_flight_body_bytes_for(conversation_a) == 100:
+            break
+        await asyncio.sleep(0.01)
+    assert broker.in_flight_body_bytes_for(conversation_a) == 100
+
+    assert _post(url_a, token_a).status_code == 413
+    assert _post(url_b, token_b).status_code == 200
+    for _ in range(100):
+        if broker.in_flight_body_bytes == 0 and broker.active_body_reads == 0:
+            break
+        await asyncio.sleep(0.01)
+    assert broker.in_flight_body_bytes == 0
+    assert broker.in_flight_body_bytes_for(conversation_a) == 0
+    assert broker.active_body_reads == 0
+    writer.close()
+    await writer.wait_closed()
+
+    assert _post(url_a, token_a).status_code == 200
+    assert broker.in_flight_body_bytes == 0
+    assert broker.in_flight_body_bytes_for(conversation_a) == 0
+
+
+@pytest.mark.asyncio
+async def test_stale_replacement_serializes_shared_lifecycle_and_builds_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openhands.agent_server.docker_runtime.registry import ConversationContainer
+
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    registry = DockerConversationRegistry(config, stores)
+    conversation_id = uuid4()
+    registry.provisioning.create(conversation_id)
+    await registry.ensure_subscription_broker()
+    old = ConversationContainer(
+        host="http://old",
+        api_key="old-key",
+        container_id="old-container",
+        broker_generation=registry.subscription_broker.generation - 1,
+    )
+    new = ConversationContainer(
+        host="http://new",
+        api_key="new-key",
+        container_id="new-container",
+        broker_generation=registry.subscription_broker.generation,
+    )
+    stop_entered = threading.Event()
+    stop_release = threading.Event()
+    stopped: list[str] = []
+    builds: list[str] = []
+
+    def stop(self) -> None:
+        if self.container_id == "old-container":
+            stop_entered.set()
+            assert stop_release.wait(5)
+        stopped.append(self.container_id)
+
+    def build(_cid: UUID) -> ConversationContainer:
+        builds.append("built")
+        return new
+
+    monkeypatch.setattr(ConversationContainer, "stop", stop)
+    registry._containers[conversation_id] = old
+    monkeypatch.setattr(registry, "_build_container", build)
+    try:
+        first = asyncio.create_task(registry.get_or_create(conversation_id))
+        assert await asyncio.to_thread(stop_entered.wait, 5)
+        second = asyncio.create_task(registry.get_or_create(conversation_id))
+        await asyncio.sleep(0.05)
+        assert builds == []
+        stop_release.set()
+        results = await asyncio.gather(first, second)
+        assert results == [new, new]
+        assert builds == ["built"]
+        assert stopped == ["old-container"]
+    finally:
+        await asyncio.to_thread(registry.subscription_broker.stop)
+
+
+@pytest.mark.asyncio
+async def test_parallel_stop_during_build_does_not_hand_container_to_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openhands.agent_server.docker_runtime.registry import ConversationContainer
+
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    registry = DockerConversationRegistry(config, stores)
+    conversation_id = uuid4()
+    registry.provisioning.create(conversation_id)
+    entered = threading.Event()
+    release = threading.Event()
+    stopped: list[str] = []
+
+    def build(_cid: UUID) -> ConversationContainer:
+        entered.set()
+        assert release.wait(5)
+        return ConversationContainer("http://built", "key", "built-container")
+
+    monkeypatch.setattr(
+        ConversationContainer, "stop", lambda self: stopped.append(self.container_id)
+    )
+    monkeypatch.setattr(registry, "_build_container", build)
+    get_task = asyncio.create_task(registry.get_or_create(conversation_id))
+    assert await asyncio.to_thread(entered.wait, 5)
+    stop_task = asyncio.create_task(registry.stop(conversation_id))
+    await asyncio.sleep(0.05)
+    release.set()
+    with pytest.raises(RuntimeError, match="start was cancelled"):
+        await get_task
+    await stop_task
+    assert registry.get(conversation_id) is None
+    assert stopped == ["built-container"]

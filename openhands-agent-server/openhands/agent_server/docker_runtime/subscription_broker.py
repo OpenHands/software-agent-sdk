@@ -82,6 +82,7 @@ _RESPONSE_DROP_HEADERS: Final[frozenset[str]] = frozenset(
 MAX_CONCURRENT_BODY_READS: Final[int] = 8
 MAX_CONCURRENT_BODY_READS_PER_GRANT: Final[int] = 4
 MAX_TOTAL_REQUEST_BYTES: Final[int] = 2 * MAX_REQUEST_BYTES
+MAX_TOTAL_REQUEST_BYTES_PER_GRANT: Final[int] = MAX_REQUEST_BYTES * 5 // 4
 BODY_READ_TIMEOUT_SECONDS: Final[float] = 30.0
 
 
@@ -203,6 +204,7 @@ class DockerSubscriptionBroker:
         self._active_body_reads = 0
         self._active_body_by_conversation: dict[UUID, int] = {}
         self._in_flight_body_bytes = 0
+        self._in_flight_body_by_conversation: dict[UUID, int] = {}
         self._models_lock = threading.Lock()
         self._models_cache: tuple[tuple[tuple[str, int, int], ...], frozenset[str]] = (
             (),
@@ -246,6 +248,10 @@ class DockerSubscriptionBroker:
         with self._body_lock:
             return self._in_flight_body_bytes
 
+    def in_flight_body_bytes_for(self, conversation_id: UUID) -> int:
+        with self._body_lock:
+            return self._in_flight_body_by_conversation.get(conversation_id, 0)
+
     def _acquire_body_slot(self, conversation_id: UUID) -> bool:
         with self._body_lock:
             if self._active_body_reads >= MAX_CONCURRENT_BODY_READS:
@@ -266,16 +272,27 @@ class DockerSubscriptionBroker:
             else:
                 self._active_body_by_conversation.pop(conversation_id, None)
 
-    def _reserve_body_bytes(self, amount: int) -> bool:
+    def _reserve_body_bytes(self, conversation_id: UUID, amount: int) -> bool:
         with self._body_lock:
+            per_grant = self._in_flight_body_by_conversation.get(conversation_id, 0)
+            if per_grant + amount > MAX_TOTAL_REQUEST_BYTES_PER_GRANT:
+                return False
             if self._in_flight_body_bytes + amount > MAX_TOTAL_REQUEST_BYTES:
                 return False
             self._in_flight_body_bytes += amount
+            self._in_flight_body_by_conversation[conversation_id] = per_grant + amount
             return True
 
-    def _release_body_bytes(self, amount: int) -> None:
+    def _release_body_bytes(self, conversation_id: UUID, amount: int) -> None:
         with self._body_lock:
             self._in_flight_body_bytes = max(0, self._in_flight_body_bytes - amount)
+            remaining = (
+                self._in_flight_body_by_conversation.get(conversation_id, 0) - amount
+            )
+            if remaining > 0:
+                self._in_flight_body_by_conversation[conversation_id] = remaining
+            else:
+                self._in_flight_body_by_conversation.pop(conversation_id, None)
 
     async def astart(self) -> None:
         await asyncio.to_thread(self.ensure_started)
@@ -447,10 +464,10 @@ class DockerSubscriptionBroker:
                 return None
             return grant.models
 
-    def container_env(
+    def container_env_with_generation(
         self, conversation_id: UUID, *, models: frozenset[str] | None = None
-    ) -> dict[str, str]:
-        """Environment for a container; empty unless the broker is listening."""
+    ) -> tuple[dict[str, str], int | None]:
+        """Return the container env and listener generation under one snapshot."""
         allowed = self.allowed_models() if models is None else models
         with self._state_lock:
             if (
@@ -459,16 +476,26 @@ class DockerSubscriptionBroker:
                 or not self._thread.is_alive()
                 or self._port is None
             ):
-                return {}
+                return {}, None
             port = self._port
+            generation = self._generation
             token = self.grant(conversation_id, allowed)
         broker_url = (
             f"http://{self._container_host}:{port}/conversations/{conversation_id.hex}"
         )
-        return {
-            SUBSCRIPTION_BROKER_URL_ENV: broker_url,
-            SUBSCRIPTION_BROKER_TOKEN_ENV: token,
-        }
+        return (
+            {
+                SUBSCRIPTION_BROKER_URL_ENV: broker_url,
+                SUBSCRIPTION_BROKER_TOKEN_ENV: token,
+            },
+            generation,
+        )
+
+    def container_env(
+        self, conversation_id: UUID, *, models: frozenset[str] | None = None
+    ) -> dict[str, str]:
+        """Environment for a container; empty unless the broker is listening."""
+        return self.container_env_with_generation(conversation_id, models=models)[0]
 
     def allowed_models(self) -> frozenset[str]:
         if self._allowed_models_provider is not None:
@@ -571,8 +598,12 @@ class DockerSubscriptionBroker:
                 body, reserved = await _read_bounded_body(
                     request,
                     MAX_REQUEST_BYTES,
-                    reserve=self._reserve_body_bytes,
-                    release=self._release_body_bytes,
+                    reserve=lambda amount: self._reserve_body_bytes(
+                        conversation_id, amount
+                    ),
+                    release=lambda amount: self._release_body_bytes(
+                        conversation_id, amount
+                    ),
                 )
             except TimeoutError:
                 return self._error(408, "Request body timed out")
@@ -586,7 +617,7 @@ class DockerSubscriptionBroker:
         finally:
             self._release_body_slot(conversation_id)
             if reserved:
-                self._release_body_bytes(reserved)
+                self._release_body_bytes(conversation_id, reserved)
 
     async def _forward_responses(
         self,

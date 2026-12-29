@@ -422,10 +422,7 @@ class DockerConversationRegistry(ConversationRegistry):
                 or self.subscription_broker.generation != container.broker_generation
             )
             if stale_broker:
-                async with self._lock:
-                    if self._containers.get(conversation_id) is container:
-                        self._containers.pop(conversation_id, None)
-                await asyncio.to_thread(container.stop)
+                await self._stop(conversation_id)
             elif await asyncio.to_thread(container.is_running):
                 return container
             else:
@@ -462,8 +459,9 @@ class DockerConversationRegistry(ConversationRegistry):
                     self._starts.pop(conversation_id, None)
                 return existing
             if self._starts.get(conversation_id) is not current_task:
-                # A concurrent stop owns stopping the container this task built.
-                return container
+                await asyncio.to_thread(container.stop)
+                self.subscription_broker.revoke(conversation_id)
+                raise RuntimeError("Conversation container start was cancelled")
             self._starts.pop(conversation_id, None)
             self._containers[conversation_id] = container
             self._last_access[conversation_id] = time.monotonic()
@@ -725,6 +723,7 @@ class DockerConversationRegistry(ConversationRegistry):
             }
         )
         broker_env: dict[str, str] = {}
+        broker_generation: int | None = None
         if identity.subscription_enabled:
             try:
                 self.subscription_broker.ensure_started()
@@ -732,11 +731,13 @@ class DockerConversationRegistry(ConversationRegistry):
                 raise RuntimeError(
                     f"Subscription broker is unavailable: {exc}"
                 ) from exc
-            broker_env = self.subscription_broker.container_env(
-                conversation_id,
-                models=frozenset(identity.subscription_models) or None,
+            broker_env, broker_generation = (
+                self.subscription_broker.container_env_with_generation(
+                    conversation_id,
+                    models=frozenset(identity.subscription_models) or None,
+                )
             )
-            if not broker_env:
+            if not broker_env or broker_generation is None:
                 raise RuntimeError("Subscription broker did not issue a grant")
         env.update(broker_env)
         if "DEBUG" in os.environ:
@@ -853,9 +854,7 @@ class DockerConversationRegistry(ConversationRegistry):
                 host=f"http://127.0.0.1:{int(port)}",
                 api_key=identity.api_key.get_secret_value(),
                 container_id=container_id,
-                broker_generation=(
-                    self.subscription_broker.generation if broker_env else None
-                ),
+                broker_generation=broker_generation,
             )
             self._wait_until_ready(container)
             return container

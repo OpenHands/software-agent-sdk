@@ -395,3 +395,12 @@ def test_broker_token_rehydrates_after_model_roundtrip(
         restored_agent_llm.llms_for_routing["subscription"]._get_litellm_api_key_value()
         == BROKER_TOKEN
     )
+    restored_agent = type(agent).model_validate(
+        agent.model_dump(context={"expose_secrets": True})
+    )
+    restored_llm = restored_agent.llm
+    assert isinstance(restored_llm, RouterLLM)
+    assert (
+        restored_llm.llms_for_routing["subscription"]._get_litellm_api_key_value()
+        == BROKER_TOKEN
+    )
