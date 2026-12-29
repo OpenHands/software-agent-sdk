@@ -526,7 +526,11 @@ async def reprovision_runtime(
     conversation_registry: ConversationRegistry = Depends(get_conversation_registry),
 ) -> ConversationRuntimeInfo:
     registry = get_registry(conversation_registry)
-    await _container(registry, conversation_id)
+    gate = await registry.acquire_conversation_start(conversation_id)
+    try:
+        await _container(registry, conversation_id)
+    finally:
+        registry.release_conversation_start(conversation_id, gate)
     return ConversationRuntimeInfo(
         runtime_status=ConversationRuntimeStatus.AVAILABLE, can_resume=True
     )

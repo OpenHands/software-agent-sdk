@@ -163,6 +163,7 @@ class DockerConversationRegistry(ConversationRegistry):
         self._deleting: set[UUID] = set()
         self._stopping: dict[UUID, _StopState] = {}
         self._start_gates: dict[UUID, _StartGate] = {}
+        self._stop_tasks: set[asyncio.Task[bool]] = set()
         self._leases: dict[UUID, int] = {}
         self._lease_generations: dict[UUID, int] = {}
         self._lock = asyncio.Lock()
@@ -591,6 +592,20 @@ class DockerConversationRegistry(ConversationRegistry):
                     return True
                 raise RuntimeError("Conversation runtime did not stop")
 
+        stop_task = asyncio.create_task(
+            self._finish_stop(conversation_id, wait_state, task, container)
+        )
+        self._stop_tasks.add(stop_task)
+        stop_task.add_done_callback(self._stop_tasks.discard)
+        return await asyncio.shield(stop_task)
+
+    async def _finish_stop(
+        self,
+        conversation_id: UUID,
+        wait_state: _StopState,
+        task: asyncio.Task[ConversationContainer] | None,
+        container: ConversationContainer | None,
+    ) -> bool:
         try:
             if task is not None:
                 try:
@@ -608,8 +623,12 @@ class DockerConversationRegistry(ConversationRegistry):
             await self.reclaimer.on_stop(conversation_id)
             self.subscription_broker.revoke(conversation_id)
             return True
-        except Exception as exc:
-            wait_state.error = exc
+        except BaseException as exc:
+            wait_state.error = (
+                exc
+                if isinstance(exc, Exception)
+                else RuntimeError("Conversation stop was cancelled")
+            )
             if container is not None:
                 async with self._lock:
                     if conversation_id not in self._containers:

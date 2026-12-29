@@ -1466,3 +1466,73 @@ async def test_parallel_posts_same_uuid_serialize_prepare_and_accept(
         assert stored.subscription_models == ["gpt-5.5"]
     finally:
         registry.subscription_broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stop_owner_does_not_report_success_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openhands.agent_server.docker_runtime.registry import ConversationContainer
+
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    registry = DockerConversationRegistry(config, stores)
+    conversation_id = uuid4()
+    registry.provisioning.create(conversation_id)
+    entered = threading.Event()
+    release = threading.Event()
+    built = ConversationContainer("http://built", "key", "built-container")
+    stopped: list[str] = []
+
+    def build(_cid: UUID) -> ConversationContainer:
+        entered.set()
+        assert release.wait(5)
+        return built
+
+    monkeypatch.setattr(
+        ConversationContainer, "stop", lambda self: stopped.append(self.container_id)
+    )
+    monkeypatch.setattr(registry, "_build_container", build)
+    get_task = asyncio.create_task(registry.get_or_create(conversation_id))
+    assert await asyncio.to_thread(entered.wait, 5)
+    owner = asyncio.create_task(registry.stop(conversation_id))
+    await asyncio.sleep(0.05)
+    waiter = asyncio.create_task(registry.stop(conversation_id))
+    await asyncio.sleep(0.05)
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    assert not waiter.done()
+    release.set()
+    await waiter
+    assert stopped == ["built-container"]
+    assert registry.get(conversation_id) is None
+    await asyncio.gather(get_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_reprovision_waits_for_per_uuid_start_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openhands.agent_server.docker_runtime import routers as docker_routers
+
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    registry = DockerConversationRegistry(config, stores)
+    conversation_id = uuid4()
+    entered = asyncio.Event()
+
+    async def blocked_container(_registry, _cid) -> None:
+        entered.set()
+
+    monkeypatch.setattr(docker_routers, "_container", blocked_container)
+    gate = await registry.acquire_conversation_start(conversation_id)
+    task = asyncio.create_task(
+        docker_routers.reprovision_runtime(conversation_id, registry)
+    )
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    assert not entered.is_set()
+    registry.release_conversation_start(conversation_id, gate)
+    await task
+    assert entered.is_set()
