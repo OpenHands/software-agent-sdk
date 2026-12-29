@@ -79,6 +79,11 @@ _RESPONSE_DROP_HEADERS: Final[frozenset[str]] = frozenset(
     }
 )
 
+MAX_CONCURRENT_BODY_READS: Final[int] = 8
+MAX_CONCURRENT_BODY_READS_PER_GRANT: Final[int] = 4
+MAX_TOTAL_REQUEST_BYTES: Final[int] = 2 * MAX_REQUEST_BYTES
+BODY_READ_TIMEOUT_SECONDS: Final[float] = 30.0
+
 
 @dataclass(frozen=True, slots=True)
 class _HostCredential:
@@ -106,16 +111,33 @@ def _normalize_model(model: str) -> str:
     return model.strip().removeprefix("openai/")
 
 
-async def _read_bounded_body(request: Request, limit: int) -> bytes | None:
-    """Read a request stream while refusing to buffer more than ``limit``."""
+async def _read_bounded_body(
+    request: Request,
+    limit: int,
+    *,
+    reserve: Callable[[int], bool],
+    release: Callable[[int], None],
+) -> tuple[bytes | None, int]:
+    """Read a stream with a total deadline, per-chunk reservations, and a cap."""
     body = bytearray()
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        if len(body) + len(chunk) > limit:
-            return None
-        body.extend(chunk)
-    return bytes(body)
+    reserved = 0
+    success = False
+    try:
+        async with asyncio.timeout(BODY_READ_TIMEOUT_SECONDS):
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                if len(body) + len(chunk) > limit:
+                    return None, 0
+                if not reserve(len(chunk)):
+                    return None, 0
+                reserved += len(chunk)
+                body.extend(chunk)
+        success = True
+        return bytes(body), reserved
+    finally:
+        if not success and reserved:
+            release(reserved)
 
 
 def _docker_bridge_gateway() -> str:
@@ -177,6 +199,10 @@ class DockerSubscriptionBroker:
         self._grants_lock = threading.Lock()
         self._grants: dict[bytes, _Grant] = {}
         self._digests: dict[UUID, bytes] = {}
+        self._body_lock = threading.Lock()
+        self._active_body_reads = 0
+        self._active_body_by_conversation: dict[UUID, int] = {}
+        self._in_flight_body_bytes = 0
         self._models_lock = threading.Lock()
         self._models_cache: tuple[tuple[tuple[str, int, int], ...], frozenset[str]] = (
             (),
@@ -184,6 +210,7 @@ class DockerSubscriptionBroker:
         )
         self._server: _BrokerServer | None = None
         self._thread: threading.Thread | None = None
+        self._generation = 0
         self._port: int | None = None
 
     @property
@@ -203,6 +230,52 @@ class DockerSubscriptionBroker:
     def port(self) -> int | None:
         with self._state_lock:
             return self._port
+
+    @property
+    def generation(self) -> int:
+        with self._state_lock:
+            return self._generation
+
+    @property
+    def active_body_reads(self) -> int:
+        with self._body_lock:
+            return self._active_body_reads
+
+    @property
+    def in_flight_body_bytes(self) -> int:
+        with self._body_lock:
+            return self._in_flight_body_bytes
+
+    def _acquire_body_slot(self, conversation_id: UUID) -> bool:
+        with self._body_lock:
+            if self._active_body_reads >= MAX_CONCURRENT_BODY_READS:
+                return False
+            per_conversation = self._active_body_by_conversation.get(conversation_id, 0)
+            if per_conversation >= MAX_CONCURRENT_BODY_READS_PER_GRANT:
+                return False
+            self._active_body_reads += 1
+            self._active_body_by_conversation[conversation_id] = per_conversation + 1
+            return True
+
+    def _release_body_slot(self, conversation_id: UUID) -> None:
+        with self._body_lock:
+            self._active_body_reads = max(0, self._active_body_reads - 1)
+            remaining = self._active_body_by_conversation.get(conversation_id, 0) - 1
+            if remaining > 0:
+                self._active_body_by_conversation[conversation_id] = remaining
+            else:
+                self._active_body_by_conversation.pop(conversation_id, None)
+
+    def _reserve_body_bytes(self, amount: int) -> bool:
+        with self._body_lock:
+            if self._in_flight_body_bytes + amount > MAX_TOTAL_REQUEST_BYTES:
+                return False
+            self._in_flight_body_bytes += amount
+            return True
+
+    def _release_body_bytes(self, amount: int) -> None:
+        with self._body_lock:
+            self._in_flight_body_bytes = max(0, self._in_flight_body_bytes - amount)
 
     async def astart(self) -> None:
         await asyncio.to_thread(self.ensure_started)
@@ -269,6 +342,8 @@ class DockerSubscriptionBroker:
                 self._clear_if_server(server)
                 sock.close()
                 raise RuntimeError("Subscription broker failed to start")
+            with self._state_lock:
+                self._generation += 1
             logger.info("Docker subscription broker listening on %s:%s", bind, port)
 
     def _clear_if_server(self, server: _BrokerServer) -> None:
@@ -488,9 +563,38 @@ class DockerSubscriptionBroker:
                     return self._error(413, "Request body too large")
             except ValueError:
                 return self._error(400, "Invalid request")
-        body = await _read_bounded_body(request, MAX_REQUEST_BYTES)
-        if body is None:
-            return self._error(413, "Request body too large")
+        if not self._acquire_body_slot(conversation_id):
+            return self._error(429, "Too many concurrent subscription requests")
+        reserved = 0
+        try:
+            try:
+                body, reserved = await _read_bounded_body(
+                    request,
+                    MAX_REQUEST_BYTES,
+                    reserve=self._reserve_body_bytes,
+                    release=self._release_body_bytes,
+                )
+            except TimeoutError:
+                return self._error(408, "Request body timed out")
+            except Exception:
+                return self._error(400, "Request body interrupted")
+            if body is None:
+                return self._error(413, "Request body too large or budget exceeded")
+            return await self._forward_responses(
+                request, conversation_id, allowed_models, body
+            )
+        finally:
+            self._release_body_slot(conversation_id)
+            if reserved:
+                self._release_body_bytes(reserved)
+
+    async def _forward_responses(
+        self,
+        request: Request,
+        conversation_id: UUID,
+        allowed_models: frozenset[str],
+        body: bytes,
+    ) -> Response:
         try:
             payload = json.loads(body)
         except (ValueError, UnicodeDecodeError):

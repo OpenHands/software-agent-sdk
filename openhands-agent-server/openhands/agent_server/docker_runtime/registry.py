@@ -93,6 +93,7 @@ class ConversationContainer:
     host: str
     api_key: str
     container_id: str
+    broker_generation: int | None = None
 
     def stop(self) -> None:
         result = execute_command(["docker", "stop", self.container_id])
@@ -416,40 +417,53 @@ class DockerConversationRegistry(ConversationRegistry):
             await stop_event.wait()
 
         if container is not None:
-            if await asyncio.to_thread(container.is_running):
+            stale_broker = container.broker_generation is not None and (
+                not self.subscription_broker.running
+                or self.subscription_broker.generation != container.broker_generation
+            )
+            if stale_broker:
+                async with self._lock:
+                    if self._containers.get(conversation_id) is container:
+                        self._containers.pop(conversation_id, None)
+                await asyncio.to_thread(container.stop)
+            elif await asyncio.to_thread(container.is_running):
                 return container
-            async with self._lock:
-                if self._containers.get(conversation_id) is container:
-                    self._containers.pop(conversation_id)
+            else:
+                async with self._lock:
+                    if self._containers.get(conversation_id) is container:
+                        self._containers.pop(conversation_id)
 
         async with self._lock:
             if conversation_id in self._deleting:
                 raise RuntimeError("Conversation is being deleted")
             task = self._starts.get(conversation_id)
             if task is None:
-                task = asyncio.create_task(
-                    asyncio.to_thread(self._build_container, conversation_id)
-                )
+                task = asyncio.create_task(self._build_and_adopt(conversation_id))
                 self._starts[conversation_id] = task
 
+        return await asyncio.shield(task)
+
+    async def _build_and_adopt(self, conversation_id: UUID) -> ConversationContainer:
+        current_task = asyncio.current_task()
         try:
-            container = await asyncio.shield(task)
+            container = await asyncio.to_thread(self._build_container, conversation_id)
         except BaseException:
             async with self._lock:
-                if self._starts.get(conversation_id) is task:
+                if self._starts.get(conversation_id) is current_task:
                     self._starts.pop(conversation_id, None)
             raise
-
         async with self._lock:
             existing = self._containers.get(conversation_id)
             if existing is not None:
                 if existing is not container:
                     await asyncio.to_thread(container.stop)
                 self._last_access[conversation_id] = time.monotonic()
+                if self._starts.get(conversation_id) is current_task:
+                    self._starts.pop(conversation_id, None)
                 return existing
-            if self._starts.get(conversation_id) is not task:
-                await asyncio.to_thread(container.stop)
-                raise RuntimeError("Conversation container start was cancelled")
+            if self._starts.get(conversation_id) is not current_task:
+                # A concurrent stop owns stopping the container this task built.
+                return container
             self._starts.pop(conversation_id, None)
             self._containers[conversation_id] = container
             self._last_access[conversation_id] = time.monotonic()
@@ -818,9 +832,13 @@ class DockerConversationRegistry(ConversationRegistry):
             "--port",
             "8000",
         ]
-        result = subprocess.run(
-            command, env=env, capture_output=True, text=True, check=False
-        )
+        try:
+            result = subprocess.run(
+                command, env=env, capture_output=True, text=True, check=False
+            )
+        except BaseException:
+            self.subscription_broker.revoke(conversation_id)
+            raise
         if result.returncode != 0:
             self.subscription_broker.revoke(conversation_id)
             raise RuntimeError(result.stderr.strip() or "docker run failed")
@@ -835,6 +853,9 @@ class DockerConversationRegistry(ConversationRegistry):
                 host=f"http://127.0.0.1:{int(port)}",
                 api_key=identity.api_key.get_secret_value(),
                 container_id=container_id,
+                broker_generation=(
+                    self.subscription_broker.generation if broker_env else None
+                ),
             )
             self._wait_until_ready(container)
             return container

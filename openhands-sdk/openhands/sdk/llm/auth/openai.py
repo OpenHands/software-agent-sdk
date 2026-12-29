@@ -1077,8 +1077,17 @@ def rehydrate_subscription_broker(llm: LLM) -> None:
     if broker is None:
         return
     broker_url, broker_token = broker
-    if (llm.base_url or "").rstrip("/") != broker_url:
+    old_path = urlsplit(llm.base_url or "").path.rstrip("/")
+    new_path = urlsplit(broker_url).path.rstrip("/")
+    marker = "/conversations/"
+    matches = old_path == new_path or (
+        marker in old_path
+        and marker in new_path
+        and old_path.rsplit(marker, 1)[-1] == new_path.rsplit(marker, 1)[-1]
+    )
+    if not matches:
         return
+    llm.base_url = broker_url
     llm._subscription_broker_token = SecretStr(broker_token)
 
 

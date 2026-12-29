@@ -367,6 +367,20 @@ def test_broker_token_rehydrates_after_model_roundtrip(
     assert BROKER_TOKEN not in json.dumps(dumped)
     restored = LLM.model_validate(dumped)
     assert restored._get_litellm_api_key_value() == BROKER_TOKEN
+    new_url = "http://host.docker.internal:19999/conversations/abc123"
+    new_token = "new-broker-port-token"
+    monkeypatch.setenv(SUBSCRIPTION_BROKER_URL_ENV, new_url)
+    monkeypatch.setenv(SUBSCRIPTION_BROKER_TOKEN_ENV, new_token)
+    restored_after_restart = LLM.model_validate(dumped)
+    assert restored_after_restart.base_url == new_url
+    assert restored_after_restart._get_litellm_api_key_value() == new_token
+    monkeypatch.setenv(
+        SUBSCRIPTION_BROKER_URL_ENV,
+        "http://host.docker.internal:19999/conversations/other",
+    )
+    mismatched = LLM.model_validate(dumped)
+    assert mismatched._subscription_broker_token is None
+    _set_broker_env(monkeypatch)
     router = RouterLLM(
         llms_for_routing={
             "subscription": LLM(model="openai/gpt-5.5", auth_type="subscription")
