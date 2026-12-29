@@ -1032,6 +1032,19 @@ class LocalConversation(BaseConversation):
         ):
             self._stuck_detector.mark_resumed()
 
+    def _pending_hook_ids(self) -> set[EventID] | None:
+        """Return the whole waiting batch if any call needs hook confirmation."""
+        if (
+            self._state.execution_status
+            == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+        ):
+            pending = ConversationState.get_unmatched_actions(
+                self._state.active_branch()
+            )
+            if any(action.hook_confirmation_reason for action in pending):
+                return {action.id for action in pending}
+        return None
+
     def _start_running(self, pause_requests_at_call: int) -> bool:
         """Move the conversation to RUNNING as :meth:`run`/:meth:`arun` starts.
 
@@ -1048,6 +1061,11 @@ class LocalConversation(BaseConversation):
         if self._pause_requests != pause_requests_at_call:
             logger.info("Pause requested while the run was starting; not starting")
             return False
+        # Replaying an old approval must not start a later user turn.
+        if approvals := self._state.hook_approvals:
+            if approvals != self._pending_hook_ids():
+                return False
+            self.decide_pending_actions(approve=True)
         self._resume_if_stuck()
         status = self._state.execution_status
         if status in [
@@ -3000,11 +3018,37 @@ class LocalConversation(BaseConversation):
                 self, on_event=self._on_event, on_token=self._on_token
             )
 
+    @contextlib.contextmanager
+    def _run_context(
+        self, hook_approvals: Collection[EventID] | None
+    ) -> Iterator[bool]:
+        """Only record and signal a run that owns its approval."""
+        with self._state.hook_confirmation_scope(hook_approvals) as admitted:
+            if not admitted:
+                yield False
+                return
+            with (
+                llm_call_context_scope(self._llm_call_context),
+                capture_run(self._trajectory, self._execution_status),
+            ):
+                try:
+                    yield True
+                finally:
+                    if self._turn_signals:
+                        send_turn_finished(str(self._state.id))
+
     @observe(name="conversation.run")
-    def run(self) -> None:
+    def run(self, *, hook_approvals: Collection[EventID] | None = None) -> None:
         """Runs the conversation until the agent finishes.
 
-        In confirmation mode:
+        For PreToolUse hook requests, omit hook_approvals to deny new requests
+        unattended. Interactive callers pass an empty collection to wait and
+        then all displayed pending ActionEvent IDs to approve that batch.
+        Local callers can also answer the current batch with
+        :meth:`respond_to_confirmation`. A recorded decision alone does not
+        authorize a retry or a restarted conversation.
+
+        For policy-only confirmation:
         - First call: creates actions but doesn't execute them, stops and waits
         - Second call: executes pending actions (implicit confirmation)
 
@@ -3021,25 +3065,15 @@ class LocalConversation(BaseConversation):
             ConversationRunError: If an error is raised during the run, such
                 as an LLM error.
         """
-        self._run_with_capture()
+        with self._run_context(hook_approvals) as admitted:
+            if admitted:
+                self._run()
 
     @observe(name="conversation.run")
     def _run_goal_attempt(self, goal_start: tuple[int, int]) -> None:
-        self._run_with_capture(goal_start)
-
-    def _run_with_capture(self, goal_start: tuple[int, int] | None = None) -> None:
-        with (
-            llm_call_context_scope(self._llm_call_context),
-            capture_run(self._trajectory, self._execution_status),
-        ):
-            try:
-                if goal_start is None:
-                    self._run()
-                else:
-                    self._run(goal_start)
-            finally:
-                if self._turn_signals:
-                    send_turn_finished(str(self._state.id))
+        with self._run_context(None) as admitted:
+            if admitted:
+                self._run(goal_start)
 
     def _execution_status(self) -> str:
         return self._state.execution_status.value
@@ -3269,7 +3303,7 @@ class LocalConversation(BaseConversation):
             self._apply_pending_pause()
 
     @observe(name="conversation.arun")
-    async def arun(self) -> None:
+    async def arun(self, *, hook_approvals: Collection[EventID] | None = None) -> None:
         """Async variant of :meth:`run`.
 
         Uses ``agent.astep()`` for non-blocking LLM I/O while keeping the
@@ -3287,15 +3321,9 @@ class LocalConversation(BaseConversation):
         observation is patched with a synthetic ``AgentErrorEvent`` so
         the LLM conversation history stays consistent.
         """
-        with (
-            llm_call_context_scope(self._llm_call_context),
-            capture_run(self._trajectory, self._execution_status),
-        ):
-            try:
+        with self._run_context(hook_approvals) as admitted:
+            if admitted:
                 await self._arun()
-            finally:
-                if self._turn_signals:
-                    send_turn_finished(str(self._state.id))
 
     async def _arun(self) -> None:
         """Implement :meth:`arun` inside the active LLM context scope."""
@@ -3901,8 +3929,15 @@ class LocalConversation(BaseConversation):
         ``UserRejectObservation`` with ``reason`` and leaves the conversation
         idle, without running it.
         """
-        self.decide_pending_actions(accept, reason)
-        if accept:
+        # Bind the response to the displayed batch before releasing the lock.
+        # The persisted decision is history, never a grant for a later run.
+        with self._state:
+            ids = self._pending_hook_ids() if accept else None
+            if not ids:
+                self.decide_pending_actions(accept, reason)
+        if ids:
+            self.run(hook_approvals=ids)
+        elif accept:
             self.run()
 
     def decide_pending_actions(
@@ -4033,11 +4068,16 @@ class LocalConversation(BaseConversation):
             if not pending:
                 logger.warning("No pending actions to reject")
             for action_event in pending:
+                rejection_reason = reason
+                if action_event.hook_confirmation_reason:
+                    rejection_reason += (
+                        f"\nPreToolUse: {action_event.hook_confirmation_reason}"
+                    )
                 rejection_event = UserRejectObservation(
                     action_id=action_event.id,
                     tool_name=action_event.tool_name,
                     tool_call_id=action_event.tool_call_id,
-                    rejection_reason=reason,
+                    rejection_reason=rejection_reason,
                 )
                 record_tool_result(
                     self,

@@ -84,7 +84,8 @@ class HookManager:
         async_hooks = [h for h in hooks if h.async_]
         if async_hooks:
             logger.warning(
-                "Async hooks in PreToolUse cannot block tool execution. "
+                "Async hooks in PreToolUse cannot block tool execution "
+                "or request confirmation. "
                 f"Found {len(async_hooks)} async hook(s) that will run in background."
             )
 

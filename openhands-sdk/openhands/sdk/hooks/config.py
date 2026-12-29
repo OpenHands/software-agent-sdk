@@ -9,7 +9,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
-from openhands.sdk.hooks.types import HookEventType
+from openhands.sdk.hooks.types import HookDecision, HookEventType
 from openhands.sdk.utils.path import get_user_persistence_dir
 
 
@@ -199,7 +199,21 @@ class HookConfig(BaseModel):
 
     pre_tool_use: list[HookMatcher] = Field(
         default_factory=list,
-        description="Hooks that run before tool execution",
+        description=(
+            "Synchronous command hooks can return a JSON decision of allow, "
+            "deny or ask. An ask requires an interactive caller to opt in "
+            "to confirmation or the hook blocks the action. "
+            "Async hooks cannot request confirmation."
+        ),
+        json_schema_extra={
+            "x-command-output": {
+                "type": "object",
+                "properties": {
+                    "decision": {"enum": [decision.value for decision in HookDecision]},
+                    "reason": {"type": "string"},
+                },
+            },
+        },
     )
     post_tool_use: list[HookMatcher] = Field(
         default_factory=list,

@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from openhands.sdk.conversation.visualizer import ConversationVisualizerBase
 from openhands.sdk.hooks.config import HookDefinition, HookType
-from openhands.sdk.hooks.types import HookDecision, HookEvent
+from openhands.sdk.hooks.types import HookDecision, HookEvent, HookEventType
 from openhands.sdk.llm import Message, TextContent, content_to_str
 from openhands.sdk.observability.laminar import observe
 from openhands.sdk.utils import sanitized_env
@@ -598,6 +598,12 @@ class HookExecutor:
                             decision_str = decision_value.lower()
                             if decision_str == "allow":
                                 hook_result.decision = HookDecision.ALLOW
+                            elif (
+                                decision_str == "ask"
+                                and event.event_type == HookEventType.PRE_TOOL_USE
+                                and hook_result.success
+                            ):
+                                hook_result.decision = HookDecision.ASK
                             elif decision_str == "deny":
                                 hook_result.decision = HookDecision.DENY
                                 hook_result.blocked = True

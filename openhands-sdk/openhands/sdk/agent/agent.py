@@ -938,6 +938,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # and execute them before sampling new actions.
         pending_actions = ConversationState.get_unmatched_actions(state.active_branch())
         if pending_actions:
+            if not state.can_resume_actions(pending_actions):
+                return
             logger.info(
                 "Confirmation mode: Executing %d pending action(s)",
                 len(pending_actions),
@@ -1111,6 +1113,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # Check for pending actions (implicit confirmation)
         pending_actions = ConversationState.get_unmatched_actions(state.active_branch())
         if pending_actions:
+            if not state.can_resume_actions(pending_actions):
+                return
             logger.info(
                 "Confirmation mode: Executing %d pending action(s)",
                 len(pending_actions),
@@ -1313,7 +1317,11 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         ):
             return [], None
 
-        if not action_events:
+        # No approval can override a hook rejection. Let the batch emit those
+        # rejections immediately even if the normal policy is AlwaysConfirm.
+        if not action_events or all(
+            action.id in state.blocked_actions for action in action_events
+        ):
             return [], None
 
         if state.security_analyzer is None:

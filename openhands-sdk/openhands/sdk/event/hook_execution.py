@@ -46,6 +46,7 @@ class HookExecutionEvent(Event):
     )
 
     # Execution result
+    decision: Literal["allow", "deny", "ask"] | None = None
     success: bool = Field(..., description="Whether the hook executed successfully")
     blocked: bool = Field(
         default=False,
@@ -56,9 +57,7 @@ class HookExecutionEvent(Event):
     # Output
     stdout: str = Field(default="", description="Standard output from the hook")
     stderr: str = Field(default="", description="Standard error from the hook")
-    reason: str | None = Field(
-        default=None, description="Reason provided by hook (for blocking)"
-    )
+    reason: str | None = Field(default=None, description="Reason for the hook decision")
     additional_context: str | None = Field(
         default=None,
         description="Additional context injected by hook (e.g., for UserPromptSubmit)",
@@ -95,6 +94,11 @@ class HookExecutionEvent(Event):
         if self.blocked:
             content.append("Status: ", style="bold")
             content.append("BLOCKED", style="bold red")
+            if self.reason:
+                content.append(f" - {self.reason}")
+        elif self.decision == "ask":
+            content.append("Status: ", style="bold")
+            content.append("CONFIRMATION REQUESTED", style="bold yellow")
             if self.reason:
                 content.append(f" - {self.reason}")
         elif self.success:

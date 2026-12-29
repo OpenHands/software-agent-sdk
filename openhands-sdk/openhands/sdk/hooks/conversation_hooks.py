@@ -15,7 +15,7 @@ from openhands.sdk.event import (
 from openhands.sdk.hooks.config import HookConfig
 from openhands.sdk.hooks.executor import HookResult
 from openhands.sdk.hooks.manager import HookManager
-from openhands.sdk.hooks.types import HookEventType
+from openhands.sdk.hooks.types import HookDecision, HookEventType
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.logger import get_logger
 
@@ -93,6 +93,7 @@ class HookEventProcessor:
             hook_event_type=hook_event_type.value,
             hook_command=hook_command,
             tool_name=tool_name,
+            decision=result.decision.value if result.decision is not None else None,
             success=result.success,
             blocked=result.blocked,
             exit_code=result.exit_code,
@@ -114,7 +115,7 @@ class HookEventProcessor:
 
         # Run PreToolUse hooks for action events
         if isinstance(event, ActionEvent) and event.action is not None:
-            self._handle_pre_tool_use(event)
+            callback_event = self._handle_pre_tool_use(event)
 
         # Run PostToolUse hooks for observation events
         if isinstance(event, ObservationEvent):
@@ -128,10 +129,10 @@ class HookEventProcessor:
         if self.original_callback:
             self.original_callback(callback_event)
 
-    def _handle_pre_tool_use(self, event: ActionEvent) -> None:
+    def _handle_pre_tool_use(self, event: ActionEvent) -> ActionEvent:
         """Handle PreToolUse hooks. Blocked actions are marked in conversation state."""
         if not self.hook_manager.has_hooks(HookEventType.PRE_TOOL_USE):
-            return
+            return event
 
         tool_name = event.tool_name
         tool_input: dict[str, Any] = {}
@@ -179,6 +180,20 @@ class HookEventProcessor:
                     "Call processor.set_conversation_state(conversation.state) "
                     "after creating the Conversation."
                 )
+            return event
+
+        asks = [result for result in results if result.decision == HookDecision.ASK]
+        if not asks or self._conversation_state is None:
+            return event
+        reasons = "\n".join(result.reason for result in asks if result.reason)
+        reason = _truncate_hook_log(reasons) or "PreToolUse hook requested confirmation"
+        if self._conversation_state.hook_approvals is None:
+            self._conversation_state.block_action(event.id, reason)
+        else:
+            self._conversation_state.request_hook_confirmation(event.id)
+        # Hook log entries are not ancestors of the action in the event tree.
+        # A fork can retain even a blocked action without its later rejection.
+        return event.model_copy(update={"hook_confirmation_reason": reason})
 
     def _handle_post_tool_use(self, event: ObservationEvent) -> None:
         """Handle PostToolUse hooks after an action completes."""
