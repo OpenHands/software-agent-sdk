@@ -391,8 +391,17 @@ class MCPServer(_MCPBaseModel):
     cwd: str | None = None
     description: str | None = None
     icon: str | None = None
-    timeout: float | None = None
-    sse_read_timeout: float | None = None
+    timeout: float | None = Field(
+        default=None,
+        description=(
+            "Per-request timeout in milliseconds, as in FastMCP and .mcp.json: "
+            "60000 is one minute. 0 disables it."
+        ),
+    )
+    sse_read_timeout: float | None = Field(
+        default=None,
+        description="SSE read timeout in seconds, as in FastMCP.",
+    )
     keep_alive: bool | None = None
     headers: Annotated[dict[str, SecretStr] | None, _MCP_SECRET_MAP] = None
     auth: MCPAuthCredential | None = None

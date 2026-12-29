@@ -32,6 +32,9 @@ from openhands.sdk.mcp.tool import MCPToolDefinition
 
 
 logger = get_logger(__name__)
+
+# A per-request timeout below one second is almost always seconds passed by mistake.
+_SUSPICIOUS_TIMEOUT_MS = 1000
 LOGGING_LEVEL_MAP = logging.getLevelNamesMapping()
 
 MCPOAuthFactory = Callable[
@@ -190,6 +193,16 @@ def _prepare_mcp_config(
                 exc,
             )
             continue
+        timeout = server.get("timeout")
+        if timeout is not None and 0 < timeout < _SUSPICIOUS_TIMEOUT_MS:
+            logger.warning(
+                "MCP server %s has a timeout of %g ms, so slower requests will "
+                "fail. MCPServer.timeout is in milliseconds; for %g seconds use %g.",
+                server_name,
+                timeout,
+                timeout,
+                timeout * 1000,
+            )
         valid[server_name] = server
     if servers and not valid:
         raise ValueError(f"No valid MCP servers among: {', '.join(sorted(servers))}")

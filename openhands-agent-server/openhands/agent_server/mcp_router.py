@@ -128,8 +128,17 @@ class _RemoteMCPServerSpec(BaseModel):
     url: str = Field(..., min_length=1)
     headers: dict[str, str] = Field(default_factory=dict)
     auth: MCPAuthCredential | None = None
-    timeout: float | None = None
-    sse_read_timeout: float | None = None
+    timeout: float | None = Field(
+        default=None,
+        description=(
+            "Per-request timeout in milliseconds, as in FastMCP and .mcp.json: "
+            "60000 is one minute. 0 disables it."
+        ),
+    )
+    sse_read_timeout: float | None = Field(
+        default=None,
+        description="SSE read timeout in seconds, as in FastMCP.",
+    )
     keep_alive: bool | None = None
 
     @model_validator(mode="after")
