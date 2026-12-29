@@ -280,11 +280,17 @@ async def start_docker_conversation(
         )
         if existing and identity.subscription_enabled:
             await _ensure_subscription_broker(registry)
-        updates: dict[str, Any] = {}
-        if not existing and (
+        scope_changed = not existing and (
             identity.subscription_enabled != bool(subscription_models)
             or tuple(identity.subscription_models) != subscription_models
+        )
+        if scope_changed and (
+            registry.get(conversation_id) is not None
+            or registry.is_starting(conversation_id)
         ):
+            await registry.stop(conversation_id)
+        updates: dict[str, Any] = {}
+        if scope_changed:
             updates["subscription_enabled"] = bool(subscription_models)
             updates["subscription_models"] = list(subscription_models)
         if worktree:

@@ -1225,3 +1225,98 @@ async def test_parallel_stop_during_build_does_not_hand_container_to_client(
     await stop_task
     assert registry.get(conversation_id) is None
     assert stopped == ["built-container"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_stop_failure_restores_container_in_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openhands.agent_server.docker_runtime.registry import ConversationContainer
+
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    registry = DockerConversationRegistry(config, stores)
+    conversation_id = uuid4()
+    registry.provisioning.create(conversation_id)
+    entered = threading.Event()
+    release = threading.Event()
+    built = ConversationContainer("http://built", "key", "built-container")
+
+    def build(_cid: UUID) -> ConversationContainer:
+        entered.set()
+        assert release.wait(5)
+        return built
+
+    def failed_stop(self) -> None:
+        raise RuntimeError("docker stop failed")
+
+    monkeypatch.setattr(ConversationContainer, "stop", failed_stop)
+    monkeypatch.setattr(registry, "_build_container", build)
+    get_task = asyncio.create_task(registry.get_or_create(conversation_id))
+    assert await asyncio.to_thread(entered.wait, 5)
+    stop_task = asyncio.create_task(registry.stop(conversation_id))
+    await asyncio.sleep(0.05)
+    release.set()
+    with pytest.raises(RuntimeError, match="docker stop failed"):
+        await stop_task
+    await asyncio.gather(get_task, return_exceptions=True)
+    assert registry.get(conversation_id) is built
+    assert conversation_id not in registry._starts
+
+
+@pytest.mark.asyncio
+async def test_unaccepted_subscription_container_is_replaced_when_retry_changes_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openhands.agent_server.docker_runtime.registry import ConversationContainer
+
+    config = _docker_env_setup(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    registry = DockerConversationRegistry(config, stores)
+    registry.subscription_broker.ensure_started()
+    conversation_id = uuid4()
+    identity = registry.provisioning.create(conversation_id).model_copy(
+        update={"subscription_enabled": True, "subscription_models": [MODEL]}
+    )
+    registry.provisioning.save(identity)
+    old = ConversationContainer("http://old", "old-key", "old-container")
+    old_env = registry.subscription_broker.container_env(
+        conversation_id, models=frozenset({MODEL})
+    )
+    old_token = old_env[SUBSCRIPTION_BROKER_TOKEN_ENV]
+    registry._containers[conversation_id] = old
+    stopped: list[str] = []
+    monkeypatch.setattr(
+        ConversationContainer, "stop", lambda self: stopped.append(self.container_id)
+    )
+
+    async def stop_before_build(_cid: UUID) -> ConversationContainer:
+        raise RuntimeError("stop-here")
+
+    monkeypatch.setattr(registry, "get_or_create", stop_before_build)
+    body = {
+        "conversation_id": str(conversation_id),
+        "conversation_runtime": "docker",
+        "workspace": {"kind": "LocalWorkspace", "working_dir": "/workspace"},
+        "agent_settings": OpenHandsAgentSettings(
+            llm=LLM(model="gpt-4o", api_key="api-key")
+        ).model_dump(mode="json", context={"expose_secrets": True}),
+    }
+    try:
+        with pytest.raises(Exception) as exc_info:
+            await start_docker_conversation(body, registry)
+        assert exc_info.value.__class__.__name__ == "UpstreamFailed"
+        assert stopped == ["old-container"]
+        stored = registry.provisioning.load(conversation_id)
+        assert stored.subscription_enabled is False
+        assert stored.subscription_models == []
+        assert (
+            registry.subscription_broker.authorize(old_token, conversation_id) is None
+        )
+        assert (
+            not registry.conversation_dir(conversation_id)
+            .joinpath("meta.json")
+            .exists()
+        )
+    finally:
+        registry.subscription_broker.stop()

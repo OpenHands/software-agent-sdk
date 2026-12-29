@@ -438,7 +438,11 @@ class DockerConversationRegistry(ConversationRegistry):
                 task = asyncio.create_task(self._build_and_adopt(conversation_id))
                 self._starts[conversation_id] = task
 
-        return await asyncio.shield(task)
+        container = await asyncio.shield(task)
+        async with self._lock:
+            if self._containers.get(conversation_id) is container:
+                return container
+        raise RuntimeError("Conversation container start was cancelled")
 
     async def _build_and_adopt(self, conversation_id: UUID) -> ConversationContainer:
         current_task = asyncio.current_task()
@@ -459,9 +463,9 @@ class DockerConversationRegistry(ConversationRegistry):
                     self._starts.pop(conversation_id, None)
                 return existing
             if self._starts.get(conversation_id) is not current_task:
-                await asyncio.to_thread(container.stop)
-                self.subscription_broker.revoke(conversation_id)
-                raise RuntimeError("Conversation container start was cancelled")
+                # The concurrent _stop owns stopping this container and restoring
+                # it to the registry if the stop fails.
+                return container
             self._starts.pop(conversation_id, None)
             self._containers[conversation_id] = container
             self._last_access[conversation_id] = time.monotonic()
