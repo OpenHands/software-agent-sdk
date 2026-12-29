@@ -1008,3 +1008,22 @@ def test_str_replace_preserves_crlf_line_endings(tmp_path):
     FileEditor()(command="str_replace", path=str(path), old_str="two", new_str="TWO")
 
     assert path.read_bytes() == b"one\r\nTWO\r\nthree\r\n"
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="text-mode writes emit CRLF natively on Windows"
+)
+@pytest.mark.parametrize("command", ["str_replace", "insert"])
+def test_edit_preserves_crlf_line_endings_in_utf16_file(tmp_path, command):
+    path = tmp_path / "crlf16.txt"
+    path.write_bytes("one\r\ntwo\r\nthree\r\n".encode("utf-16"))
+
+    editor = FileEditor()
+    if command == "str_replace":
+        editor(command="str_replace", path=str(path), old_str="two", new_str="TWO")
+        expected = "one\r\nTWO\r\nthree\r\n"
+    else:
+        editor(command="insert", path=str(path), insert_line=1, new_str="new")
+        expected = "one\r\nnew\r\ntwo\r\nthree\r\n"
+
+    assert path.read_bytes() == expected.encode("utf-16")
