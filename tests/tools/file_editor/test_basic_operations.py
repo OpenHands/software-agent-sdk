@@ -1008,3 +1008,23 @@ def test_str_replace_preserves_crlf_line_endings(tmp_path):
     FileEditor()(command="str_replace", path=str(path), old_str="two", new_str="TWO")
 
     assert path.read_bytes() == b"one\r\nTWO\r\nthree\r\n"
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="text-mode writes emit CRLF natively on Windows"
+)
+def test_undo_edit_restores_crlf_after_single_line_replacement(tmp_path):
+    path = tmp_path / "crlf.txt"
+    original = b"a = 1\r\nb = 2\r\n"
+    path.write_bytes(original)
+    editor = FileEditor()
+
+    editor(
+        command="str_replace",
+        path=str(path),
+        old_str="a = 1\nb = 2\n",
+        new_str="single_line",
+    )
+    editor(command="undo_edit", path=str(path))
+
+    assert path.read_bytes() == original
