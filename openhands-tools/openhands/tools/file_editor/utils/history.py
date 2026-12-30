@@ -41,7 +41,9 @@ class FileHistoryManager:
     def _get_history_key(self, file_path: Path, counter: int) -> str:
         return f"{file_path}.{counter}"
 
-    def add_history(self, file_path: Path, content: str):
+    def add_history(
+        self, file_path: Path, content: str, preserve_crlf: bool | None = None
+    ):
         """Add a new history entry for a file."""
         metadata_key = self._get_metadata_key(file_path)
         metadata = self.cache.get(metadata_key, {"entries": [], "counter": 0})
@@ -50,6 +52,8 @@ class FileHistoryManager:
         # Add new entry
         history_key = self._get_history_key(file_path, counter)
         self.cache.set(history_key, content)
+        if preserve_crlf is not None:
+            self.cache.set(f"{history_key}.preserve_crlf", preserve_crlf)
 
         metadata["entries"].append(counter)
         metadata["counter"] += 1
@@ -59,34 +63,42 @@ class FileHistoryManager:
             old_counter = metadata["entries"].pop(0)
             old_history_key = self._get_history_key(file_path, old_counter)
             self.cache.delete(old_history_key)
+            self.cache.delete(f"{old_history_key}.preserve_crlf")
 
         self.cache.set(metadata_key, metadata)
 
     def pop_last_history(self, file_path: Path) -> str | None:
         """Pop and return the most recent history entry for a file."""
+        content, _ = self.pop_last_history_entry(file_path)
+        return content
+
+    def pop_last_history_entry(self, file_path: Path) -> tuple[str | None, bool | None]:
+        """Pop the most recent content and its line-ending style."""
         metadata_key = self._get_metadata_key(file_path)
         metadata = self.cache.get(metadata_key, {"entries": [], "counter": 0})
         entries = metadata["entries"]
 
         if not entries:
-            return None
+            return None, None
 
         # Pop and remove the last entry
         last_counter = entries.pop()
         history_key = self._get_history_key(file_path, last_counter)
         content = self.cache.get(history_key)
+        preserve_crlf = self.cache.get(f"{history_key}.preserve_crlf")
 
         if content is None:
             self.logger.warning(f"History entry not found for {file_path}")
         else:
             # Remove the entry from the cache
             self.cache.delete(history_key)
+            self.cache.delete(f"{history_key}.preserve_crlf")
 
         # Update metadata
         metadata["entries"] = entries
         self.cache.set(metadata_key, metadata)
 
-        return content
+        return content, preserve_crlf
 
     def get_metadata(self, file_path: Path):
         """Get metadata for a file (for testing purposes)."""
@@ -103,6 +115,7 @@ class FileHistoryManager:
         for counter in metadata["entries"]:
             history_key = self._get_history_key(file_path, counter)
             self.cache.delete(history_key)
+            self.cache.delete(f"{history_key}.preserve_crlf")
 
         # Clear metadata
         self.cache.set(metadata_key, {"entries": [], "counter": 0})

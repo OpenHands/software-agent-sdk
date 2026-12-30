@@ -218,6 +218,7 @@ class FileEditor:
         # Read the entire file first to handle both single-line and multi-line
         # replacements
         file_content = self.read_file(path)
+        preserve_crlf = _uses_crlf(path)
 
         # Find every occurrence, including overlapping ones ("aa" occurs twice
         # in "aaa"), so an ambiguous old_str is refused instead of silently
@@ -271,7 +272,7 @@ class FileEditor:
         self.write_file(path, new_file_content)
 
         # Save the content to history
-        self._history_manager.add_history(path, file_content)
+        self._history_manager.add_history(path, file_content, preserve_crlf)
 
         # Create a snippet of the edited section
         start_line = max(0, replacement_line - SNIPPET_CONTEXT_WINDOW)
@@ -479,7 +480,13 @@ class FileEditor:
         return [self._format_directory_entry(path, entry) for entry in visible_entries]
 
     @with_encoding
-    def write_file(self, path: Path, file_text: str, encoding: str = "utf-8") -> None:
+    def write_file(
+        self,
+        path: Path,
+        file_text: str,
+        encoding: str = "utf-8",
+        preserve_crlf: bool | None = None,
+    ) -> None:
         """
         Write the content of a file to a given path; raise a ToolError if an
         error occurs.
@@ -492,11 +499,17 @@ class FileEditor:
         """
         self.validate_file(path)
         try:
-            self._atomic_write(path, file_text, encoding)
+            self._atomic_write(path, file_text, encoding, preserve_crlf)
         except Exception as e:
             raise ToolError(f"Ran into {e} while trying to write to {path}") from None
 
-    def _atomic_write(self, path: Path, file_text: str, encoding: str) -> None:
+    def _atomic_write(
+        self,
+        path: Path,
+        file_text: str,
+        encoding: str,
+        preserve_crlf: bool | None = None,
+    ) -> None:
         """Write file_text to path atomically, never leaving a truncated file.
 
         The content is written to a temporary file in the same directory which is
@@ -520,7 +533,12 @@ class FileEditor:
             encoding = default
 
         # file_text uses "\n", as read_file returns it; keep a CRLF file CRLF.
-        newline = "\r\n" if path.exists() and _uses_crlf(path) else None
+        uses_crlf = (
+            path.exists() and _uses_crlf(path)
+            if preserve_crlf is None
+            else preserve_crlf
+        )
+        newline = "\r\n" if uses_crlf else None
         with self._temp_file(path, file_text, encoding, newline) as tmp_path:
             # Preserve the original file's permission bits when it already exists.
             if path.exists():
@@ -577,6 +595,7 @@ class FileEditor:
         """
         # Validate file and count lines
         self.validate_file(path)
+        preserve_crlf = _uses_crlf(path)
         num_lines = self._count_lines(path)
 
         if insert_line < 0 or insert_line > num_lines:
@@ -629,7 +648,7 @@ class FileEditor:
 
         # Save history - we already have the lines in memory
         file_text = "".join(history_lines)
-        self._history_manager.add_history(path, file_text)
+        self._history_manager.add_history(path, file_text, preserve_crlf)
 
         # Read new content for result
         new_file_text = self.read_file(path)
@@ -712,11 +731,11 @@ class FileEditor:
         Implement the undo_edit command.
         """
         current_text = self.read_file(path)
-        old_text = self._history_manager.pop_last_history(path)
+        old_text, preserve_crlf = self._history_manager.pop_last_history_entry(path)
         if old_text is None:
             raise ToolError(f"No edit history found for {path}.")
 
-        self.write_file(path, old_text)
+        self.write_file(path, old_text, preserve_crlf=preserve_crlf)
 
         return FileEditorObservation.from_text(
             text=(
