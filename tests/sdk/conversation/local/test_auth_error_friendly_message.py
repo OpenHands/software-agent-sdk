@@ -32,9 +32,20 @@ _RAW_LITELLM_ERROR = (
 )
 _FRIENDLY_SUBSTRING = "invalid or has expired"
 
+_MISSING_HEADER_ERROR = (
+    "AuthenticationError: Missing Authentication header. "
+    "Please provide your API credentials."
+)
 
-def _make_auth_failing_conversation(tmpdir: str) -> LocalConversation:
-    llm = TestLLM.from_messages([LLMAuthenticationError(_RAW_LITELLM_ERROR)])
+_SECRET_ERROR = (
+    "AuthenticationError: invalid x-api-key sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+)
+
+
+def _make_auth_failing_conversation(
+    tmpdir: str, error_message: str = _RAW_LITELLM_ERROR
+) -> LocalConversation:
+    llm = TestLLM.from_messages([LLMAuthenticationError(error_message)])
     agent = Agent(llm=llm, tools=[])
     conv = Conversation(agent=agent, persistence_dir=tmpdir, workspace=tmpdir)
     assert isinstance(conv, LocalConversation)
@@ -77,9 +88,70 @@ def test_auth_error_run_emits_friendly_detail():
         assert _FRIENDLY_SUBSTRING in auth_error_event.detail, (
             f"Expected friendly message in detail, got: {auth_error_event.detail!r}"
         )
+
         assert _RAW_LITELLM_ERROR not in auth_error_event.detail, (
             "Raw litellm error string must not appear in the UI-facing detail"
         )
+
+
+def test_missing_auth_header_run_preserves_provider_message():
+    """Missing header must not be described as an invalid or expired key."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        conv = _make_auth_failing_conversation(tmpdir, _MISSING_HEADER_ERROR)
+        with pytest.raises(ConversationRunError):
+            conv.run()
+
+        error_events = [
+            e for e in conv.state.events if isinstance(e, ConversationErrorEvent)
+        ]
+        auth_error_event = next(
+            (e for e in error_events if e.code == "LLMAuthenticationError"),
+            None,
+        )
+
+        assert auth_error_event is not None
+        assert "Missing Authentication header" in auth_error_event.detail
+        assert _FRIENDLY_SUBSTRING not in auth_error_event.detail
+
+
+def test_missing_auth_header_arun_preserves_provider_message():
+    """Async path must preserve the missing-header explanation."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        conv = _make_auth_failing_conversation(tmpdir, _MISSING_HEADER_ERROR)
+        with pytest.raises(ConversationRunError):
+            asyncio.run(conv.arun())
+
+        error_events = [
+            e for e in conv.state.events if isinstance(e, ConversationErrorEvent)
+        ]
+        auth_error_event = next(
+            (e for e in error_events if e.code == "LLMAuthenticationError"),
+            None,
+        )
+
+        assert auth_error_event is not None
+        assert "Missing Authentication header" in auth_error_event.detail
+        assert _FRIENDLY_SUBSTRING not in auth_error_event.detail
+
+
+def test_auth_error_run_redacts_api_key():
+    """API keys must never appear in UI-facing error details."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        conv = _make_auth_failing_conversation(tmpdir, _SECRET_ERROR)
+        with pytest.raises(ConversationRunError):
+            conv.run()
+
+        error_events = [
+            e for e in conv.state.events if isinstance(e, ConversationErrorEvent)
+        ]
+        auth_error_event = next(
+            (e for e in error_events if e.code == "LLMAuthenticationError"),
+            None,
+        )
+
+        assert auth_error_event is not None
+        assert "sk-proj-abcdefghijklmnopqrstuvwxyz123456" not in auth_error_event.detail
+        assert "invalid x-api-key" in auth_error_event.detail
 
 
 # ---------------------------------------------------------------------------
