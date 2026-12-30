@@ -58,6 +58,13 @@ def _uses_crlf(path: Path) -> bool:
         return f.readline().endswith(b"\r\n")
 
 
+def _get_umask() -> int:
+    """Return the process umask without permanently changing it."""
+    current = os.umask(0)
+    os.umask(current)
+    return current
+
+
 def _occurrence_starts(text: str, needle: str) -> list[int]:
     """Every start offset where ``needle`` occurs in ``text``, overlaps included.
 
@@ -522,9 +529,13 @@ class FileEditor:
         # file_text uses "\n", as read_file returns it; keep a CRLF file CRLF.
         newline = "\r\n" if path.exists() and _uses_crlf(path) else None
         with self._temp_file(path, file_text, encoding, newline) as tmp_path:
-            # Preserve the original file's permission bits when it already exists.
+            # Preserve the original file's permission bits when it already exists;
+            # a new file should follow the process umask like open() would, instead
+            # of keeping the 0600 mode of the temporary file.
             if path.exists():
                 os.chmod(tmp_path, os.stat(path).st_mode & 0o7777)
+            else:
+                os.chmod(tmp_path, 0o666 & ~_get_umask())
             Path.replace(tmp_path, path)
 
     @contextmanager
