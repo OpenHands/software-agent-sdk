@@ -1,5 +1,6 @@
 """Conversation router for OpenHands SDK."""
 
+import asyncio
 import json
 from typing import Annotated
 from uuid import UUID
@@ -68,6 +69,11 @@ from openhands.agent_server.models import (
 from openhands.agent_server.persistence import run_store
 from openhands.sdk import LLM
 from openhands.sdk.conversation.state import ConversationExecutionStatus
+from openhands.sdk.conversation.task_board import (
+    BoardChange,
+    BoardChangeResult,
+    TaskBoard,
+)
 from openhands.sdk.conversation.types import (
     PROJECT_TAG_KEY,
     ConversationObservabilityMetadata,
@@ -1109,6 +1115,40 @@ async def fork_conversation(
     if not include_skills:
         info = trim_conversation_response_skills(info)
     return info
+
+
+@conversation_router.get(
+    "/{conversation_id}/task-board",
+    responses=error_responses({NotFound: "Conversation or board not found"}),
+)
+async def get_task_board(
+    conversation_id: UUID,
+    root_id: UUID | None = None,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> TaskBoard:
+    """Read the member's shared board without loading an agent or opening a socket."""
+    async with conversation_service.task_board(conversation_id, root_id) as board:
+        return await asyncio.to_thread(board.read)
+
+
+@conversation_router.post(
+    "/{conversation_id}/task-board",
+    responses=error_responses(
+        {
+            NotFound: "Conversation, board or task not found",
+            Invalid: "Invalid task dependencies",
+        }
+    ),
+)
+async def change_task_board(
+    conversation_id: UUID,
+    root_id: UUID,
+    change: BoardChange,
+    conversation_service: ConversationService = Depends(get_conversation_service),
+) -> BoardChangeResult:
+    """Apply a change. Losing claims return applied=false and the winning task."""
+    async with conversation_service.task_board(conversation_id, root_id) as board:
+        return await asyncio.to_thread(board.apply, conversation_id, change)
 
 
 @conversation_router.post(

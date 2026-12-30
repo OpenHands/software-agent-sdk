@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -73,6 +73,7 @@ from openhands.agent_server.persistence import (
     ServerStores,
     run_store,
 )
+from openhands.agent_server.persistence.task_board import TaskBoardStore
 from openhands.agent_server.project_service import ProjectService
 from openhands.agent_server.project_wake import project_sender_line
 from openhands.agent_server.pub_sub import Subscriber
@@ -116,6 +117,7 @@ from openhands.sdk.credential import (
     CredentialBindingError,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import NotFound
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
@@ -802,6 +804,35 @@ class ConversationService:
         """
         state = self._load_persisted_state_sync(conversation_id)
         return state.agent if state is not None else None
+
+    def _board_root(self, member: UUID) -> UUID:
+        """Resolve membership from the cold catalog. Fail closed on broken chains."""
+        seen: set[UUID] = set()
+        while member not in seen:
+            seen.add(member)
+            record = self._conversation_records.get(member)
+            if record is None:
+                break
+            parent = record.stored.parent_conversation_id
+            if parent is None:
+                return member
+            member = parent
+        raise NotFound("Task board not found")
+
+    @asynccontextmanager
+    async def task_board(
+        self, member: UUID, root_id: UUID | None = None
+    ) -> AsyncIterator[TaskBoardStore]:
+        """The requested root is an assertion, never a storage selector."""
+        self.ensure_active()
+        root = self._board_root(member)
+        if root_id is not None and root != root_id:
+            raise NotFound("Task board not found")
+        async with self._conversation_lifecycle(root):
+            # Deletion or unload may have completed while waiting for the root.
+            if self._board_root(member) != root:
+                raise NotFound("Task board not found")
+            yield TaskBoardStore(self.conversations_dir, root)
 
     def _children_index(self) -> dict[UUID, list[UUID]]:
         """Reverse map parent_id -> child ids; rebuilt per call because the
