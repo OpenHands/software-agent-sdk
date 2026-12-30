@@ -90,6 +90,7 @@ def select_responses_options(
         openrouter=is_openrouter(llm),
         gateway_provider=gateway_provider,
         codex_subscription=llm.is_subscription,
+        session_headers=getattr(llm, "session_headers", []),
     )
 
     return out

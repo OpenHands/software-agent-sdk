@@ -110,6 +110,7 @@ def select_chat_options(
         supports_prompt_cache_key=model_features.supports_prompt_cache_key,
         openrouter=is_openrouter(llm),
         gateway_provider=gateway_provider,
+        session_headers=getattr(llm, "session_headers", []),
     )
 
     return out
