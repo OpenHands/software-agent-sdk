@@ -666,6 +666,51 @@ ws.send(JSON.stringify({
 }));
 ```
 
+## Shared tasks across a conversation tree
+
+Use the task board when a lead and its child conversations divide work. The
+server derives the root from parent links. No browser, active model, or socket
+is required. Each conversation still has its own local task tracker.
+
+Read `GET /api/conversations/{member_id}/task-board` to discover `root_id` and
+`tasks`. To apply a change, send one of the following JSON bodies to
+`POST /api/conversations/{member_id}/task-board?root_id={root_id}`. Supply the
+latest version of **that task** for every operation after creation.
+
+```json
+{"op":"create","id":"parser","title":"Parse events"}
+```
+
+```json
+{"op":"claim","id":"parser","version":1,"role":"backend"}
+```
+
+```json
+{"op":"complete","id":"parser","version":2,"commit":"8b73d42"}
+```
+
+Check `applied` before starting work. When two workers claim version 1, only
+one receives `applied: true`. The other sees the current task, its owner and a
+conflict reason. After a timeout, read again before deciding whether to retry.
+
+- A new task starts in `todo`. Optional `depends_on` IDs must already exist
+  and be complete before claim. `parallel_group` is a label for display.
+- A claim records the calling conversation ID and its role. The owner can
+  `block` work with `"blocked":{"reason":"needs fixtures","by":"qa"}`,
+  `resume` blocked work, or `complete` work in progress. The commit is a
+  reference supplied by the caller. The server does not execute Git.
+- The owner or the lead can `release` unfinished work back to `todo`.
+  Completed work is final. Deleting the root removes the board with its
+  conversation directory. Orphaned members cannot access it.
+
+Opt in on the agent server with `Tool(name="task_board")`. The tool binds
+the member ID to the conversation. Read with `{}`, then pass `root_id` and
+one of the operations above in `change`. Trusted REST clients select the
+member via the path under the existing server credentials. A root ID is
+only a scope check. The TypeScript `ConversationClient` exposes the same
+operations via `getTaskBoard(memberId)` and
+`changeTaskBoard(memberId, rootId, change)`.
+
 ## Directory Structure
 
 The server creates and manages the following directory structure:

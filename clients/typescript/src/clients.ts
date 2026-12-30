@@ -12,6 +12,13 @@ export { ServerClient } from './client/server-client';
 export { BashClient } from './client/bash-client';
 export { CanvasExtensionsClient } from './client/canvas-extensions-client';
 export { ConversationClient } from './client/conversation-client';
+export type {
+  BoardChange,
+  BoardChangeResult,
+  BoardTask,
+  TaskBlocker,
+  TaskBoard,
+} from './models/task-board';
 export { FileClient } from './client/file-client';
 export { HooksClient } from './client/hooks-client';
 export { GitClient } from './client/git-client';

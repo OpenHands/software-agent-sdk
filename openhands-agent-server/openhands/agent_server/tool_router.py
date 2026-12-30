@@ -21,6 +21,7 @@ import openhands.tools.conversation_mentions  # noqa: E402, F401
 import openhands.tools.message_edit  # noqa: E402, F401
 import openhands.tools.project  # noqa: E402, F401
 import openhands.tools.reaction  # noqa: E402, F401
+import openhands.tools.task_board  # noqa: E402, F401
 from openhands.agent_server.config import Config
 from openhands.agent_server.dependencies import get_config
 from openhands.agent_server.launch import (

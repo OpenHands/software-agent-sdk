@@ -35,6 +35,7 @@ import type {
   UpdateConversationRequest,
   UpdateSecretsRequest,
 } from '../models/conversation';
+import type { TaskBoard, BoardChange, BoardChangeResult } from '../models/task-board';
 import type { ConfirmationPolicyBase } from '../types/base';
 import {
   applyConversationTagPatch,
@@ -206,6 +207,34 @@ export class ConversationClient {
     const response = await this.client.get<TConversation>(
       `/api/conversations/${conversationId}`,
       callOptions
+    );
+    return response.data;
+  }
+
+  /** List this conversation tree's tasks, optionally checking the expected root. */
+  async getTaskBoard(
+    conversationId: string,
+    rootId?: string,
+    callOptions?: CallOptions
+  ): Promise<TaskBoard> {
+    const response = await this.client.get<TaskBoard>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/task-board`,
+      { ...callOptions, params: rootId === undefined ? {} : { root_id: rootId } }
+    );
+    return response.data;
+  }
+
+  /** Check applied before working on a task. Losing claims return the current task. */
+  async changeTaskBoard(
+    conversationId: string,
+    rootId: string,
+    change: BoardChange,
+    callOptions?: CallOptions
+  ): Promise<BoardChangeResult> {
+    const response = await this.client.post<BoardChangeResult>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/task-board`,
+      change,
+      { ...callOptions, params: { root_id: rootId } }
     );
     return response.data;
   }
