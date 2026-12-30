@@ -33,6 +33,7 @@ Routes: none
 - `F33.workspace-runtime-scope`: a `RemoteWorkspace(runtime_conversation_id=...)` routes through `/api/conversations/{id}/...`: commands default to the conversation's workspace and land in its own bash history, paths outside that workspace are refused with 422, and an unknown conversation gives 404.
 - `F33.workspace-runtime-lifecycle`: synchronous and asynchronous `get_runtime_session_key()` obtain a distinct worker key that authenticates a real child command; `release_runtime()` removes its container while conversation history stays readable, and reprovision permits the second SDK variant to repeat the lifecycle.
 - `F33.conversation-create`: `Conversation(agent, workspace=RemoteWorkspace)` returns a `RemoteConversation` that creates the server conversation with the agent, working directory, tags and `max_iteration_per_run`; `send_message` stores the message without running and the agent's key is not echoed back.
+- `F33.send-message-id`: `send_message(text, message_id=<UUID>)` saves the message under that id; sending it again with the same id (other text) saves nothing, on the server and in `state.events`, while a send without `message_id` always saves a new message.
 - `F33.conversation-create-request`: `RemoteConversation.create(workspace, StartConversationRequest(...))` creates the conversation with the requested id from server-built `agent_settings`, tags and iteration limit, and runs its `initial_message`; repeating the same request returns the same conversation and adds no conversation or message.
 - `F33.conversation-create-profile`: `RemoteConversation.create(workspace, StartConversationRequest(agent_profile_id=...))` builds the agent from a saved agent profile (its LLM profile, tool selection and system message suffix), records the launched profile and runs the `initial_message` to `finished`; `get_secrets(agent_profile_id=...)` returns only the profile's `secret_refs`.
 - `F33.conversation-run`: `send_message` plus a blocking `run()` returns once the agent finished; the server reports `finished` and the file the agent wrote exists.
@@ -55,6 +56,7 @@ Routes: none
 - `F33.conversation-plugins-tag`: `Conversation(plugins=[PluginSource(...)])` with inline URL credentials stores the `plugins` tag with the credentials masked, and the token reaches no server state.
 - `F33.conversation-confirmation`: `set_confirmation_policy(AlwaysConfirm())` makes `run()` return at `waiting_for_confirmation`; `reject_pending_actions()` records a `UserRejectObservation` and a `rejected` `ConfirmationDecisionEvent` naming the action, never runs the action and leaves the conversation `idle`.
 - `F33.conversation-confirm-decisions`: through `RemoteConversation`, `respond_to_confirmation(True)` records one `approved` `ConfirmationDecisionEvent` naming exactly the waiting calls, runs them and returns at `finished` with the event already in `state.events`; `respond_to_confirmation(False, reason)` records one `rejected` decision ahead of a `UserRejectObservation` per call with the reason; answers with nothing pending, an approval by plain `run()` and an ordinary run record none; `RemoteConversation.attach` reloads both decisions unchanged. The model never receives the decision. Same promise: `S13.confirm-decision-approve`, `S13.confirm-decision-reject`, `S13.confirm-decision-none`, `S13.confirm-decision-reload` (except that `RemoteConversation.reject_pending_actions` records a rejection, which `LocalConversation`'s does not).
+- `F33.confirmation-no-socket`: with the events socket refused, a blocking `run()` under `AlwaysConfirm()` still returns at `waiting_for_confirmation` within seconds (the server's `run_active: false` settles it, no 30 s fallback), and `respond_to_confirmation(True)` returns at the next call's confirmation wait rather than at the stale one it answered: the approved call ran, the next is pending, and rejecting it leaves the conversation `idle`.
 - `F33.conversation-pause`: `pause()` from another thread during a blocking `run()` lets the tool step in flight finish, makes `run()` return with `paused` and a `PauseEvent`, and a later `run()` resumes to `finished`.
 - `F33.conversation-interrupt`: `interrupt()` from another thread while a blocking `run()` waits on a model call makes `run()` return at once without raising, at `paused` with one `InterruptEvent` and no `PauseEvent`, and a later `run()` reaches `finished`.
 - `F33.conversation-run-timeout`: `run(timeout=...)` raises `ConversationRunError` wrapping a `TimeoutError` on time while the server keeps running, and a second `run()` joins the run in flight (the server's 409 is not an error) and returns at `finished`.
@@ -97,7 +99,8 @@ Routes: none
   StartConversationRequest)` (with `agent_settings` or `agent_profile_id`)
   and `RemoteConversation.attach(workspace, id)`; constructor options
   `hook_config`, `client_tools`, `callbacks`, `token_callbacks`, `plugins`,
-  `tags`, `max_iteration_per_run`; then `send_message`,
+  `tags`, `max_iteration_per_run`; then `send_message` (with an optional
+  `message_id` UUID, so a resend is saved once),
   `run(blocking=..., timeout=...)`, `pause`, `interrupt`,
   `set_confirmation_policy`, `set_security_analyzer`,
   `respond_to_confirmation`, `reject_pending_actions`, `update_secrets`, `ask_agent`, `generate_title`,
@@ -557,6 +560,40 @@ Preconditions:
   The server stores the SDK's agent, working directory, tag and iteration
   limit; the message is persisted but nothing runs (`idle`, no action), and
   GET returns the LLM key redacted.
+- **A message sent twice under one id (`F33.send-message-id`).** Nothing
+  runs; the conversation is the create bullet's `IDLE` shape on its own
+  workspace.
+  ```sh
+  control-agent-server exec --env PYTHONPATH="$F33" --save F33.send-message-id/probe -- .venv/bin/python - <<'PY'
+  import uuid
+  import f33
+  from openhands.sdk import Conversation
+  from openhands.sdk.event import MessageEvent
+
+  conv = Conversation(agent=f33.agent(), workspace=f33.workspace("msgid"), visualizer=None, delete_on_close=False)
+  mid = uuid.uuid4()
+  conv.send_message("qa-f33 keyed message", message_id=mid)
+  conv.send_message("qa-f33 keyed other text", message_id=mid)
+  conv.send_message("qa-f33 unkeyed")
+  conv.send_message("qa-f33 unkeyed")
+  conv.state.events.reconcile()
+  msgs = [e for e in conv.state.events if isinstance(e, MessageEvent)]
+  assert [e.id for e in msgs][:1] == [str(mid)] and len(msgs) == 3, [(e.id, e.llm_message.content[0].text) for e in msgs]
+  assert msgs[0].llm_message.content[0].text == "qa-f33 keyed message", msgs[0]
+  f33.emit("msgid", cid=str(conv.id), mid=str(mid))
+  conv.close()
+  PY
+  MSGC=$(jq -r .cid "$F33/msgid.json")
+  MSGM=$(jq -r .mid "$F33/msgid.json")
+  control-agent-server api GET "/api/conversations/$MSGC/events/search" --query kind=MessageEvent --check items len-eq 3 \
+    --check items.0.id eq "$MSGM" --check items.0.llm_message.content.0.text eq 'qa-f33 keyed message' \
+    --check items.1.llm_message.content.0.text eq 'qa-f33 unkeyed' --check items.2.llm_message.content.0.text eq 'qa-f33 unkeyed' \
+    --save F33.send-message-id/server
+  control-agent-server api GET "/api/conversations/$MSGC/events/count" --query body=other --check . eq 0
+  ```
+  The keyed message is saved once, under the chosen id and with its first
+  text; the second keyed send changes nothing; the two unkeyed sends are
+  two messages. `state.events` and the server agree.
 - **Create from a request, twice (`F33.conversation-create-request`).** The
   server builds the agent from `agent_settings`; the same request is then
   submitted again with the same `conversation_id`.
@@ -1527,6 +1564,88 @@ Preconditions:
   rejection, each naming both calls, and the approve stub's second request
   (`system`, `user`, `assistant`, `tool`, `tool`) carries nothing for the
   decision.
+- **Confirmation without the events socket (`F33.confirmation-no-socket`).**
+  The probe reaches the server through `f33.Proxy(block_ws=True)` with
+  `OPENHANDS_REMOTE_WS_READY_REQUIRED=false`, so no socket notification
+  ever arrives. A stub model asks for two `terminal` calls, one per turn
+  (a real model cannot be made to ask twice on demand). Each blocking call
+  runs in a daemon thread with a 25 s watchdog.
+  ```sh
+  CONF_STUB=$(control-agent-server fixture llm-stub --name qa-f33-nosock \
+    --step 'tool:terminal:{"command":"printf a > qa-f33-a.txt"}' \
+    --step 'tool:terminal:{"command":"printf b > qa-f33-b.txt"}' --print-path)
+  export CONF_STUB
+  control-agent-server exec --env PYTHONPATH="$F33" --save F33.confirmation-no-socket/probe -- .venv/bin/python - <<'PY'
+  import os
+  import threading
+  import time
+  import f33
+  from openhands.sdk import Conversation
+  from openhands.sdk.event import ActionEvent, ObservationEvent
+  from openhands.sdk.security.confirmation_policy import AlwaysConfirm
+
+  os.environ["OPENHANDS_REMOTE_WS_READY_TIMEOUT"] = "3"
+  os.environ["OPENHANDS_REMOTE_WS_READY_REQUIRED"] = "false"
+  proxy = f33.Proxy(block_ws=True)
+  agent = f33.agent(model="openai/qa-stub", base_url=os.environ["CONF_STUB"] + "/v1", api_key="qa-stub", num_retries=0)
+  conv = Conversation(agent=agent, workspace=f33.workspace("nosock", host=proxy.url), visualizer=None, delete_on_close=False)
+  conv.set_title("qa-f33 no socket confirm")
+  conv.set_confirmation_policy(AlwaysConfirm())
+
+
+  def bounded(call, limit=25):
+      out = {}
+
+      def target():
+          try:
+              call()
+          except BaseException as e:  # noqa: BLE001
+              out["error"] = repr(e)
+
+      t0 = time.monotonic()
+      thread = threading.Thread(target=target, daemon=True)
+      thread.start()
+      thread.join(limit)
+      assert not thread.is_alive(), f"{call} still blocked after {limit}s"
+      assert "error" not in out, out
+      return round(time.monotonic() - t0, 1)
+
+
+  def calls(kind):
+      conv.state.events.reconcile()
+      return [e.tool_call_id for e in conv.state.events if isinstance(e, kind)]
+
+
+  conv.send_message("Run the two commands.")
+  first = bounded(lambda: conv.run(timeout=60))
+  assert conv.state.execution_status.value == "waiting_for_confirmation", conv.state.execution_status
+  assert conv.state.model_dump()["run_active"] is False
+  assert len(calls(ActionEvent)) == 1 and not calls(ObservationEvent), (calls(ActionEvent), calls(ObservationEvent))
+  second = bounded(lambda: conv.respond_to_confirmation(True))
+  assert conv.state.execution_status.value == "waiting_for_confirmation", conv.state.execution_status
+  actions, observed = calls(ActionEvent), calls(ObservationEvent)
+  assert len(actions) == 2 and observed == actions[:1], (actions, observed)
+  conv.reject_pending_actions("qa-f33 nosock rejected")
+  assert conv.state.execution_status.value == "idle", conv.state.execution_status
+  assert proxy.refused >= 1 and not proxy.sockets, (proxy.refused, proxy.sockets)
+  f33.emit("nosock", cid=str(conv.id), first=first, second=second)
+  conv.close()
+  PY
+  NOSOCK=$(jq -r .cid "$F33/nosock.json")
+  control-agent-server api GET "/api/conversations/$NOSOCK" --check execution_status eq idle --check run_active eq false \
+    --save F33.confirmation-no-socket/get
+  control-agent-server conversation events "$NOSOCK" --kinds ObservationEvent --expect-count 1
+  control-agent-server conversation events "$NOSOCK" --kinds UserRejectObservation --contains 'qa-f33 nosock rejected' --expect-count 1 \
+    --save F33.confirmation-no-socket/reject
+  test "$(cat "$F33/nosock/qa-f33-a.txt")" = a
+  test ! -e "$F33/nosock/qa-f33-b.txt"
+  ```
+  `run()` returns within seconds at `waiting_for_confirmation` although no
+  socket frame said so: the server's `run_active: false` tells it the wait
+  is settled. Approving the first call returns once the second call waits,
+  not at the first wait it answered: the first command ran (`a`), the
+  second is pending and, once rejected, never runs. Both returns took well
+  under the 30 s REST fallback (`first` and `second` in `nosock.json`).
 - **Pause a blocking run (`F33.conversation-pause`).** `run()` blocks in a
   thread; the main thread pauses once the agent's first action arrives.
   ```sh

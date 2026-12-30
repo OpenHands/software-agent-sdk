@@ -24,7 +24,6 @@ from openhands.sdk.agent.response_dispatch import (
 )
 from openhands.sdk.agent.stream_context import StreamContext
 from openhands.sdk.agent.utils import (
-    aprepare_llm_messages,
     fix_malformed_tool_arguments,
     normalize_tool_call,
     parse_tool_call_arguments,
@@ -50,10 +49,6 @@ from openhands.sdk.event import (
     TokenEvent,
     UserRejectObservation,
 )
-from openhands.sdk.event.condenser import (
-    Condensation,
-    CondensationRequest,
-)
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.llm_convertible.observation import ToolValidationError
 from openhands.sdk.event.security import SecurityAnalysisEvent
@@ -74,8 +69,6 @@ from openhands.sdk.llm.chat_replay import ChatReplay
 from openhands.sdk.llm.exceptions import (
     FunctionCallValidationError,
     LLMContentPolicyViolationError,
-    LLMContextWindowExceedError,
-    LLMMalformedConversationHistoryError,
 )
 from openhands.sdk.llm.router.base import RouterLLM
 from openhands.sdk.logger import get_logger
@@ -973,23 +966,12 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # LLM calls in this step (avoids shared mutable state on the LLM).
         call_context: LLMCallContext = conversation.get_llm_call_context()
 
-        # Establish route-aware runtime metadata (cached, no I/O on a hit)
-        # before the condenser decides a token threshold, so a routed model's
-        # real endpoint limit drives condensation on the first step.
         self.llm.resolve_runtime_metadata()
 
-        # Prepare LLM messages from the cached, incrementally-maintained view.
-        # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
-        _messages_or_condensation = prepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm
-        )
-
-        # Process condensation event before agent sampels another action
-        if isinstance(_messages_or_condensation, Condensation):
-            on_event(_messages_or_condensation)
-            return
-
-        _messages = _messages_or_condensation
+        # Build messages from the cached, incrementally-maintained view
+        # (https://github.com/OpenHands/software-agent-sdk/issues/3053).
+        # Condensation already happened on the event log, between steps.
+        _messages = prepare_llm_messages(conversation.agent_view)
 
         if _should_handle_non_multimodal_image_input(self.llm, _messages):
             if VISION_INSPECT_TOOL_NAME in self.tools_map:
@@ -1069,48 +1051,6 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 )
             )
             return
-        except LLMMalformedConversationHistoryError as e:
-            # The provider rejected the current message history as structurally
-            # invalid (for example, broken tool_use/tool_result pairing). Route
-            # this into condensation recovery, but keep the logs distinct from
-            # true context-window exhaustion so upstream event-stream bugs remain
-            # visible.
-            if (
-                self.condenser is not None
-                and self.condenser.handles_condensation_requests()
-            ):
-                logger.warning(
-                    "LLM raised malformed conversation history error, "
-                    "triggering condensation retry with condensed history: "
-                    f"{e}"
-                )
-                # The incremental view may itself be the source of the
-                # malformed history.  Re-derive with full enforcement so
-                # the condenser operates on a clean view.
-                state.rebuild_view()
-                on_event(CondensationRequest())
-                return
-            logger.warning(
-                "LLM raised malformed conversation history error but no "
-                "condenser can handle condensation requests. This usually "
-                "indicates an upstream event-stream or resume bug: "
-                f"{e}"
-            )
-            raise e
-        except LLMContextWindowExceedError as e:
-            # If condenser is available and handles requests, trigger condensation
-            if (
-                self.condenser is not None
-                and self.condenser.handles_condensation_requests()
-            ):
-                logger.warning(
-                    "LLM raised context window exceeded error, triggering condensation"
-                )
-                on_event(CondensationRequest())
-                return
-            # No condenser available or doesn't handle requests; log helpful warning
-            self._log_context_window_exceeded_warning()
-            raise e
 
         # LLMResponse already contains the converted message and metrics snapshot
         message: Message = llm_response.message
@@ -1195,22 +1135,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
 
         call_context: LLMCallContext = conversation.get_llm_call_context()
 
-        # Establish route-aware runtime metadata (cached, no I/O on a hit)
-        # before the condenser decides a token threshold, so a routed model's
-        # real endpoint limit drives condensation on the first step.
         await self.llm.aresolve_runtime_metadata()
 
-        # Prepare LLM messages from the cached, incrementally-maintained view.
-        # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
-        _messages_or_condensation = await aprepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm
-        )
-
-        if isinstance(_messages_or_condensation, Condensation):
-            on_event(_messages_or_condensation)
-            return
-
-        _messages = _messages_or_condensation
+        # Condensation already happened on the event log, between steps.
+        _messages = prepare_llm_messages(conversation.agent_view)
 
         if _should_handle_non_multimodal_image_input(self.llm, _messages):
             if VISION_INSPECT_TOOL_NAME in self.tools_map:
@@ -1294,51 +1222,6 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 )
             )
             return
-        except LLMMalformedConversationHistoryError as e:
-            # The provider rejected the current message history as
-            # structurally invalid (for example, broken
-            # tool_use/tool_result pairing).  Route this into
-            # condensation recovery, but keep the logs distinct from
-            # true context-window exhaustion so upstream event-stream
-            # bugs remain visible.
-            if (
-                self.condenser is not None
-                and self.condenser.handles_condensation_requests()
-            ):
-                logger.warning(
-                    "LLM raised malformed conversation history error, "
-                    "triggering condensation retry with condensed "
-                    "history: %s",
-                    e,
-                )
-                # Mirror step(): re-derive the cached view with full
-                # enforcement before the condensation retry.
-                state.rebuild_view()
-                on_event(CondensationRequest())
-                return
-            logger.warning(
-                "LLM raised malformed conversation history error but "
-                "no condenser can handle condensation requests. This "
-                "usually indicates an upstream event-stream or resume "
-                "bug: %s",
-                e,
-            )
-            raise e
-        except LLMContextWindowExceedError as e:
-            # If condenser is available and handles requests, trigger
-            # condensation
-            if (
-                self.condenser is not None
-                and self.condenser.handles_condensation_requests()
-            ):
-                logger.warning(
-                    "LLM raised context window exceeded error, triggering condensation"
-                )
-                on_event(CondensationRequest())
-                return
-            # No condenser available; log helpful warning
-            self._log_context_window_exceeded_warning()
-            raise e
 
         message: Message = llm_response.message
         response_type = classify_response(message)
@@ -1867,80 +1750,3 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 ]["token_ids"],
             )
             on_event(token_event)
-
-    def _log_context_window_exceeded_warning(self) -> None:
-        """Log a helpful warning when context window is exceeded without a condenser."""
-        if self.condenser is None:
-            situation = (
-                "The LLM's context window has been exceeded, but no condenser is "
-                "configured."
-            )
-            config = f"  • Condenser: None\n  • LLM Model: {self.llm.model}"
-            advice = (
-                "To prevent this error, configure a condenser to automatically "
-                "summarize\n"
-                "conversation history when it gets too long."
-            )
-        else:
-            condenser_type = type(self.condenser).__name__
-            handles_requests = self.condenser.handles_condensation_requests()
-            condenser_config = self.condenser.model_dump(
-                exclude={"llm"}, exclude_none=True
-            )
-            condenser_llm_obj = self.condenser.get_llm()
-            condenser_llm = (
-                condenser_llm_obj.model if condenser_llm_obj is not None else "N/A"
-            )
-
-            situation = "The LLM's context window has been exceeded."
-            config = (
-                f"  • Condenser Type: {condenser_type}\n"
-                f"  • Handles Condensation Requests: {handles_requests}\n"
-                f"  • Condenser LLM: {condenser_llm}\n"
-                f"  • Agent LLM Model: {self.llm.model}\n"
-                f"  • Condenser Config: {json.dumps(condenser_config, indent=4)}"
-            )
-            advice = (
-                "Your condenser is configured but does not handle condensation "
-                "requests\n"
-                "(handles_condensation_requests() returned False).\n"
-                "\n"
-                "To fix this:\n"
-                "  1. Use LLMSummarizingCondenser which handles condensation "
-                "requests, OR\n"
-                "  2. Implement handles_condensation_requests() in your custom "
-                "condenser"
-            )
-
-        logger.warning(
-            "\n"
-            "=" * 80 + "\n"
-            "⚠️  CONTEXT WINDOW EXCEEDED ERROR\n"
-            "=" * 80 + "\n"
-            "\n"
-            f"{situation}\n"
-            "\n"
-            "Current configuration:\n"
-            f"{config}\n"
-            "\n"
-            f"{advice}\n"
-            "\n"
-            "Example configuration:\n"
-            "\n"
-            "  from openhands.sdk import Agent, LLM\n"
-            "  from openhands.sdk.context.condenser import "
-            "LLMSummarizingCondenser\n"
-            "\n"
-            "  agent = Agent(\n"
-            "      llm=LLM(model='your-model'),\n"
-            "      condenser=LLMSummarizingCondenser(\n"
-            "          llm=LLM(model='your-model'),\n"
-            "          max_size=240,\n"
-            "          keep_first=2\n"
-            "      )\n"
-            "  )\n"
-            "\n"
-            "For more information, see: "
-            "https://docs.openhands.dev/sdk/guides/context-condenser\n"
-            "=" * 80
-        )

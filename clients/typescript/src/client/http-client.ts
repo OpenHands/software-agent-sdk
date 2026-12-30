@@ -445,6 +445,9 @@ export class HttpClient {
     const transport =
       url.protocol === 'https:' ? await import('node:https') : await import('node:http');
     const timeoutMs = options.timeout || this.timeout;
+    // The awaits above yield, so the caller may have aborted since the check
+    // on entry; an abort listener added to an aborted signal never fires.
+    options.signal?.throwIfAborted();
 
     return new Promise<HttpResponse<T>>((resolve, reject) => {
       const req = transport.request(url, { method: options.method, headers }, (res) => {

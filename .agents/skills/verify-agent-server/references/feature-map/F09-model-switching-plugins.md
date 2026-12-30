@@ -54,7 +54,7 @@ Routes: `POST /api/conversations/{conversation_id}/switch_profile`,
 - `F09.acp-model-blank`: a blank or whitespace-only ACP model is refused before the first run, as it is on a live session, and the stored model is kept.
 - `F09.switch-llm-acp-refused`: `switch_llm` and `switch_profile` on an ACP conversation are refused, as `switch_acp_model` is on a regular one, and leave the ACP agent's placeholder LLM (`usage_id` `acp-managed`) alone.
 - `F09.acp-model-live`: on an ACP conversation with a live session, `switch_acp_model` switches the subprocess's model in place (same ACP session) and `current_model_id`, `acp_model` and `base_state.json` follow; a blank model is 400, a model the provider does not offer is refused and changes nothing, and the next turn runs on the switched model in the same session.
-- `F09.acp-model-live-unknown`: a live switch to a model id the provider does not offer (not in `available_models`) is a client error: 400 naming the model, the session's models and the adapter's reason, also when the adapter answers JSON-RPC -32603 `Internal error`; the model is kept.
+- `F09.acp-model-live-unknown`: a live switch to a model id the provider does not offer (not in `available_models`) is a client error: 400 naming the model, the session's models and the adapter's reason, also when the adapter answers JSON-RPC -32603 `Internal error`; the model is kept. Same promise: `S21.model-switch-refusal`.
 - `F09.acp-model-live-timeout`: a live switch whose `session/set_model` round-trip outlasts `acp_prompt_timeout` is 504 with `detail` `Internal Server Error` and leaves the model unchanged.
 - `F09.reasoning-effort-native`: on a regular conversation whose model has configurable effort (DeepSeek), `GET` reports `current_effort` (the LLM's `reasoning_effort`, `high` by default) and `available_efforts` `none`, `low`, `medium`, `high`, `xhigh`; `switch_reasoning_effort` to one of them answers 200 and changes only the effort of the installed LLM (same model and `usage_id`; `GET`, `agent.llm.reasoning_effort` and `base_state.json` follow), never the saved profile it came from, also after a `switch_profile`, and the next turn runs and finishes. Same promise: `S03.switch-reasoning-effort`.
 - `F09.reasoning-effort-request`: the next model request carries the switched level (`reasoning_effort` on an `openai/o4-mini` request), and after `{"effort": null}` it carries no effort at all.
@@ -92,6 +92,7 @@ Routes: `POST /api/conversations/{conversation_id}/switch_profile`,
 - `F09.model-router-run`: after a first turn, a route added from the `deepseek-flash` profile and pinned serves the next turn (its tokens under `profile:deepseek-flash`, `last_route_name` the route), and after a return to `auto` the next turn runs on the first route (`default`) again.
 - `F09.model-router-before-first-run`: a route added and pinned before the conversation's first message serves the first run, and that run's tokens are recorded under the route's `usage_id` `profile:deepseek-flash`.
 - `F09.model-router-restart`: after a restart the routes and the pinned selection are still in place and the selection can be changed again; conversations whose router a switch replaced stay plain.
+- `F09.model-router-restart-turn`: after a restart, a router conversation whose routes carry a real key (a route added from the `deepseek-flash` profile, pinned) runs its next turn through that route with the route's real key: the turn finishes, its tokens grow under `profile:deepseek-flash` and `last_route_name` is the route, with no `ConversationErrorEvent`. Same promise: `S03.router-cipher-resume`.
 - `F09.acp-delete-teardown`: deleting an ACP conversation whose session is live ends the ACP server subprocess and every process it spawned (its whole process group), not only the process the server launched.
 - `F09.acp-resume-failure`: after a restart, when the ACP server refuses `session/load` for the saved session, the run ends in `error` with exactly one `ConversationErrorEvent`, `ACPInitError` saying `No new session was started`, `agent_state.acp_session_id` keeps the saved id and no `session/new` is sent; once the provider loads it again, the next run resumes that same session.
 - `F09.acp-startup-failure`: an ACP command that cannot be spawned ends the run in `error` with exactly one `ConversationErrorEvent`, `ACPSpawnError`; an ACP server that never answers `initialize` is relaunched once with a fresh subprocess, and after twice `acp_startup_timeout` the run ends in `error` with exactly one `ACPStartupTimeout` event whose detail names the stage and server (`ACP startup timed out after 3s during initialize (server: custom)`). Same promise: `S21.init-state` (the SDK emits one classified event; the server adds no generic one).
@@ -423,10 +424,14 @@ Preconditions:
   same switch after one message (`F09.switch-llm-encrypted-key`) is counted.
 - **Switch during a running turn (`F09.switch-llm-mid-run`).** Start a run
   whose first action is a 20 s command, switch once that action exists,
-  and let the run finish.
+  and let the run finish. The socket is attached (its `full_state` read)
+  before `/run`: a socket that connects while the tool runs gets its
+  `full_state` only when the step ends and never sees the `ActionEvent`.
   ```sh
-  MID=$(control-agent-server conversation start --tools terminal --no-autotitle --prompt 'Run this exact shell command and nothing else: sleep 20' --print-id)
+  MID=$(control-agent-server conversation start --no-run --tools terminal --no-autotitle --prompt 'Run this exact shell command and nothing else: sleep 20' --print-id)
   control-agent-server ws start "/sockets/events/$MID" --name qa-f09-midrun --duration 300
+  control-agent-server ws read qa-f09-midrun --kinds ConversationStateUpdateEvent --contains full_state --expect-min 1 --wait 20
+  control-agent-server api POST "/api/conversations/$MID/run" --expect 200 --check success eq true
   control-agent-server ws read qa-f09-midrun --kinds ActionEvent --contains 'sleep 20' --expect-min 1 --wait 120
   control-agent-server api POST "/api/conversations/$MID/switch_llm" \
     --json "{\"llm\": {\"model\": \"deepseek/deepseek-flash\", \"api_key\": \"$ENC\", \"usage_id\": \"qa-f09-midrun\", \"num_retries\": 0}}" \
@@ -446,9 +451,11 @@ Preconditions:
 - **GET right after a mid-run switch (`F09.switch-llm-mid-run-get`), known bug.**
   The same situation, read back at once.
   ```sh
-  GID=$(control-agent-server conversation start --tools terminal --no-autotitle --prompt 'Run this exact shell command and nothing else: sleep 20' --print-id)
+  GID=$(control-agent-server conversation start --no-run --tools terminal --no-autotitle --prompt 'Run this exact shell command and nothing else: sleep 20' --print-id)
   trap 'control-agent-server conversation wait "$GID" --until finished,error --timeout 240 >/dev/null 2>&1 || true; control-agent-server ws stop qa-f09-midget >/dev/null 2>&1 || true' EXIT
   control-agent-server ws start "/sockets/events/$GID" --name qa-f09-midget --duration 150
+  control-agent-server ws read qa-f09-midget --kinds ConversationStateUpdateEvent --contains full_state --expect-min 1 --wait 20
+  control-agent-server api POST "/api/conversations/$GID/run" --expect 200 --check success eq true
   control-agent-server ws read qa-f09-midget --kinds ActionEvent --contains 'sleep 20' --expect-min 1 --wait 120
   control-agent-server api POST "/api/conversations/$GID/switch_llm" \
     --json "{\"llm\": {\"model\": \"deepseek/deepseek-flash\", \"api_key\": \"$ENC\", \"usage_id\": \"qa-f09-midget\", \"num_retries\": 0}}" \
@@ -1559,6 +1566,33 @@ Preconditions:
   `qa-f09-route-a` pin, and accepts a new pin; `RM`, whose router
   `switch_profile` replaced, is still plain, and `RQ2` still has the router
   built after its `switch_llm`.
+- **A turn on a route after a restart (`F09.model-router-restart-turn`), known bug #7734.**
+  Pin `RT`'s `flash` route (the `deepseek-flash` profile, a real key),
+  restart the server and run a turn on it.
+
+  Requires: `F09.model-router-run`
+  Needs: `llm`
+  ```sh
+  control-agent-server api PATCH "/api/conversations/$RT/model_router" --json '{"selection": {"mode": "manual", "manual_route_name": "flash"}}' --expect 200
+  control-agent-server restart
+  control-agent-server api GET "/api/conversations/$RT/model_router" --check selection.manual_route_name eq flash --check routes len-eq 2
+  control-agent-server conversation send "$RT" --text 'Reply with the single word: ok' --wait --until finished,error --timeout 240
+  control-agent-server conversation events "$RT" --kinds ConversationErrorEvent --expect-count 0 --show 1 --save F09.model-router-restart-turn/errors  # bug: matching eq 1 && events.0.code eq LLMAuthenticationError
+  control-agent-server api GET "/api/conversations/$RT" --quiet --check execution_status eq finished \
+    --check 'stats.usage_to_metrics.profile:deepseek-flash.accumulated_token_usage.prompt_tokens' gt "$FL1" --save F09.model-router-restart-turn/stats
+  control-agent-server api GET "/api/conversations/$RT/model_router" --check last_route_name eq flash
+  ```
+  Expected: the restored router's routes hold their real keys, so the turn
+  finishes on `flash` with no error event, its tokens grow under
+  `profile:deepseek-flash` and `last_route_name` is `flash`. Today the run
+  ends in `error` with one `ConversationErrorEvent` `LLMAuthenticationError`
+  (DeepSeek answers 401 `authentication_error`): the router restored from
+  `base_state.json` keeps each route's `api_key` as the Fernet token and
+  sends it as the key
+  ([#7734](https://github.com/OpenHands/software-agent-sdk/issues/7734),
+  [#7786](https://github.com/OpenHands/software-agent-sdk/issues/7786),
+  [#7798](https://github.com/OpenHands/software-agent-sdk/issues/7798);
+  SDK side `S03.router-cipher-resume`).
 - **ACP subprocess ends with its conversation (`F09.acp-delete-teardown`).**
   A stand-in ACP server (`FA/server.py`, written below: a stdio JSON-RPC
   server that advertises `loadSession`, answers `session/new`,
