@@ -77,6 +77,9 @@ class VSCodeService:
             logger.info(f"VSCode server started successfully on port {self.port}")
             return True
 
+        except asyncio.CancelledError:
+            await self.stop()
+            raise
         except Exception as e:
             logger.error(f"Failed to start VSCode server: {e}")
             await self.stop()

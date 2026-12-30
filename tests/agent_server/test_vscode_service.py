@@ -111,6 +111,26 @@ async def test_start_success(vscode_service, mock_openvscode_binary, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_start_cancelled_before_ready(vscode_service, mock_openvscode_binary):
+    vscode_service.openvscode_server_root = mock_openvscode_binary
+    process = AsyncMock(pid=4321, returncode=None)
+    process.stdin = MagicMock(drain=AsyncMock())
+    process.stdout.readline.side_effect = asyncio.CancelledError
+
+    with (
+        patch.object(vscode_service, "_is_port_available", return_value=True),
+        patch("asyncio.create_subprocess_exec", return_value=process),
+        patch("openhands.agent_server.vscode_service.os.killpg") as killpg,
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await vscode_service.start()
+
+    killpg.assert_called_once_with(process.pid, signal.SIGTERM)
+    process.wait.assert_awaited_once()
+    assert vscode_service.process is None
+
+
+@pytest.mark.asyncio
 async def test_start_no_binary(vscode_service, tmp_path):
     """Test VSCode service start when binary is not available."""
     # Set a non-existent path
