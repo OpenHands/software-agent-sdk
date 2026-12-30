@@ -136,3 +136,14 @@ class CriticMixin:
         )
         followup = self.critic.get_followup_prompt(critic_result, new_iteration)
         return True, followup
+
+    def _reset_iterative_refinement(self, conversation: LocalConversation) -> None:
+        """Reset the retry budget when a new user request is received."""
+        if self.critic is None or self.critic.iterative_refinement is None:
+            return
+        if ITERATIVE_REFINEMENT_ITERATION_KEY not in conversation.state.agent_state:
+            return
+        conversation.state.agent_state = {
+            **conversation.state.agent_state,
+            ITERATIVE_REFINEMENT_ITERATION_KEY: 0,
+        }

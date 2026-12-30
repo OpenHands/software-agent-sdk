@@ -15,6 +15,7 @@ from uuid import UUID
 
 from openhands.sdk.agent.acp_agent import ACP_LAST_PROMPT_USER_MESSAGE_ID, ACPAgent
 from openhands.sdk.agent.base import AgentBase
+from openhands.sdk.agent.critic_mixin import CriticMixin
 from openhands.sdk.agent.stream_context import StreamProgressCallbackType
 from openhands.sdk.context.condenser import CondenserBase, LLMSummarizingCondenser
 from openhands.sdk.context.memory import load_memory
@@ -2764,6 +2765,8 @@ class LocalConversation(BaseConversation):
         with self._state:
             if event_id in self._state.events:
                 return  # sent again under the same id
+            if isinstance(self.agent, CriticMixin):
+                self.agent._reset_iterative_refinement(self)
             if self._state.execution_status in (
                 ConversationExecutionStatus.FINISHED,
                 ConversationExecutionStatus.STUCK,
