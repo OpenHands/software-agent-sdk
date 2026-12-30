@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from dataclasses import dataclass
 from typing import cast
 
@@ -383,6 +384,48 @@ async def main(wf):
 """
     execute_workflow_script(script, context)
     assert manager.peak_active <= context_cap
+
+
+def test_map_agents_shares_context_cap_across_pipeline_items() -> None:
+    """Concurrent map_agents calls that pass max_concurrency share the context cap."""
+
+    class _SlowPeakManager(_FakeTaskManager):
+        def __init__(self) -> None:
+            super().__init__()
+            self._active = 0
+            self.peak_active = 0
+            self._lock = threading.Lock()
+
+        def start_task(
+            self,
+            prompt: str,
+            subagent_type: str = "default",
+            resume: str | None = None,
+            description: str | None = None,
+            conversation: LocalConversation | None = None,
+        ) -> _FakeTask:
+            with self._lock:
+                self._active += 1
+                self.peak_active = max(self.peak_active, self._active)
+            try:
+                time.sleep(0.02)
+                return super().start_task(prompt, subagent_type=subagent_type)
+            finally:
+                with self._lock:
+                    self._active -= 1
+
+    manager = _SlowPeakManager()
+    context = _context(manager, max_concurrency=2)
+
+    async def stage(item: int) -> list[str]:
+        return await context.map_agents(
+            [f"{item}a", f"{item}b"], "check {item}", max_concurrency=2
+        )
+
+    results = asyncio.run(context.pipeline(list(range(4)), stage))
+
+    assert [len(result) for result in results] == [2, 2, 2, 2]
+    assert manager.peak_active <= 2
 
 
 def test_pipeline_returns_results_in_item_order() -> None:
