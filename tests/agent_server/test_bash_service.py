@@ -101,6 +101,35 @@ posix_only = pytest.mark.skipif(
 )
 
 
+@posix_only
+@pytest.mark.timeout(30)
+async def test_bash_output_preserves_utf8_split_across_reads(
+    client: httpx.AsyncClient,
+):
+    text = "\u4e2d\u6587" * 3000
+    resp = await client.post(
+        "/api/bash/start_bash_command",
+        json={
+            "command": (
+                'python3 -c "import sys; sys.stdout.buffer.write('
+                "((chr(0x4E2D)+chr(0x6587))*3000).encode('utf-8'))\""
+            ),
+            "timeout": 30,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    cmd_id = UUID(resp.json()["id"])
+
+    items = await _wait_for_command_exit(client, cmd_id)
+    stdout = "".join(
+        e.get("stdout") or ""
+        for e in sorted(items, key=lambda e: e["order"])
+        if e["kind"] == "BashOutput"
+    )
+    assert stdout == text
+    assert "\ufffd" not in stdout
+
+
 async def _wait_for_command_exit(
     client: httpx.AsyncClient, cmd_id: UUID, deadline: float = 8.0
 ) -> list[dict]:

@@ -1,4 +1,5 @@
 import asyncio
+import codecs
 import glob
 import json
 import os
@@ -352,15 +353,22 @@ class BashEventService:
                 nonlocal output_order, stdout_buffer, stderr_buffer
 
                 buffer = stderr_buffer if is_stderr else stdout_buffer
+                # Decode incrementally: a UTF-8 character may be split across two
+                # 8 KB reads, and decoding each chunk independently would replace
+                # both halves with U+FFFD.
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
                 while True:
                     try:
                         # Read data from stream
                         data = await stream.read(8192)  # Read in chunks
-                        if not data:
-                            break
+                        if data:
+                            text = decoder.decode(data)
+                        else:
+                            text = decoder.decode(b"", final=True)
+                            if not text:
+                                break
 
-                        text = data.decode("utf-8", errors="replace")
                         buffer += text
 
                         # Update the appropriate buffer
@@ -392,6 +400,9 @@ class BashEventService:
                                 stderr_buffer = buffer
                             else:
                                 stdout_buffer = buffer
+
+                        if not data:
+                            break
 
                     except Exception as e:
                         logger.error(f"Error reading from stream: {e}")
