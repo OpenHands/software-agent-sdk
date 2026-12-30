@@ -413,6 +413,25 @@ class BashEventService:
             except asyncio.CancelledError:
                 self._signal_process_group(process, signal.SIGKILL)
                 await process.wait()
+                # A service shutdown cancels this task. Persist the terminal
+                # event before propagating the cancellation, so a restarted
+                # server does not leave the command without an exit code and
+                # lose the output captured before the stop.
+                final_stdout = stdout_buffer if stdout_buffer else None
+                final_stderr = stderr_buffer if stderr_buffer else None
+                final_output = BashOutput(
+                    command_id=command.id,
+                    order=output_order,
+                    exit_code=(
+                        process.returncode
+                        if process.returncode is not None
+                        else -signal.SIGKILL
+                    ),
+                    stdout=final_stdout,
+                    stderr=final_stderr,
+                )
+                self._save_event_to_file(final_output)
+                await self._pub_sub(final_output)
                 raise
             except TimeoutError:
                 # Send SIGTERM to the whole process group so user-installed

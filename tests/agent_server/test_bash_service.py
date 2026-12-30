@@ -20,7 +20,12 @@ from openhands.agent_server import bash_router as bash_router_module
 from openhands.agent_server.api import add_domain_error_handler
 from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import Config
-from openhands.agent_server.models import BashCommand, BashEventSortOrder, BashOutput
+from openhands.agent_server.models import (
+    BashCommand,
+    BashEventSortOrder,
+    BashOutput,
+    ExecuteBashRequest,
+)
 from openhands.agent_server.server_details_router import (
     mark_initialization_complete,
     server_details_router,
@@ -119,6 +124,33 @@ async def _wait_for_command_exit(
             return items
         await asyncio.sleep(0.1)
     raise AssertionError(f"command {cmd_id} did not finish")
+
+
+@posix_only
+@pytest.mark.timeout(30)
+async def test_close_records_final_output_for_running_command(tmp_path: Path):
+    service = BashEventService(bash_events_dir=tmp_path / "bash_events")
+    command, _task = await service.start_bash_command(
+        ExecuteBashRequest(command="echo started; sleep 3040", timeout=60)
+    )
+
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if service._processes.get(command.id) is not None:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        pytest.fail("command did not start")
+    await asyncio.sleep(0.3)  # let the shell print its first line
+
+    await service.close()
+
+    page = await service.search_bash_events(command_id__eq=command.id)
+    outputs = [event for event in page.items if event.kind == "BashOutput"]
+    terminal = [event for event in outputs if event.exit_code is not None]
+    assert terminal, "shutdown did not publish a final BashOutput"
+    assert terminal[-1].exit_code == -9
+    assert "started" in "".join(event.stdout or "" for event in outputs)
 
 
 @posix_only
