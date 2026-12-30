@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import os
 import sys
 import time
 from collections.abc import AsyncIterator
@@ -180,6 +181,50 @@ async def test_stop_bash_command_terminates_descendants(
 
     items = await _wait_for_command_exit(client, UUID(cmd_id))
     assert any(e.get("exit_code") is not None for e in items)
+
+
+@posix_only
+@pytest.mark.timeout(30)
+async def test_stop_bash_command_kills_descendants_after_shell_exit(
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+):
+    """The process group must still be signalled once the shell is gone.
+
+    ``shell &`` exits immediately while the background child keeps the output
+    pipes open.  Resolving the group with ``getpgid(shell_pid)`` then fails
+    because the shell has been reaped, even though the group id (the shell's
+    pid, thanks to ``start_new_session``) is still the right target.
+    """
+    pid_file = tmp_path / "child.pid"
+    resp = await client.post(
+        "/api/bash/start_bash_command",
+        json={"command": f"sleep 60 & echo $! > {pid_file}", "timeout": 120},
+    )
+    assert resp.status_code == 200, resp.text
+    cmd_id = UUID(resp.json()["id"])
+
+    deadline = time.monotonic() + 10
+    while not pid_file.exists() or not pid_file.read_text().strip():
+        assert time.monotonic() < deadline, "background child never started"
+        await asyncio.sleep(0.1)
+    child_pid = int(pid_file.read_text().strip())
+
+    await asyncio.sleep(0.5)  # let the shell exit and be reaped
+    stop = await client.post(f"/api/bash/bash_commands/{cmd_id}/stop")
+    assert stop.status_code == 200, stop.text
+    assert stop.json() == {"success": True}
+
+    await _wait_for_command_exit(client, cmd_id)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        await asyncio.sleep(0.1)
+    else:
+        pytest.fail(f"background child {child_pid} survived stop after shell exit")
 
 
 @posix_only
