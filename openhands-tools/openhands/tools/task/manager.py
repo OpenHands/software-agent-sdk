@@ -216,6 +216,13 @@ class TaskManager:
                     f"Task '{resume}' not found. "
                     f"Available tasks: {', '.join(sorted(self._tasks))}"
                 )
+            # The conversation is dropped when a run ends. Opening a second one on the
+            # same id would let two sub-agents write the same persisted state.
+            if self._tasks[resume].conversation is not None:
+                raise ValueError(
+                    f"Task '{resume}' is still running. "
+                    "Wait for it to finish before resuming it."
+                )
 
             factory = get_agent_factory(subagent_type)
             worker_agent = self._get_sub_agent_from_factory(factory)
