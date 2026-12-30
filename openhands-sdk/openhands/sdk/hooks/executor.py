@@ -90,7 +90,7 @@ class AsyncProcessManager:
             process: The subprocess to track
             timeout: Maximum runtime in seconds before termination
         """
-        self._processes.append((process, time.time(), timeout))
+        self._processes.append((process, time.monotonic(), timeout))
 
     def _terminate_process(self, process: subprocess.Popen) -> None:
         """Safely terminate a process group and prevent zombies.
@@ -136,7 +136,7 @@ class AsyncProcessManager:
 
     def cleanup_expired(self) -> None:
         """Terminate processes that have exceeded their timeout."""
-        current_time = time.time()
+        current_time = time.monotonic()
         active: list[tuple[subprocess.Popen, float, int]] = []
         for process, start_time, timeout in self._processes:
             if process.poll() is None:  # Still running

@@ -443,6 +443,24 @@ class TestAsyncProcessManager:
         time.sleep(0.1)
         assert process.poll() is not None  # Terminated
 
+    def test_expiration_ignores_wall_clock_changes(self):
+        from openhands.sdk.hooks.executor import AsyncProcessManager
+
+        manager = AsyncProcessManager()
+        process = MagicMock()
+        process.poll.return_value = None
+        with (
+            patch("openhands.sdk.hooks.executor.time") as clock,
+            patch.object(manager, "_terminate_process") as terminate,
+        ):
+            clock.time.side_effect = [100, 3700, 50]
+            clock.monotonic.side_effect = [100, 101, 106]
+            manager.add_process(process, timeout=5)
+            manager.cleanup_expired()
+            terminate.assert_not_called()
+            manager.cleanup_expired()
+            terminate.assert_called_once_with(process)
+
     def test_cleanup_expired_terminates_old_processes(self, tmp_path):
         """Test that cleanup_expired terminates processes past their timeout."""
         import time
@@ -464,7 +482,7 @@ class TestAsyncProcessManager:
 
         # Add with a timeout in the past (simulated by setting start time)
         manager._processes.append(
-            (process, time.time() - 10, 5)
+            (process, time.monotonic() - 10, 5)
         )  # Started 10s ago, 5s timeout
 
         assert process.poll() is None  # Still running
