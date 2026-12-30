@@ -1,6 +1,7 @@
 """Tests for basic file editor operations."""
 
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -395,6 +396,18 @@ def test_create_file(editor):
     assert new_file.exists()
     assert new_file.read_text() == "New file content"
     assert "File created successfully" in result.text
+
+
+def test_create_file_follows_umask(editor):
+    editor, test_file = editor
+    new_file = test_file.parent / "umask_file.txt"
+    old_umask = os.umask(0o027)
+    try:
+        result = editor(command="create", path=str(new_file), file_text="content")
+    finally:
+        os.umask(old_umask)
+    assert "File created successfully" in result.text
+    assert stat.S_IMODE(new_file.stat().st_mode) == 0o640
 
 
 def test_create_with_empty_string(editor):
