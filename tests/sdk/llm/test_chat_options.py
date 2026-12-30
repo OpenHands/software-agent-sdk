@@ -28,6 +28,7 @@ class DummyLLM:
     # Align with LLM default; only emitted for models that support it
     prompt_cache_retention: str | None = "24h"
     openrouter_site_url: str = ""
+    session_headers: list[str] = field(default_factory=list)
     openrouter_app_name: str = ""
 
     def _openrouter_headers(self) -> dict[str, str]:
@@ -537,3 +538,19 @@ def test_chat_options_omits_openrouter_session_id_when_no_session():
     llm = DummyLLM(model="openrouter/meta/muse-glimmer-30b")
     out = select_chat_options(llm, user_kwargs={}, has_tools=True)
     assert "extra_body" not in out or "session_id" not in out.get("extra_body", {})
+
+
+def test_chat_options_emits_caller_declared_session_headers():
+    llm = DummyLLM(
+        model="openai/gpt-4o",
+        session_headers=["x-opencode-session", "X-Go-Session"],
+    )
+    out = select_chat_options(
+        llm,
+        user_kwargs={},
+        has_tools=False,
+        call_context=LLMCallContext(session_id="ses_custom"),
+    )
+    assert out["extra_headers"]["x-opencode-session"] == "ses_custom"
+    assert out["extra_headers"]["X-Go-Session"] == "ses_custom"
+    assert out["extra_headers"]["x-litellm-session-id"] == "ses_custom"

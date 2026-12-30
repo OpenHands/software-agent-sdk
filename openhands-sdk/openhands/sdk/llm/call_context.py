@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -112,6 +112,7 @@ def apply_llm_call_context(
     openrouter: bool = False,
     codex_subscription: bool = False,
     gateway_provider: LLMProvider | None = None,
+    session_headers: Sequence[str] = (),
 ) -> None:
     """Apply SDK-owned call context to provider request options in one place.
 
@@ -128,6 +129,10 @@ def apply_llm_call_context(
     ``codex_subscription`` sends the ``session-id`` and ``thread-id`` headers the
     Codex CLI sends. The ChatGPT Codex backend needs them to hold a conversation
     on one cache: with ``prompt_cache_key`` alone most calls start cold.
+
+    ``session_headers`` carries the conversation session id under additional
+    caller-declared header names, for providers that require a documented
+    per-session routing header such as ``x-opencode-session``.
     """
     if context.prompt_cache_key and supports_prompt_cache_key:
         options["prompt_cache_key"] = context.prompt_cache_key
@@ -137,6 +142,8 @@ def apply_llm_call_context(
             **existing,
             "x-litellm-session-id": context.session_id,
         }
+        for header in session_headers:
+            options["extra_headers"][header] = context.session_id
         if codex_subscription:
             options["extra_headers"]["session-id"] = context.session_id
             options["extra_headers"]["thread-id"] = context.session_id

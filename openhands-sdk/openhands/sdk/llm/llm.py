@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import os
+import re
 import threading
 import warnings
 from collections.abc import (
@@ -37,6 +38,7 @@ from pydantic import (
     PrivateAttr,
     SecretStr,
     computed_field,
+    field_validator,
     model_serializer,
     model_validator,
 )
@@ -194,6 +196,7 @@ from openhands.sdk.logger import ENV_LOG_DIR, get_logger
 
 
 logger = get_logger(__name__)
+_HTTP_HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 REASONING_EFFORT_LEVELS: tuple[str, ...] = (
     "none",
@@ -540,6 +543,15 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
         description="Optional HTTP headers to forward to LiteLLM requests.",
         json_schema_extra=field_meta(),
     )
+    session_headers: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Additional HTTP header names that should carry the per-conversation "
+            "session id on every LLM call (for example ['x-opencode-session']). "
+            "The session id is also sent as x-litellm-session-id."
+        ),
+        json_schema_extra=field_meta(),
+    )
     input_cost_per_token: float | None = Field(
         default=None,
         ge=0,
@@ -820,6 +832,16 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                 d["base_url"] = None  # Let LiteLLM use its default which includes /v1
 
         return d
+
+    @field_validator("session_headers")
+    @classmethod
+    def _validate_session_headers(cls, value: list[str]) -> list[str]:
+        for header in value:
+            if not _HTTP_HEADER_NAME.fullmatch(header):
+                raise ValueError(
+                    f"Invalid HTTP header name for session_headers: {header!r}"
+                )
+        return value
 
     @model_validator(mode="after")
     def _post_init(self):
