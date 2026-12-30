@@ -168,3 +168,15 @@ class TestExecuteCommandLoggingRedaction:
             assert "DEBUG=true" in caplog.text
             assert "image:latest" in caplog.text
             assert "docker" in caplog.text
+
+
+def test_execute_command_replaces_undecodable_output_bytes(tmp_path):
+    """Non-UTF-8 output is returned with replacement characters, not dropped."""
+    latin1_file = tmp_path / "latin1.txt"
+    latin1_file.write_bytes("caf\u00e9\n".encode("latin-1"))
+
+    result = execute_command(["cat", str(latin1_file)], print_output=False)
+
+    assert result.returncode == 0
+    assert result.stdout == "caf\ufffd\n"
+    assert result.stderr == ""
