@@ -291,7 +291,7 @@ class BashEventService:
         sig: signal.Signals,
     ) -> None:
         try:
-            os.killpg(os.getpgid(process.pid), sig)
+            os.killpg(process.pid, sig)
         except ProcessLookupError:
             pass
         except OSError as e:
