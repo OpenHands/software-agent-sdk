@@ -179,7 +179,11 @@ from openhands.sdk.llm.utils.image_inline import (
 from openhands.sdk.llm.utils.image_resize import maybe_resize_messages_for_provider
 from openhands.sdk.llm.utils.litellm_provider import LLMProvider
 from openhands.sdk.llm.utils.metrics import Metrics
-from openhands.sdk.llm.utils.model_features import ModelFeatures, get_features
+from openhands.sdk.llm.utils.model_features import (
+    ModelFeatures,
+    get_features,
+    is_anthropic_model,
+)
 from openhands.sdk.llm.utils.openhands_provider import (
     OPENHANDS_SYSTEM_IDENTITY,
     LiteLLMCallKwargs,
@@ -775,6 +779,9 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
     # Recursion guard: set on the refreshed copy so a still-failing key does not
     # loop. One refresh + one retry per call chain.
     _auth_refresh_attempted: bool = PrivateAttr(default=False)
+    # Whether the one-time "Anthropic model runs without prompt caching"
+    # diagnostic has already been emitted for this LLM instance.
+    _prompt_cache_warning_emitted: bool = PrivateAttr(default=False)
     model_config: ClassVar[ConfigDict] = ConfigDict(
         extra="ignore", arbitrary_types_allowed=True
     )
@@ -855,6 +862,7 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
                     self._tokenizer = None
 
         self._refresh_litellm_metadata()
+        self._warn_if_anthropic_prompt_caching_unavailable()
 
         logger.debug(
             f"LLM ready: model={self.model} base_url={self.base_url} "
@@ -862,6 +870,28 @@ class LLM(BaseModel, RetryMixin, NonNativeToolCallingMixin):
             f"temperature={self.temperature}"
         )
         return self
+
+    def _warn_if_anthropic_prompt_caching_unavailable(self) -> None:
+        """Warn once when an Anthropic model would silently run uncached."""
+        if self._prompt_cache_warning_emitted or not self.caching_prompt:
+            return
+        if self._model_features().supports_prompt_cache:
+            return
+        model_info = dict(self._model_info or {})
+        if not model_info.get("litellm_provider"):
+            provider = self._infer_model_info_provider()
+            if provider:
+                model_info["litellm_provider"] = provider
+        if not is_anthropic_model(self.model, model_info):
+            return
+
+        self._prompt_cache_warning_emitted = True
+        logger.warning(
+            "Prompt caching is enabled, but model %r is not recognized as "
+            "prompt-cache capable. Requests will run without prompt caching; "
+            "add an explicit capability override if this model supports it.",
+            self.model,
+        )
 
     def _refresh_litellm_metadata(self) -> None:
         call_kwargs = self._litellm_call_kwargs()

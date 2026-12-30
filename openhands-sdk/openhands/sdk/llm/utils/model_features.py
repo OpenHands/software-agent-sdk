@@ -129,6 +129,25 @@ def _real_litellm_provider(
     return provider
 
 
+def is_anthropic_model(
+    model: str | None, model_info: Mapping[str, Any] | None = None
+) -> bool:
+    """Return True when a model is served by Anthropic.
+
+    This is the shared heuristic used for prompt-cache capability detection:
+    an explicit upstream provider of ``anthropic``, a Claude model name, or an
+    Anthropic provider key in the model metadata all identify the model.
+    """
+    metadata = dict(model_info or {})
+    model_name = (model or "").lower()
+    return (
+        _real_litellm_provider(metadata) == "anthropic"
+        or "claude" in model_name
+        or "anthropic" in model_name
+        or "anthropic" in str(metadata.get("key", "")).lower()
+    )
+
+
 @cache
 def _normalized_supported_openai_params(
     model: str | None, provider_hint: str | None = None
@@ -420,11 +439,7 @@ def get_features(
     ):
         thinking = "none"
     explicit_cache = metadata.get("supports_prompt_caching")
-    cache = bool(explicit_cache) and (
-        _real_litellm_provider(metadata) == "anthropic"
-        or "claude" in (model or "").lower()
-        or "anthropic" in str(metadata.get("key", "")).lower()
-    )
+    cache = bool(explicit_cache) and is_anthropic_model(model, metadata)
     cache_key = (
         "supports_prompt_caching"
         if explicit_cache is False
