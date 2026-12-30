@@ -274,6 +274,21 @@ class TestTaskManager:
         assert resumed.conversation is not None
         assert resumed.conversation.state.id == original_uuid
 
+    def test_resume_running_task_raises(self, tmp_path):
+        """A task whose sub-agent is still running must not get a second one."""
+        manager, _ = _manager_with_parent(tmp_path)
+        register_builtins_agents()
+        task = manager._create_task(subagent_type="general-purpose", description=None)
+
+        with pytest.raises(ValueError, match="still running"):
+            manager._resume_task(resume=task.id, subagent_type="general-purpose")
+
+        assert manager._tasks[task.id].conversation is task.conversation
+
+        manager._evict_task(task)
+        resumed = manager._resume_task(resume=task.id, subagent_type="general-purpose")
+        assert resumed.conversation_id == task.conversation_id
+
     def test_default_agent_type(self, tmp_path):
         """'default' should return an agent without raising."""
         manager, _ = _manager_with_parent(tmp_path)
