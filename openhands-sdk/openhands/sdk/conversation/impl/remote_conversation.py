@@ -1307,7 +1307,10 @@ class RemoteConversation(BaseConversation):
             if event.id in replayed_ids:
                 replayed_ids.discard(event.id)
                 return
-            delivered_ids.add(event.id)
+            # Token deltas never enter REST history, so their IDs cannot
+            # prevent a replay and would accumulate for the entire conversation.
+            if not isinstance(event, StreamingDeltaEvent):
+                delivered_ids.add(event.id)
             composed_callback(event)
 
         def replay_missed_events() -> None:
