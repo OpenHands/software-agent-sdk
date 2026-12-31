@@ -415,7 +415,8 @@ def save_agent_profile(
     The path ``name`` is authoritative — it overrides any ``name`` in the body.
     The profile is secret-free at rest (#4017), so no cipher/encryption is
     involved. Returns 409 if creating a new profile would exceed
-    ``MAX_AGENT_PROFILES``.
+    ``MAX_AGENT_PROFILES``, or if ``name`` differs only in case from a stored
+    profile on a case-insensitive filesystem.
     """
     profile = _validate_profile_payload({**body, "name": name})
 
@@ -433,6 +434,8 @@ def save_agent_profile(
             f"Agent profile limit reached ({MAX_AGENT_PROFILES}). "
             "Delete a profile before saving a new one."
         )
+    except FileExistsError as e:
+        raise Conflict(str(e))
 
     logger.info(f"Saved agent profile '{name}'")
     return AgentProfileMutationResponse(

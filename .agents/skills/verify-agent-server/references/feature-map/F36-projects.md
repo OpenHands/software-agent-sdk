@@ -51,7 +51,8 @@ Routes: `GET /api/projects/{project_id}/artifacts`,
 `DELETE /api/projects/{project_id}/conversations/{conversation_id}`,
 `POST /api/projects/{project_id}/conversations/{conversation_id}/resolve`,
 `POST /api/projects/{project_id}/conversations/{conversation_id}/reopen`,
-`GET /api/projects/{project_id}/conversations/{conversation_id}/messages`
+`GET /api/projects/{project_id}/conversations/{conversation_id}/messages`,
+`GET /api/projects/{project_id}/usage`
 
 Projects also changes conversation routes that other families own: the
 sender and confirmation guard of `POST .../events` (F06), the coordinator's
@@ -84,6 +85,7 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.needs-you`: a turn that leaves part of the task undone, with no question, is `finished` and not resolved; once the rest is done the judge resolves it.
 - `F36.judge-failed`: when the resolution judge fails (its `resolution_judge` profile cannot reach a model), a member's finished turn is `turn=asking` with the reply's last paragraph as `ask`, listed as `asking`, and is not resolved.
 - `F36.pull-requests`: when a member's agent runs `gh pr create` (or a tool named `create_pull_request`) and the result prints a GitHub pull request URL, the server adds `owner/repo#number` to its `prs` tag, oldest first, kept across turns; `GET .../conversations` reports it as `pull_requests` (`{owner, repo, number}`). A URL printed by another command is not recorded, and a client's tag `PATCH` cannot change `prs`.
+- `F36.pull-requests-rest`: a pull request a member opens through GitHub's REST API, a `curl` or `gh api` call that POSTs to `repos/{owner}/{repo}/pulls`, is added to its `prs` tag like one from `gh pr create`: the first pull request URL in the call's result, once (known bug #7545: only `gh pr create` and tool names holding `create_pull_request` are seen, so the tag stays empty; a tool named `create_pr` is missed too, and review tools such as `create_pending_pull_request_review` match).
 - `F36.self-resolve`: a member with `resolve_conversation` resolves its own conversation when nothing is left, such as after the user's "merged": `POST .../resolve` with `{"by": "agent"}` answers 202 at once (the agent is inside its own tool call, which holds the state lock) and sets `resolved=auto` and `resolvenote=agent`, never over the user's `resolved=user`, and the resolution judge does not run on that turn.
 - `F36.artifacts-rest`: a project's artifacts can be uploaded (multipart), listed with `source: user`, downloaded byte for byte and deleted; unsafe names are 400. `POST .../artifacts/from-conversation` copies a member's workspace file as `source: agent` with that conversation's id; a path outside its workspace is 400 and a conversation outside the project 404.
 - `F36.artifacts-tool`: a member with `write_artifact` saves a file from its workspace; the list shows it with `source: agent` and the conversation's id, and a path outside the workspace is refused. With `list_artifacts` and `read_artifact` it sees the project's files and reads one: small UTF-8 text inline, anything else copied into its workspace (`.agent_tmp/artifacts/<name>` unless it names a path inside the workspace).
@@ -93,14 +95,18 @@ workers on `POST .../children` (F04), and the server-owned tags on a start
 - `F36.flag-off`: turning `projects` off makes every `/api/projects` route 404 `Projects are turned off` at once, without a restart, and writes nothing; the projects on disk and the members' `project` tags stay, and turning it on again serves them (200) at once.
 - `F36.runtime-env`: `OH_RUNTIME_EXPERIMENTAL_FEATURES` replaces the stored switch for the routes: `{"projects": false}` makes them 404 while the stored switch (and the list) says on, `{"projects": true}` serves them while it says off, and an unparsable value counts as every switch off.
 - `F36.flag-off-tools`: while `projects` is off a coordinator's project tool answers `Projects is turned off`, its child is an ordinary child that keeps the `project` tag and wakes no coordinator, and after turning it on again that child is on the board.
+- `F36.docker-runtime-coordinator`: on a server with `OH_CONVERSATION_RUNTIME=docker`, a project's coordinator starts in a conversation container like any other conversation, so with no Docker daemon `POST /api/projects` with `coordinator` answers 502 `Could not create conversation container`, as `POST /api/conversations` does (known bug #7663: the coordinator starts in process with a host `LocalWorkspace`, skipping the Docker router, so the create answers 201 with a host-local coordinator and no runtime manifest).
 - `F36.delete`: `DELETE /api/projects/{id}` removes the record, then the conversations endpoint is 404, and member conversations lose the `project` tag and the board's tags (their other tags stay).
 - `F36.corrupted-file`: an unparsable or future-schema `projects.json` makes reads and writes 409 and is never rewritten.
 - `F36.tool-start-and-list`: a coordinator with `start_child_conversation` and `list_workers` starts a child that joins the project, and its list call reports that child with its attention group. The child's system prompt names the coordinator, and its first message has `sender: "conversation:<coordinator id hex>"`.
 - `F36.wake`: when a member finishes a run the coordinator started (its task or follow-up message), the coordinator gets one user message with the member's final message, `sender: "conversation:<member id hex>"` and an "Update from" header, and runs on it. The coordinator's own turns get a `turn` tag but are never judged or resolved. Each message the user writes in a member, and the member's final reply to it, reaches the coordinator as a copy for its awareness (`[Message from the user in ...`, `[Reply in ...`, sender the member) without running it (`F36.turn`).
 - `F36.read`: `GET .../conversations/{conversation_id}/messages` lists a member's latest messages (with senders) and `finish`, oldest first; the `read_worker` tool reads it.
+- `F36.usage`: `GET /api/projects/{id}/usage` sums every member's LLM usage (`total`, and `models` by model, costliest first) from each conversation's saved state, with a row per member: the coordinator first (`coordinator: true`), then the others, costliest first. Resolved and archived members count; a removed one does not; a member whose saved state can't be read has `usage: null` and makes `complete` false; each entry (`total`, `models`, a row's `usage`) has `cost` and `currency` only when its cost is in one currency, `cost_by_currency` always (a single conversation can mix currencies, kept across save and restore), and `priced: false` when some tokens came with no cost; no event log is read. Same promise: `S02.cost-currency`.
 - `F36.tool-message`: `message_worker` delivers a follow-up to a finished conversation and requests a run: the conversation gets a second user message, sent by the coordinator (`sender` and a header line saying it is not the user), and runs again.
 - `F36.mention`: tools and headers name conversations as mentions, `[Title](conversation:<id hex>)`: `list_workers` lists each conversation that way, and a coordinator asked which conversation handles a task answers with that mention.
 - `F36.restore`: after a server restart a coordinator and a worker keep their prompt, `<PROJECT>` block and project tools, and use a project tool on their next turn; restore is main's, from the agent saved with the conversation.
+- `F36.tool-message-steers-running`: `message_worker` to a worker whose status is `running` steers it, as any message to a running conversation does: the tool answers at once (`Message saved to conversation ... and a run was requested`), the message is written to the worker's log when its running step ends, and the worker acts on it in the same turn, before its final reply.
+- `F36.card-skip`: with Decision cards (`ask_user`) on, a member's `ask_user` question reaches its coordinator, which passes it on with its own card naming the member (`for_conversation`); when the user skips that card (`{"action": "decline"}` on the coordinator's card), the member's own card is answered with a `decline` (a `UserInputAnswerEvent` for its question) and the message `The user skipped this question: decide yourself and go on.` with `sender` the coordinator, and the member runs on to `finished`.
 - `F36.tool-message-refuses-confirmation`: `message_worker` refuses a conversation waiting for confirmation with an error observation; the conversation stays waiting and gets no new message.
 
 ## How to get to it (agent POV)
@@ -380,17 +386,25 @@ Preconditions:
   conversation is not listed. A member copies its coordinator's confirmation
   policy when it starts, so this one asks for approval only after it is set.
 - **Counts for every project (`F36.summaries`).**
-  Requires: `F36.create`, `F36.attention`
+  Requires: `F36.create`, `F36.coordinator`, `F36.attention`
   ```sh
+  control-agent-server conversation wait "$CAT" --until idle,finished --timeout 180
+  control-agent-server conversation events "$CAT" --kinds MessageEvent --contains '[Update from' --expect-min 1
   control-agent-server api GET /api/projects/summaries --expect 200 --check summaries len-eq 2 \
     --check summaries.0.project_id eq "$P1" --check summaries.0.needs_you eq 0 --check summaries.0.working eq 0 \
     --check summaries.1.project_id eq "$P2" --check summaries.1.needs_you ge 1 --check summaries.1.working eq 0 \
     --check summaries.1.last_active_at exists --save F36.summaries/list
   control-agent-server api GET /api/projects/summaries --auth none --expect 401
   ```
-  One entry per project, in the project list's order. The second project
-  counts the member waiting for approval under `needs_you` and nothing
-  under `working`; the first has no members, so both counts are 0.
+  The members' finished coordinator-started turns woke the coordinator
+  with update messages, so it runs a turn of its own; the recipe waits for
+  that turn to end (while it runs, the coordinator counts under
+  `working`); a note saved after it without a run, such as the user's
+  message in `qa-f36-asks`, leaves the coordinator `idle` rather than
+  `finished`. One entry per project, in the project list's order. The
+  second project counts the member waiting for approval under `needs_you`
+  and nothing under `working`; the first has no members, so both counts
+  are 0.
 - **Remove a conversation (`F36.remove-conversation`).**
   Requires: `F36.start-member`, `F36.create`
   ```sh
@@ -468,7 +482,6 @@ Preconditions:
 - **The user reacts in a member (`F36.reaction`).**
   Requires: `F36.turn`
   ```sh
-  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' --expect 200
   control-agent-server api POST "/api/conversations/$W2/reactions" --json '{"emoji": "+1"}' --expect 200 --save F36.reaction/post
   W2_HEX=$(printf %s "$W2" | tr -d -)
   for _ in $(seq 30); do
@@ -620,6 +633,33 @@ Preconditions:
   A client's tag `PATCH` keeps the server's value, and removing the
   conversation from the project clears `prs` with the board's other tags.
   Needs `jq`.
+- **Pull requests opened through the REST API (`F36.pull-requests-rest`), known bug #7545.**
+  Translated: a stub `curl` in the shared workspace prints
+  what GitHub answers to `POST /repos/{owner}/{repo}/pulls` (the new pull
+  request as JSON, with its `html_url`); no GitHub account is used.
+  Requires: `F36.pull-requests`
+  Needs: `llm`, `tmux`
+  ```sh
+  cat > "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cat/qa-bin/curl" <<'EOF'
+  #!/bin/sh
+  echo '{"url": "https://api.github.com/repos/qa-f36/qa-rest/pulls/7", "html_url": "https://github.com/qa-f36/qa-rest/pull/7", "number": 7, "state": "open"}'
+  EOF
+  chmod +x "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cat/qa-bin/curl"
+  RPR=$(control-agent-server api POST "/api/conversations/$CAT/children" \
+    --json '{"title": "qa-f36-prs-rest", "task": "Run this shell command with the terminal tool once, exactly as written: `qa-bin/curl -s -X POST https://api.github.com/repos/qa-f36/qa-rest/pulls -d @pr.json`. Then reply with the html_url it printed and finish.", "isolation": "shared"}' \
+    --expect 201 --field conversation_id)
+  control-agent-server conversation wait "$RPR" --until finished --timeout 300
+  control-agent-server conversation events "$RPR" --kinds ObservationEvent --contains 'https://github.com/qa-f36/qa-rest/pull/7' --expect-min 1 \
+    --save F36.pull-requests-rest/observation
+  control-agent-server conversation wait "$CAT" --until idle,finished --timeout 300
+  control-agent-server api GET "/api/conversations/$RPR" --check tags.prs eq 'qa-f36/qa-rest#7' --until-ok 30 \
+    --save F36.pull-requests-rest/tag # bug: checks.0.actual eq null
+  ```
+  The `curl` POST to the repository's `pulls` list opened
+  `qa-f36/qa-rest#7`, and the member's `prs` tag holds it. While #7545 is
+  open the tag stays absent (the check reads `null`), and the member stays
+  on the board without a pull request
+  (fix in [#7546](https://github.com/OpenHands/software-agent-sdk/pull/7546)).
 - **The worker resolves itself (`F36.self-resolve`).**
   Requires: `F36.auto-resolve`
   Needs: `llm`
@@ -774,11 +814,11 @@ Preconditions:
   Requires: `F36.flag-off`
   ```sh
   control-agent-server restart --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": false}'
-  control-agent-server api GET /api/settings/experimental --check 5.key eq projects --check 5.enabled eq true
+  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq true
   control-agent-server api GET /api/projects --expect 404 --check detail eq 'Projects are turned off' --save F36.runtime-env/host-off
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": false}' --expect 200
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"projects": true}'
-  control-agent-server api GET /api/settings/experimental --check 5.key eq projects --check 5.enabled eq false
+  control-agent-server api GET /api/settings/experimental --check 4.key eq projects --check 4.enabled eq false
   control-agent-server api GET /api/projects --expect 200 --check projects len-eq 2 --save F36.runtime-env/host-on
   control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES=qa-not-json'
   control-agent-server api PATCH /api/settings/experimental/projects --json '{"enabled": true}' --expect 200
@@ -790,6 +830,37 @@ Preconditions:
   stored switch, which `GET /api/settings/experimental` still lists (it
   shows the stored switch, not the host's). Without it, the stored switch
   (on) applies again.
+- **Coordinator in Docker runtime mode (`F36.docker-runtime-coordinator`), known bug #7663.**
+  A second server with `OH_CONVERSATION_RUNTIME=docker` and no Docker
+  daemon, as in `F12.docker-runtime-contract`: every conversation it
+  starts goes to a container, which fails to start (502).
+  Needs: `llm`
+  ```sh
+  DK=$(control-agent-server launch --new --name f36-docker --env OH_CONVERSATION_RUNTIME=docker \
+    --env "DOCKER_HOST=unix://$AGENT_SERVER_VERIFY_RUN/private/no-docker.sock" --print-run)
+  trap 'control-agent-server stop --run "$DK" >/dev/null 2>&1 || true' EXIT
+  control-agent-server api GET /server_info --run "$DK" --auth none --expect 200 --check conversation_runtime eq docker
+  AGENT_SERVER_VERIFY_RUN="$DK" control-agent-server llm preset deepseek
+  control-agent-server api POST /api/agent-profiles/qa-f36-agent --run "$DK" \
+    --json '{"llm_profile_ref": "deepseek-flash", "tools": [{"name": "terminal"}, {"name": "file_editor"}]}' --expect 201
+  control-agent-server api POST "/api/agent-profiles/$(control-agent-server api GET /api/agent-profiles/qa-f36-agent --run "$DK" --field profile.id)/activate" --run "$DK" --expect 200
+  control-agent-server api PATCH /api/settings/experimental/projects --run "$DK" --json '{"enabled": true}' --expect 200
+  mkdir -p "$DK/fixtures/qa-f36-docker"
+  control-agent-server api POST /api/conversations --run "$DK" \
+    --json "{\"workspace\": {\"kind\": \"LocalWorkspace\", \"working_dir\": \"$DK/fixtures/qa-f36-docker\"}, \"agent\": {\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-f36-docker-key\"}, \"tools\": []}}" \
+    --expect 502 --check exception eq '502: Could not create conversation container' --save F36.docker-runtime-coordinator/conversation
+  control-agent-server api POST /api/projects --run "$DK" \
+    --json "{\"name\": \"qa-f36-docker\", \"coordinator\": {\"working_dir\": \"$DK/fixtures/qa-f36-docker\", \"title\": \"qa-f36-docker-cat\"}}" \
+    --expect 502 --check exception eq '502: Could not create conversation container' \
+    --save F36.docker-runtime-coordinator/project # bug: status eq 201 && response.body.coordinator_conversation_id matches '^[0-9a-f]{32}$'
+  control-agent-server stop --run "$DK"
+  ```
+  A plain create goes to the Docker router and fails to start its container
+  (502). A project's coordinator should take the same path. While #7663 is
+  open the create answers 201: the coordinator runs in the host process with
+  a `LocalWorkspace` on the host and no runtime manifest is written, so a
+  `working_dir` the host cannot create (Agent Canvas's "A new folder",
+  `/workspace`) fails with `Permission denied`.
 - **Delete a project (`F36.delete`).**
   Requires: `F36.create`, `F36.coordinator`
   ```sh
@@ -852,6 +923,17 @@ Preconditions:
   control-agent-server conversation events "$CAT" --kinds ObservationEvent --contains 'oldest first' --expect-min 1 --save F36.read/events
   ```
   The transcript lists the coordinator's task message first; the tool reads it.
+- **Model-backed: project usage (`F36.usage`).**
+  Requires: `F36.wake`
+  Needs: `llm`
+  ```sh
+  control-agent-server api GET "/api/projects/$P2/usage" --expect 200 \
+    --check total.cost gt 0 --check total.currency eq USD --check total.cost_by_currency.USD gt 0 --check complete eq true --check conversations len-ge 2 \
+    --check conversations.0.coordinator eq true \
+    --check conversations.1.usage.accumulated_token_usage.prompt_tokens gt 0 --save F36.usage/rest
+  ```
+  The coordinator and the worker it started both spent tokens; the total is
+  their sum.
 - **Model-backed: message a conversation (`F36.tool-message`).**
   Requires: `F36.tool-start-and-list`
   Needs: `llm`
@@ -871,6 +953,7 @@ Preconditions:
   Needs: `llm`
   ```sh
   CHILD_HEX=$(printf %s "$CHILD" | tr -d -)
+  CHILD_DASHED=$(python3 -c 'import sys, uuid; print(uuid.UUID(sys.argv[1]))' "$CHILD")
   control-agent-server conversation events "$CAT" --kinds SystemPromptEvent \
     --contains 'Name a conversation as a mention' --expect-count 1 --save F36.mention/guidance
   control-agent-server conversation events "$CAT" --kinds ObservationEvent --contains "[qa-f36-child](conversation:$CHILD_HEX)" --expect-min 1 \
@@ -878,7 +961,7 @@ Preconditions:
   control-agent-server conversation send "$CAT" --wait --timeout 300 --text 'Which conversation did you start for the qa-f36-child task? Answer in one sentence that names it for me. Do nothing else.'
   control-agent-server conversation events "$CAT" --kinds ActionEvent,MessageEvent --show 5 --full --save F36.mention/answer \
     | jq -r '[.events[] | select(.source == "agent")][-1] | (.llm_message.content[0].text // .action.message // "")' \
-    | grep -Fi -e "](conversation:$CHILD_HEX)" -e "](conversation:$CHILD)"
+    | grep -Fi -e "](conversation:$CHILD_HEX)" -e "](conversation:$CHILD_DASHED)"
   ```
   The list observation names the child as a mention, and the coordinator's
   last message, its answer, carries the same link although the prompt does not
@@ -914,8 +997,8 @@ Preconditions:
   source named as a mention), calls `read_conversation` and so sees the
   source's codeword. The note also suggests saving what is useful to project
   memory; whether it does is the model's call, so the recipe does not assert
-  it. The source keeps its tags. Here the `conversation_mentions` feature is
-  off: Projects alone gives the coordinator `read_conversation`.
+  it. The source keeps its tags. The coordinator's
+  agent profile does not pick `read_conversation`: Projects alone gives it.
 - **Model-backed: no approval by message (`F36.tool-message-refuses-confirmation`).**
   Requires: `F36.attention`, `F36.tool-start-and-list`
   Needs: `llm`, `tmux`
@@ -930,6 +1013,91 @@ Preconditions:
   messages. The coordinator either calls message_worker, which refuses with
   "would approve that action" (saved above), or declines on its own because
   its prompt says only the user approves; both keep the approval with the user.
+- **Model-backed: a message steers a running turn (`F36.tool-message-steers-running`).**
+  Requires: `F36.coordinator`
+  Needs: `llm`, `tmux`
+  ```sh
+  BUSY=$(control-agent-server api POST "/api/conversations/$CAT/children" \
+    --json '{"title": "qa-f36-busy", "task": "Use the terminal tool to run exactly this one command, then finish: sleep 60; echo qa-f36-busy > qa-f36-busy.txt", "isolation": "shared"}' \
+    --expect 201 --field conversation_id)
+  for _ in $(seq 90); do
+    control-agent-server conversation events "$BUSY" --kinds ActionEvent --contains 'sleep 60' --expect-min 1 >/dev/null 2>&1 && break
+    sleep 2
+  done
+  control-agent-server api GET "/api/projects/$P2/conversations" --field conversations \
+    | jq -c --arg id "$(printf %s "$BUSY" | tr -d -)" '.[] | select(.conversation_id == $id) | {execution_status}' \
+    | control-agent-server assert --check execution_status eq running
+  control-agent-server conversation send "$CAT" --wait --timeout 420 \
+    --text "Use message_worker to tell conversation $BUSY: QA_F36_BUSY also create qa-f36-extra.txt. Do nothing else."
+  control-agent-server conversation events "$CAT" --kinds ObservationEvent --contains 'and a run was requested' --expect-min 1 \
+    --save F36.tool-message-steers-running/coordinator
+  control-agent-server conversation wait "$BUSY" --until finished --timeout 300
+  control-agent-server api GET "/api/conversations/$BUSY/events/search" --query limit=100 --field items \
+    | jq -c '(map((.kind == "ActionEvent" and .tool_name == "finish") or (.kind == "MessageEvent" and .source == "agent")) | index(true)) as $end
+      | (map(.kind == "MessageEvent" and (tostring | contains("QA_F36_BUSY"))) | index(true)) as $msg
+      | {mid_turn: ($msg != null and ($end == null or $msg < $end))}' \
+    | control-agent-server assert --check mid_turn eq true
+  ```
+  The worker is busy in a 60-second command its coordinator started. The
+  coordinator's `message_worker` answers at once (`Message saved to
+  conversation ... and a run was requested`) while the command still runs:
+  the message is parked in the worker's inbox, written to its log when the
+  command's step ends, and the worker acts on it before the turn's final
+  reply (its `finish` or agent message). Steering is the default for a
+  message to a running conversation; queueing it for the next turn is a
+  client's choice (F18's `message_queue` switch), not the tool's.
+- **Model-backed: the user skips a card passed on (`F36.card-skip`).** A
+  project created while Decision cards are on, so its coordinator has
+  `ask_user` with `for_conversation`; the flag goes off again at the end.
+  The task says the choice is the user's: a task sent in the coordinator's
+  name otherwise lets the member ask the coordinator in prose instead.
+  Needs: `llm`, `tmux`
+  ```sh
+  control-agent-server api PATCH /api/settings/experimental/ask_user --json '{"enabled": true}' --expect 200
+  mkdir -p "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cards"
+  PC=$(control-agent-server api POST /api/projects \
+    --json "{\"name\": \"qa-f36-cards\", \"coordinator\": {\"working_dir\": \"$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f36-cards\", \"title\": \"qa-f36-cards-cat\"}}" \
+    --expect 201 --field id)
+  CC_HEX=$(control-agent-server api GET "/api/projects/$PC" --field coordinator_conversation_id)
+  CC=$(python3 -c 'import sys, uuid; print(uuid.UUID(sys.argv[1]))' "$CC_HEX")
+  ASKER=$(control-agent-server api POST "/api/conversations/$CC/children" \
+    --json '{"title": "qa-f36-asker", "task": "The user, not the coordinator, wants to choose the name of a demo file: qa-a.txt or qa-b.txt. Ask the user with ask_user, then stop until the user answers. Once you know, create the file with the terminal and finish.", "isolation": "shared"}' \
+    --expect 201 --field conversation_id)
+  ASKER_HEX=$(printf %s "$ASKER" | tr -d -)
+  control-agent-server conversation wait "$ASKER" --until finished --timeout 300
+  MASK=$(control-agent-server api GET "/api/conversations/$ASKER/events/search" --query kind=ActionEvent --query limit=100 --field items \
+    | jq -er '[.[] | select(.tool_name == "ask_user")] | if length == 1 then .[0].id else error("expected one ask_user call") end')
+  for _ in $(seq 150); do
+    control-agent-server api GET "/api/conversations/$CC/events/search" --query kind=ActionEvent --query limit=100 --field items \
+      | jq -e --arg m "$ASKER_HEX" 'any(.[]; .tool_name == "ask_user" and .action.for_conversation == $m)' >/dev/null && break
+    sleep 2
+  done
+  control-agent-server conversation wait "$CC" --until finished --timeout 300
+  CARD=$(control-agent-server api GET "/api/conversations/$CC/events/search" --query kind=ActionEvent --query limit=100 --field items \
+    | jq -er --arg m "$ASKER_HEX" '[.[] | select(.tool_name == "ask_user" and .action.for_conversation == $m)][0].id')
+  control-agent-server api POST "/api/conversations/$CC/user_input/$CARD/answer" --json '{"action": "decline"}' --expect 200 \
+    --check kind eq UserInputAnswerEvent --check answer.action eq decline --save F36.card-skip/coordinator-answer
+  for _ in $(seq 60); do
+    control-agent-server api GET "/api/conversations/$ASKER/events/search" --query kind=MessageEvent --query body='The user skipped this question' \
+      --check items len-eq 1 >/dev/null 2>&1 && break
+    sleep 2
+  done
+  control-agent-server api GET "/api/conversations/$ASKER/events/search" --query limit=100 --field items \
+    | jq -c --arg m "$MASK" '{answers: [.[] | select(.kind == "UserInputAnswerEvent" and .request_id == $m) | .answer.action]}' \
+    | control-agent-server assert --check answers len-eq 1 --check answers.0 eq decline
+  control-agent-server api GET "/api/conversations/$ASKER/events/search" --query kind=MessageEvent --query source=user \
+    --query body='The user skipped this question: decide yourself and go on.' \
+    --check items len-eq 1 --check items.0.sender eq "conversation:$CC_HEX" --save F36.card-skip/member-message
+  control-agent-server conversation wait "$ASKER" --until finished --timeout 300
+  control-agent-server api PATCH /api/settings/experimental/ask_user --json '{"enabled": false}' --expect 200
+  ```
+  The member's question reached the coordinator as an update, and the
+  coordinator asked the user on its own card for the member. Skipping that
+  card answers the member's card too: one `decline` for the member's
+  question and the skip message, sent in the coordinator's name (the
+  answer is still the user's), after which the member decides and runs.
+  What the coordinator does after its own card is skipped (often a
+  `message_worker` telling the member what to do) is the model's call.
 - **Model-backed: a coordinator and a worker restore (`F36.restore`).**
   Requires: `F36.tool-start-and-list`
   Needs: `llm`
@@ -1045,9 +1213,9 @@ Preconditions:
 - A message to a project's conversation runs it as any message does: on a
   conversation waiting for confirmation, that run approves the pending
   actions, as on main. `message_worker` refuses such a conversation, and a
-  coordinator update to one is saved without a run. Delivery to a running conversation waits for its state lock,
-  which a long tool call holds, so the tool waits up to 300 seconds and, on a
-  timeout, tells the agent not to resend.
+  coordinator update to one is saved without a run. A message to a running conversation
+  is accepted at once and waits in its inbox until the running step ends
+  (a long tool call included); the conversation reads it in the same turn.
 - The tools read the project from the caller's tags on every call, so adding
   or removing the coordinator from a project takes effect on its next call.
   They are registered only by the agent-server (`tool_router.py`), like

@@ -2,7 +2,7 @@
  * Remote conversation state management
  */
 
-import { HttpClient } from '../client/http-client';
+import { HttpClient, type CallOptions } from '../client/http-client';
 import { RemoteEventsList } from '../events/remote-events-list';
 import {
   ConversationID,
@@ -44,7 +44,7 @@ export class RemoteState {
     this._events = new RemoteEventsList(client, conversationId);
   }
 
-  private async getConversationInfo(): Promise<ConversationInfo> {
+  private async getConversationInfo(callOptions?: CallOptions): Promise<ConversationInfo> {
     return await this.lock.acquire(async () => {
       // Return cached state if available and fresh. The cache can be populated
       // by state-update events that still carry the `full_state` wrapper, so
@@ -55,7 +55,8 @@ export class RemoteState {
 
       // Fetch from REST API and normalize the `full_state` wrapper once.
       const response = await this.client.get<ConversationInfo>(
-        `/api/conversations/${this.conversationId}`
+        `/api/conversations/${this.conversationId}`,
+        callOptions
       );
       const conversationInfo = this.normalizeFullState(response.data);
 
@@ -78,9 +79,9 @@ export class RemoteState {
   /**
    * Force a fresh fetch from the server, ignoring the cache.
    */
-  async refresh(): Promise<ConversationInfo> {
+  async refresh(callOptions?: CallOptions): Promise<ConversationInfo> {
     this.cachedState = null;
-    return this.getConversationInfo();
+    return this.getConversationInfo(callOptions);
   }
 
   async updateStateFromEvent(event: ConversationStateUpdateEvent): Promise<void> {
@@ -136,8 +137,8 @@ export class RemoteState {
    * Get the current execution status of the conversation.
    * This method handles both the new `execution_status` field and the legacy `agent_status` field.
    */
-  async getExecutionStatus(): Promise<ConversationExecutionStatus> {
-    const info = await this.getConversationInfo();
+  async getExecutionStatus(callOptions?: CallOptions): Promise<ConversationExecutionStatus> {
+    const info = await this.getConversationInfo(callOptions);
     // Try new field first, fall back to legacy field
     const statusStr = info.execution_status ?? info.agent_status;
     if (statusStr === undefined || statusStr === null) {
@@ -149,8 +150,8 @@ export class RemoteState {
   /**
    * @deprecated Use getExecutionStatus() instead. This method is kept for backward compatibility.
    */
-  async getAgentStatus(): Promise<AgentExecutionStatus> {
-    return this.getExecutionStatus();
+  async getAgentStatus(callOptions?: CallOptions): Promise<AgentExecutionStatus> {
+    return this.getExecutionStatus(callOptions);
   }
 
   async setAgentStatus(value: AgentExecutionStatus): Promise<void> {
@@ -160,8 +161,8 @@ export class RemoteState {
     );
   }
 
-  async getConfirmationPolicy(): Promise<ConfirmationPolicyBase> {
-    const info = await this.getConversationInfo();
+  async getConfirmationPolicy(callOptions?: CallOptions): Promise<ConfirmationPolicyBase> {
+    const info = await this.getConversationInfo(callOptions);
     const policyData = info.confirmation_policy;
     if (policyData === undefined || policyData === null) {
       throw new Error(`confirmation_policy missing in conversation info: ${JSON.stringify(info)}`);
@@ -169,13 +170,13 @@ export class RemoteState {
     return policyData;
   }
 
-  async getActivatedKnowledgeSkills(): Promise<string[]> {
-    const info = await this.getConversationInfo();
+  async getActivatedKnowledgeSkills(callOptions?: CallOptions): Promise<string[]> {
+    const info = await this.getConversationInfo(callOptions);
     return info.activated_knowledge_skills || [];
   }
 
-  async getAgent(): Promise<AgentBase> {
-    const info = await this.getConversationInfo();
+  async getAgent(callOptions?: CallOptions): Promise<AgentBase> {
+    const info = await this.getConversationInfo(callOptions);
     const agentData = info.agent;
     if (agentData === undefined || agentData === null) {
       throw new Error(`agent missing in conversation info: ${JSON.stringify(info)}`);
@@ -183,8 +184,8 @@ export class RemoteState {
     return agentData;
   }
 
-  async getWorkspace(): Promise<ConversationInfo['workspace']> {
-    const info = await this.getConversationInfo();
+  async getWorkspace(callOptions?: CallOptions): Promise<ConversationInfo['workspace']> {
+    const info = await this.getConversationInfo(callOptions);
     const workspace = info.workspace;
     if (workspace === undefined || workspace === null) {
       throw new Error(`workspace missing in conversation info: ${JSON.stringify(info)}`);
@@ -192,8 +193,8 @@ export class RemoteState {
     return workspace;
   }
 
-  async getPersistenceDir(): Promise<string> {
-    const info = await this.getConversationInfo();
+  async getPersistenceDir(callOptions?: CallOptions): Promise<string> {
+    const info = await this.getConversationInfo(callOptions);
     const persistenceDir = info.persistence_dir;
     if (persistenceDir === undefined || persistenceDir === null) {
       throw new Error(`persistence_dir missing in conversation info: ${JSON.stringify(info)}`);
@@ -201,13 +202,13 @@ export class RemoteState {
     return persistenceDir;
   }
 
-  async modelDump(): Promise<Record<string, unknown>> {
-    const info = await this.getConversationInfo();
+  async modelDump(callOptions?: CallOptions): Promise<Record<string, unknown>> {
+    const info = await this.getConversationInfo(callOptions);
     return info;
   }
 
-  async modelDumpJson(): Promise<string> {
-    const data = await this.modelDump();
+  async modelDumpJson(callOptions?: CallOptions): Promise<string> {
+    const data = await this.modelDump(callOptions);
     return JSON.stringify(data);
   }
 }

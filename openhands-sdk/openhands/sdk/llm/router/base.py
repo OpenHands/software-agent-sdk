@@ -234,6 +234,8 @@ class RouterLLM(LLM):
         add_security_risk_prediction: bool = False,
         on_token: TokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs: Any,
     ) -> LLMResponse:
         return self._routed_llm(messages).generate(
@@ -244,6 +246,7 @@ class RouterLLM(LLM):
             add_security_risk_prediction=add_security_risk_prediction,
             on_token=on_token,
             call_context=call_context,
+            add_summary=add_summary,
             **kwargs,
         )
 
@@ -256,6 +259,8 @@ class RouterLLM(LLM):
         add_security_risk_prediction: bool = False,
         on_token: AnyTokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs: Any,
     ) -> LLMResponse:
         return await self._routed_llm(messages).agenerate(
@@ -266,6 +271,7 @@ class RouterLLM(LLM):
             add_security_risk_prediction=add_security_risk_prediction,
             on_token=on_token,
             call_context=call_context,
+            add_summary=add_summary,
             **kwargs,
         )
 
@@ -276,6 +282,8 @@ class RouterLLM(LLM):
         add_security_risk_prediction: bool = False,
         on_token: TokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs: Any,
     ) -> LLMResponse:
         return self._routed_llm(messages).completion(
@@ -284,6 +292,7 @@ class RouterLLM(LLM):
             add_security_risk_prediction=add_security_risk_prediction,
             on_token=on_token,
             call_context=call_context,
+            add_summary=add_summary,
             **kwargs,
         )
 
@@ -294,6 +303,8 @@ class RouterLLM(LLM):
         add_security_risk_prediction: bool = False,
         on_token: AnyTokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs: Any,
     ) -> LLMResponse:
         return await self._routed_llm(messages).acompletion(
@@ -302,6 +313,7 @@ class RouterLLM(LLM):
             add_security_risk_prediction=add_security_risk_prediction,
             on_token=on_token,
             call_context=call_context,
+            add_summary=add_summary,
             **kwargs,
         )
 
@@ -314,6 +326,8 @@ class RouterLLM(LLM):
         add_security_risk_prediction: bool = False,
         on_token: TokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs: Any,
     ) -> LLMResponse:
         return self._routed_llm(messages).responses(
@@ -324,6 +338,7 @@ class RouterLLM(LLM):
             add_security_risk_prediction=add_security_risk_prediction,
             on_token=on_token,
             call_context=call_context,
+            add_summary=add_summary,
             **kwargs,
         )
 
@@ -336,6 +351,8 @@ class RouterLLM(LLM):
         add_security_risk_prediction: bool = False,
         on_token: AnyTokenCallbackType | None = None,
         call_context: LLMCallContext | None = None,
+        *,
+        add_summary: bool = True,
         **kwargs: Any,
     ) -> LLMResponse:
         return await self._routed_llm(messages).aresponses(
@@ -346,6 +363,7 @@ class RouterLLM(LLM):
             add_security_risk_prediction=add_security_risk_prediction,
             on_token=on_token,
             call_context=call_context,
+            add_summary=add_summary,
             **kwargs,
         )
 

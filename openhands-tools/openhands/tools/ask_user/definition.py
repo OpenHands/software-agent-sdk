@@ -1,7 +1,7 @@
 """The ``ask_user`` tool: ask the user one question, with options."""
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 from pydantic import BaseModel, Field, model_validator
 from rich.text import Text
@@ -113,7 +113,8 @@ and one call per turn; do not repeat the question in a message.
 Calling this ends your turn, as finishing does: do the work that does not \
 depend on the answer first, then ask. Do not wait or ask again. The answer \
 arrives as the user's next message, starting with \
-"[Answer to your question" when they picked on the card."""
+"[Answer to your question" when they answered on the card. The user may \
+skip the question; then decide yourself and go on."""
 
 _FOR_CONVERSATION_DESCRIPTION = """
 
@@ -153,6 +154,17 @@ class AskUserTool(ToolDefinition[AskUserAction, AskUserObservation]):
     # Given by the ask_user feature, not picked in agent settings.
     user_selectable: ClassVar[bool] = False
     ends_turn: ClassVar[bool] = True
+
+    def action_from_arguments(self, arguments: dict[str, Any]) -> AskUserAction:
+        # Older saved actions can have duplicate labels. Only reject new calls.
+        action = super().action_from_arguments(arguments)
+        assert isinstance(action, AskUserAction)
+        labels = [option.label.strip().casefold() for option in action.options]
+        if len(set(labels)) != len(labels):
+            raise ValueError(
+                "Two options have the same label; give each option its own."
+            )
+        return action
 
     @classmethod
     def create(

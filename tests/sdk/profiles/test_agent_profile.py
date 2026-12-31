@@ -1021,3 +1021,38 @@ def test_openhands_profile_preserves_all_available_llm_profiles_marker() -> None
     )
 
     assert profile.available_llm_profile_refs == "all"
+
+
+def test_sandbox_permission_level_defaults_to_none_and_older_payloads_load() -> None:
+    profile = validate_agent_profile(
+        {"schema_version": 4, "name": "p", "llm_profile_ref": "default"}
+    )
+
+    assert profile.sandbox_permission_level is None
+
+
+@pytest.mark.parametrize("agent_kind", ["openhands", "acp"])
+def test_sandbox_permission_level_round_trips_without_a_sandbox_spec(
+    agent_kind: str,
+) -> None:
+    payload: dict[str, object] = {
+        "agent_kind": agent_kind,
+        "name": "p",
+        "sandbox_permission_level": "read_only",
+    }
+    if agent_kind == "openhands":
+        payload["llm_profile_ref"] = "default"
+
+    profile = validate_agent_profile(payload)
+
+    assert profile.sandbox_permission_level == "read_only"
+    assert profile.sandbox is None
+    assert profile.sandbox_grouping_strategy is None
+    assert validate_agent_profile(profile.model_dump(mode="json")) == profile
+
+
+def test_sandbox_permission_level_rejects_an_empty_value() -> None:
+    with pytest.raises(ValidationError):
+        validate_agent_profile(
+            {"name": "p", "llm_profile_ref": "default", "sandbox_permission_level": ""}
+        )

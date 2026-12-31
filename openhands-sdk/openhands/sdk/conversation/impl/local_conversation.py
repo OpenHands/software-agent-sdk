@@ -6,14 +6,14 @@ import json
 import os
 import threading
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from datetime import datetime
 from os import getenv
 from pathlib import Path, PurePath
 from typing import Any, Final, TypeGuard, cast
+from uuid import UUID
 
-from openhands.sdk.agent.acp_agent import ACPAgent
+from openhands.sdk.agent.acp_agent import ACP_LAST_PROMPT_USER_MESSAGE_ID, ACPAgent
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.stream_context import StreamProgressCallbackType
 from openhands.sdk.context.condenser import CondenserBase, LLMSummarizingCondenser
@@ -22,6 +22,12 @@ from openhands.sdk.context.prompts.prompt import render_template
 from openhands.sdk.context.view import View
 from openhands.sdk.conversation.base import BaseConversation
 from openhands.sdk.conversation.cancellation import CancellationToken
+from openhands.sdk.conversation.condensation import (
+    RECOVERABLE_BY_CONDENSATION,
+    acondense_if_needed,
+    condense_if_needed,
+    request_condensation,
+)
 from openhands.sdk.conversation.event_store import ROOT_PARENT_ID, EventLog
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.secret_registry import SecretRegistry, SecretValue
@@ -53,6 +59,8 @@ from openhands.sdk.event import (
     AgentErrorEvent,
     Condensation,
     CondensationRequest,
+    ConfirmationDecision,
+    ConfirmationDecisionEvent,
     Event,
     EventID,
     InterruptEvent,
@@ -63,11 +71,6 @@ from openhands.sdk.event import (
     ReactionEvent,
     UserRejectObservation,
 )
-from openhands.sdk.event.ask_user import (
-    AskUserAnswerEvent,
-    answer_message_text,
-    find_pending_ask_back,
-)
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.message_edit import message_text
@@ -75,6 +78,11 @@ from openhands.sdk.event.reaction import (
     check_reaction_emoji,
     find_reaction_target,
     reaction_target_text,
+)
+from openhands.sdk.event.user_input import (
+    UserInputAnswerEvent,
+    answer_message_text,
+    find_pending_user_input_back,
 )
 from openhands.sdk.hooks import (
     HookConfig,
@@ -157,7 +165,9 @@ from openhands.sdk.trajectory.capture import (
     captured,
     suppress_capture,
 )
+from openhands.sdk.user_input import UserInputAnswer
 from openhands.sdk.utils.cipher import Cipher
+from openhands.sdk.utils.datetime import utc_now
 from openhands.sdk.utils.pydantic_secrets import client_context
 from openhands.sdk.utils.redact import (
     redact_text_secrets,
@@ -169,7 +179,6 @@ from openhands.sdk.workspace import LocalWorkspace
 
 logger = get_logger(__name__)
 
-ACP_LAST_PROMPT_USER_MESSAGE_ID = "acp_last_prompt_user_message_id"
 ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID = "acp_inflight_prompt_user_message_id"
 ACP_SUPERSEDE_INFLIGHT_PROMPT = "acp_supersede_inflight_prompt"
 _RUNTIME_MCP_TIMEOUT_SECS = 30
@@ -178,6 +187,16 @@ _INBOX_POLL_SECS = 0.05
 ACP_STOP_HOOK_FEEDBACK_PREFIX = "[Stop hook feedback]"
 
 ASK_AGENT_LLM_USAGE_ID: Final[str] = "ask-agent-llm"
+
+
+@contextlib.contextmanager
+def _recording_run_error() -> Iterator[None]:
+    """Record a run failure best-effort: a failed write (e.g. a full disk) must
+    not replace the error being reported."""
+    try:
+        yield
+    except Exception:
+        logger.exception("Failed to record the conversation run error")
 
 
 def _agent_already_surfaced_error(events: Sequence[Event], since: int = 0) -> bool:
@@ -296,6 +315,7 @@ class LocalConversation(BaseConversation):
     _mcp_startup_budget: float | None
     _late_mcp_lock: threading.Lock
     _late_mcp_ready: list[threading.Event]
+    _failed_mcp_servers: set[str]
     _mcp_config_from_parent: bool
     _llm_call_context: LLMCallContext
 
@@ -420,6 +440,7 @@ class LocalConversation(BaseConversation):
         self._cleanup_initiated = False
         self._late_mcp_lock = threading.Lock()
         self._late_mcp_ready = []
+        self._failed_mcp_servers = set()
         self._cleanup_complete = False
         self._trajectory: TrajectoryCapture | None = None
         self._arun_task = None
@@ -427,9 +448,11 @@ class LocalConversation(BaseConversation):
         # Counts pause() calls; run()/arun() compare it with the value they saw
         # when called (see _start_running).
         self._pause_requests = 0
+        self._navigation_count = 0
+        self._submitted_messages = 0
         self._step_holds_state_lock = False
         # Messages sent while a step holds the state lock, saved when it ends.
-        self._inbox: list[tuple[Message, str | None]] = []
+        self._inbox: list[tuple[Message, str | None, UUID | None]] = []
         self._inbox_lock = threading.Lock()
         self._pause_pending = False
 
@@ -571,8 +594,8 @@ class LocalConversation(BaseConversation):
                 self._state.append_event(e)
             else:
                 e = self._state._stamp_parent_id(e)
-                self._state.append_event(e)
-                self._trajectory.event(e)
+                index = self._state.append_event(e)
+                self._trajectory.event(e, event_index=index, state=self._state)
 
         def _track_last_user_message(e):
             # Track user MessageEvent IDs here so hook callbacks (which may
@@ -590,6 +613,8 @@ class LocalConversation(BaseConversation):
         # for their results. They join the log once every call is answered:
         # nothing may sit between a tool call and its result. In memory only.
         self._pending_reactions: list[ReactionEvent] = []
+        # The thread and events of a batch being settled (see _settled_batch).
+        self._settling: tuple[int, list[Event]] | None = None
 
         def _flush_pending_reactions(e):
             if not self._pending_reactions or not isinstance(e, ObservationBaseEvent):
@@ -600,9 +625,7 @@ class LocalConversation(BaseConversation):
             for reaction in pending:
                 # Restamped: the log's order is also its timestamp order.
                 self._on_event(
-                    reaction.model_copy(
-                        update={"timestamp": datetime.now().isoformat()}
-                    )
+                    reaction.model_copy(update={"timestamp": utc_now().isoformat()})
                 )
 
         callback_list = list(callbacks) if callbacks else []
@@ -640,7 +663,21 @@ class LocalConversation(BaseConversation):
             self._visualizer = None
 
         # Compose the base callback chain (visualizer -> default -> user callbacks)
-        base_callback = BaseConversation.compose_callbacks(composed_list)
+        notify_all = BaseConversation.compose_callbacks(composed_list)
+        self._settled_observers: list[ConversationCallbackType] = (
+            [self._visualizer.on_event] if self._visualizer else []
+        ) + callback_list
+
+        def base_callback(e: Event) -> None:
+            settling = self._settling
+            if settling is None or settling[0] != threading.get_ident():
+                notify_all(e)
+                return
+            _default_callback(e)
+            settling[1].append(e)
+            _track_last_user_message(e)
+            _flush_pending_reactions(e)
+
         self._base_callback = base_callback  # Store for _ensure_plugins_loaded
 
         # Defer all hook setup to _ensure_plugins_loaded() for consistency
@@ -722,6 +759,7 @@ class LocalConversation(BaseConversation):
             str(self._state.id),
             resumed=len(self._state.events) > 0,
             delegated=_parent_llm_call_context is not None,
+            state=self._state,
         )
         atexit.register(self.close)
         self._start_observability_span(
@@ -1223,7 +1261,7 @@ class LocalConversation(BaseConversation):
             event_count = len(source_events)
 
         fork_conv._trajectory = TrajectoryCapture.for_conversation(
-            str(fork_id), resumed=False
+            str(fork_id), resumed=False, state=fork_conv._state
         )
         if fork_conv._trajectory is not None:
             fork_conv._trajectory.fork(str(self.id), from_event_id)
@@ -1253,6 +1291,7 @@ class LocalConversation(BaseConversation):
         with self._state:
             if event_id is not None and event_id not in self._state.events:
                 raise ValueError(f"Unknown event_id: {event_id}")
+            self._navigation_count += 1
             self._state.leaf_event_id = event_id  # autosaves base_state.json
             # Mark an explicit empty HEAD so it is not misread as a legacy/unset
             # leaf (which would resolve back to the last event). See
@@ -1833,6 +1872,7 @@ class LocalConversation(BaseConversation):
             try:
                 tools.extend(future.result())
             except Exception as exc:
+                self._failed_mcp_servers.add(name)
                 logger.warning(
                     "MCP server startup failed for %s; continuing without its "
                     "tools: %s",
@@ -1880,6 +1920,7 @@ class LocalConversation(BaseConversation):
             try:
                 tools = started.result()
             except Exception as exc:
+                self._failed_mcp_servers.add(name)
                 logger.warning(
                     "MCP server startup failed for %s; continuing without its "
                     "tools: %s",
@@ -1939,8 +1980,10 @@ class LocalConversation(BaseConversation):
         """Add modern MCP servers to this conversation without legacy session reuse.
 
         Raises:
-            ValueError: The servers cannot be added (SSE transport, a name the
-                agent already has, or an agent without OpenHands MCP support).
+            ValueError: The servers cannot be added (SSE transport, the name of
+                a server that is running or starting, or an agent without
+                OpenHands MCP support). A configured server whose startup failed
+                can be added again; that retries it with the given config.
             MCPServerStartError: A server failed to start; nothing is added and
                 the servers already started are closed. ``server_name`` names
                 it and the original error is the ``__cause__``.
@@ -1957,7 +2000,7 @@ class LocalConversation(BaseConversation):
                 )
 
         with self._state:
-            duplicates = mcp_config.keys() & self.agent.mcp_config.keys()
+            duplicates = self._running_mcp_servers() & mcp_config.keys()
             if duplicates:
                 raise ValueError(f"MCP server already exists: {sorted(duplicates)}")
             agent_ready = self._agent_ready
@@ -1985,7 +2028,7 @@ class LocalConversation(BaseConversation):
                     ) from exc
 
         with self._state:
-            duplicates = mcp_config.keys() & self.agent.mcp_config.keys()
+            duplicates = self._running_mcp_servers() & mcp_config.keys()
             if duplicates:
                 self._close_runtime_tools(runtime_tools)
                 raise ValueError(f"MCP server already exists: {sorted(duplicates)}")
@@ -1998,11 +2041,21 @@ class LocalConversation(BaseConversation):
                 self._close_runtime_tools(runtime_tools)
                 raise
             self.agent = self._state.agent = updated_agent
+            self._failed_mcp_servers.difference_update(mcp_config)
             if started:
                 self._state.runtime_mcp_servers = [
                     *self._state.runtime_mcp_servers,
-                    *mcp_config,
+                    *(
+                        n
+                        for n in mcp_config
+                        if n not in self._state.runtime_mcp_servers
+                    ),
                 ]
+
+    def _running_mcp_servers(self) -> set[str]:
+        """Configured servers, minus those whose startup failed: adding one of
+        those again retries it with the given config."""
+        return self.agent.mcp_config.keys() - self._failed_mcp_servers
 
     def _mcp_start_failure_reason(self, exc: Exception) -> str:
         """One line saying why a server did not start, without its secrets."""
@@ -2267,12 +2320,14 @@ class LocalConversation(BaseConversation):
             self.llm_registry.add(llm)
             registered.add(llm.usage_id)
 
-    def _replace_agent_llm(self, new_llm: LLM) -> None:
+    def _llm_switch_lock(self) -> contextlib.AbstractContextManager[object]:
         # Tool-triggered switches may run on a worker while the run loop holds
         # the state lock awaiting that tool; re-acquiring would deadlock (#3485).
         skip_lock = self._step_holds_state_lock and not self._state.owned()
-        lock = contextlib.nullcontext() if skip_lock else self._state
-        with lock:
+        return contextlib.nullcontext() if skip_lock else self._state
+
+    def _replace_agent_llm(self, new_llm: LLM) -> None:
+        with self._llm_switch_lock():
             update: dict[str, object] = {"llm": new_llm}
             update["condenser"] = self._condenser_for_switched_llm(
                 self.agent.llm,
@@ -2372,6 +2427,69 @@ class LocalConversation(BaseConversation):
                 self.llm_registry.remove(usage_id)
             self.llm_registry.add(new_llm)
         self._replace_agent_llm(new_llm)
+
+    def switch_reasoning_effort(self, effort: str | None) -> None:
+        """Switch this conversation's reasoning effort.
+
+        ACP uses the session's effort options and requires a concrete value.
+        For native LLMs, ``None`` clears the configured effort. A
+        :class:`RouterLLM` must be pinned; onl        :class:`RM is updated.
+
+        Raises:
+            ValueError: If there is no switchable model, the level is unsupported,
+                or an ACP conversation was given no effort.
+            TimeoutError: If a live ACP switch exceeds ``acp_prompt_timeout``.
+        """
+        if isinstance(self.agent, ACPAgent):
+            if effort is None:
+                raise ValueError("ACP reasoning effort requires a non-empty value.")
+            self.switch_acp_effort(effort)
+            return
+        with self._llm_switch_lock():
+            agent_llm = self.agent.llm
+            router = agent_llm if isinstance(agent_llm, RouterLLM) else None
+            route_name = router.selection.manual_route_name if router else None
+            if router is not None and route_name is None:
+                raise ValueError("Pin a model route before switching reasoning effort.")
+            llm = (
+                router.llms_for_routing[route_name]
+                if router is not None and route_name is not None
+                else agent_llm
+            )
+            available = (
+                () if isinstance(llm, RouterLLM) else llm.available_reasoning_efforts()
+            )
+            if not available:
+                raise ValueError(
+                    "The current model does not support configurable reasoning effort."
+                )
+            if effort is not None and effort not in available:
+                levels = ", ".join(available)
+                raise ValueError(
+                    f"Reasoning effort {effort!r} is not supported for the current "
+                    f"model. Available efforts: {levels}"
+                )
+
+            updated = llm.model_copy(update={"reasoning_effort": effort})
+            if router is None or route_name is None:
+                self.switch_llm(updated)
+                return
+
+            # Usage IDs can be shared; don't replace a slot owned by another LLM.
+            registered = self.llm_registry.usage_to_llm.get(llm.usage_id)
+            if registered is None or registered is llm:
+                self.llm_registry.remove(llm.usage_id)
+                self.llm_registry.add(updated)
+            self._replace_agent_llm(
+                router.model_copy(
+                    update={
+                        "llms_for_routing": {
+                            **router.llms_for_routing,
+                            route_name: updated,
+                        }
+                    }
+                )
+            )
 
     def switch_profile(self, profile_name: str) -> None:
         """Switch the agent's LLM to a profile loaded from disk.
@@ -2544,7 +2662,12 @@ class LocalConversation(BaseConversation):
 
     @observe(name="conversation.send_message")
     @captured
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        message_id: UUID | None = None,
+    ) -> None:
         """Send a message to the agent.
 
         Returns without waiting for a running step. A message sent while a
@@ -2557,6 +2680,8 @@ class LocalConversation(BaseConversation):
                    message origin in multi-agent scenarios. For example, when
                    one agent delegates to another, the sender can be set to
                    identify which agent is sending the message.
+            message_id: Optional id for the saved message event. A message
+                   whose id is already in the conversation is not saved again.
         """
         # ACPAgent startup can take much longer than a normal send_message()
         # round-trip because it launches and initializes a subprocess-backed
@@ -2572,13 +2697,13 @@ class LocalConversation(BaseConversation):
             "Only user messages are allowed to be sent to the agent."
         )
         if self._park_or_lock_state(
-            lambda: self._inbox.append((message, sender)),
+            lambda: self._inbox.append((message, sender, message_id)),
         ):
             return
         try:
             if not self._step_holds_state_lock:
                 self._drain_inbox()
-            self._append_user_message(message, sender)
+            self._append_user_message(message, sender, message_id)
         finally:
             self._state.release()
 
@@ -2604,8 +2729,8 @@ class LocalConversation(BaseConversation):
             with self._inbox_lock:
                 if not self._inbox:
                     return
-                message, sender = self._inbox.pop(0)
-            self._append_user_message(message, sender)
+                message, sender, message_id = self._inbox.pop(0)
+            self._append_user_message(message, sender, message_id)
 
     def _apply_pending_pause(self) -> None:
         """Pause now if a pause was requested while the step held the lock."""
@@ -2613,6 +2738,7 @@ class LocalConversation(BaseConversation):
             pending, self._pause_pending = self._pause_pending, False
         if pending:
             with self._state:
+                self._pause_requests += 1
                 self._pause_now()
 
     def _pause_now(self) -> None:
@@ -2631,8 +2757,13 @@ class LocalConversation(BaseConversation):
         """Whether a pause is waiting for the running step to end."""
         return self._pause_pending
 
-    def _append_user_message(self, message: Message, sender: str | None) -> None:
+    def _append_user_message(
+        self, message: Message, sender: str | None, message_id: UUID | None
+    ) -> None:
+        event_id = str(message_id or uuid.uuid4())
         with self._state:
+            if event_id in self._state.events:
+                return  # sent again under the same id
             if self._state.execution_status in (
                 ConversationExecutionStatus.FINISHED,
                 ConversationExecutionStatus.STUCK,
@@ -2665,12 +2796,15 @@ class LocalConversation(BaseConversation):
                     self._state.activated_knowledge_skills.extend(activated_skill_names)
 
             user_msg_event = MessageEvent(
+                id=event_id,
                 source="user",
                 llm_message=message,
                 activated_skills=activated_skill_names,
                 extended_content=extended_content,
                 sender=sender,
             )
+            # Internal retry nudges can also have source="user".
+            self._submitted_messages += 1
             self._on_event(user_msg_event)
 
     def react(
@@ -2726,55 +2860,34 @@ class LocalConversation(BaseConversation):
                 self._on_event(event)
         return event
 
-    def answer_ask(
-        self,
-        ask_id: EventID,
-        option_index: int | None = None,
-        text: str | None = None,
-    ) -> tuple[AskUserAnswerEvent, Message]:
-        """Record the user's answer to the agent's pending ``ask_user`` question.
+    def answer_user_input(
+        self, request_id: EventID, answer: UserInputAnswer
+    ) -> tuple[UserInputAnswerEvent, Message]:
+        """Record the user's answer to the pending request for their input.
 
-        Saves an :class:`AskUserAnswerEvent` (what a client shows on the card)
+        Saves a :class:`UserInputAnswerEvent` (what a client shows on the card)
         and returns it with the message that carries the answer to the agent.
         The caller sends that message (``send_message``) and runs the agent;
-        that message is what closes the question, so until it is saved the
-        question stays pending and an answer can be sent again. Writing in
-        the chat instead needs none of this: any message of the user's closes
-        the question.
+        that message is what closes the request, so until it is saved the
+        request stays pending and an answer can be sent again. Writing in the
+        chat instead needs none of this: any message of the user's closes the
+        request.
 
         Raises:
-            ValueError: ``ask_id`` is not the pending question, the option does
-                not exist, or the answer has neither an option nor text.
+            ValueError: ``request_id`` is not the pending request, or the
+                answer does not fit it.
         """
         with self._state:
-            pending = find_pending_ask_back(self._state.walk_back())
-            if pending is None or pending.ask_id != ask_id:
-                raise ValueError("That question is not waiting for an answer.")
-            if option_index is not None and not (
-                0 <= option_index < len(pending.option_labels)
-            ):
-                raise ValueError(
-                    f"The question has {len(pending.option_labels)} options; "
-                    f"there is no option {option_index}."
-                )
-            words = (text or "").strip() or None
-            event = AskUserAnswerEvent(
-                ask_id=ask_id,
-                option_index=option_index,
-                option_label=(
-                    None
-                    if option_index is None
-                    else pending.option_labels[option_index]
-                ),
-                text=words,
-            )
-            event = cast(AskUserAnswerEvent, self._state._stamp_parent_id(event))
+            pending = find_pending_user_input_back(self._state.walk_back())
+            if pending is None or pending.request_id != request_id:
+                raise ValueError("That request is not waiting for an answer.")
+            answer.check(pending.request.request)
+            event = UserInputAnswerEvent(request_id=request_id, answer=answer)
+            event = cast(UserInputAnswerEvent, self._state._stamp_parent_id(event))
             self._on_event(event)
         message = Message(
             role="user",
-            content=[
-                TextContent(text=answer_message_text(pending, option_index, words))
-            ],
+            content=[TextContent(text=answer_message_text(pending, answer))],
         )
         return event, message
 
@@ -2845,6 +2958,48 @@ class LocalConversation(BaseConversation):
                 queued.append(event.id)
         self._signal_pickup(queued[::-1])
 
+    _step_view: View | None = None
+
+    @property
+    def agent_view(self) -> View:
+        """The view the agent builds its LLM messages from in this step.
+
+        This is ``state.view``, unless the condenser returned its own ``View``
+        for the current step, which applies to that one request and is not
+        written to the event log.
+        """
+        return self._step_view if self._step_view is not None else self._state.view
+
+    @contextlib.contextmanager
+    def _agent_step_scope(self, view: View | None) -> Iterator[None]:
+        # A custom condenser can filter one request without changing the log.
+        self._step_view = view
+        try:
+            yield
+        except RECOVERABLE_BY_CONDENSATION as e:
+            if not request_condensation(e, self._state, self.agent, self._on_event):
+                raise
+        finally:
+            self._step_view = None
+
+    def _run_one_step(self) -> None:
+        result = condense_if_needed(self._state, self.agent)
+        if isinstance(result, Condensation):
+            self._on_event(result)
+            return
+        with self._agent_step_scope(result):
+            self.agent.step(self, on_event=self._on_event, on_token=self._on_token)
+
+    async def _arun_one_step(self) -> None:
+        result = await acondense_if_needed(self._state, self.agent)
+        if isinstance(result, Condensation):
+            self._on_event(result)
+            return
+        with self._agent_step_scope(result):
+            await self.agent.astep(
+                self, on_event=self._on_event, on_token=self._on_token
+            )
+
     @observe(name="conversation.run")
     def run(self) -> None:
         """Runs the conversation until the agent finishes.
@@ -2866,12 +3021,22 @@ class LocalConversation(BaseConversation):
             ConversationRunError: If an error is raised during the run, such
                 as an LLM error.
         """
+        self._run_with_capture()
+
+    @observe(name="conversation.run")
+    def _run_goal_attempt(self, goal_start: tuple[int, int]) -> None:
+        self._run_with_capture(goal_start)
+
+    def _run_with_capture(self, goal_start: tuple[int, int] | None = None) -> None:
         with (
             llm_call_context_scope(self._llm_call_context),
             capture_run(self._trajectory, self._execution_status),
         ):
             try:
-                self._run()
+                if goal_start is None:
+                    self._run()
+                else:
+                    self._run(goal_start)
             finally:
                 if self._turn_signals:
                     send_turn_finished(str(self._state.id))
@@ -2879,16 +3044,29 @@ class LocalConversation(BaseConversation):
     def _execution_status(self) -> str:
         return self._state.execution_status.value
 
-    def _run(self) -> None:
+    def _run(self, goal_start: tuple[int, int] | None = None) -> None:
         """Implement :meth:`run` inside the active LLM context scope."""
-        pause_requests_at_call = self._pause_requests
+        from openhands.sdk.conversation.goal._confirmation import (
+            _require_confirmation_off,
+            _require_no_pending_actions,
+        )
+
+        pause_requests_at_call = (
+            self._pause_requests if goal_start is None else goal_start[0]
+        )
         # Ensure agent is fully initialized (loads plugins and initializes agent)
         self._ensure_agent_ready()
         self._wait_for_late_mcp_tools()
         self._cancel_token = CancellationToken()
 
         with self._state:
-            started = self._start_running(pause_requests_at_call)
+            if goal_start is not None:
+                _require_confirmation_off(self._state)
+                if self._navigation_count == goal_start[1]:
+                    _require_no_pending_actions(self._state.active_branch())
+            started = (
+                goal_start is None or self._navigation_count == goal_start[1]
+            ) and self._start_running(pause_requests_at_call)
 
         iteration = 0
         _run_start_event_count = len(self._state.events)
@@ -2905,12 +3083,22 @@ class LocalConversation(BaseConversation):
                     ]:
                         break
 
+                    if goal_start is not None:
+                        if self._navigation_count != goal_start[1]:
+                            self._pause_now()
+                            break
+                        if self._pause_requests != pause_requests_at_call:
+                            break
+
                     # Handle stop hooks on FINISHED
                     if (
                         self._state.execution_status
                         == ConversationExecutionStatus.FINISHED
                     ):
-                        if find_pending_ask_back(self._state.walk_back()) is not None:
+                        if (
+                            find_pending_user_input_back(self._state.walk_back())
+                            is not None
+                        ):
                             break
                         if self._hook_processor is not None:
                             should_stop, feedback = self._hook_processor.run_stop(
@@ -2958,9 +3146,7 @@ class LocalConversation(BaseConversation):
                     self._step_holds_state_lock = True
                     try:
                         self._signal_queued_messages()
-                        self.agent.step(
-                            self, on_event=self._on_event, on_token=self._on_token
-                        )
+                        self._run_one_step()
                     finally:
                         self._step_holds_state_lock = False
                     self._drain_inbox()
@@ -3026,7 +3212,7 @@ class LocalConversation(BaseConversation):
                         )
                         break
         except LLMAuthenticationError as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 self._state.transition(
                     ConversationExecutionStatus.ERROR, "LLM authentication failed"
                 )
@@ -3040,10 +3226,15 @@ class LocalConversation(BaseConversation):
                     )
                 )
             raise ConversationRunError(
-                self._state.id, e, persistence_dir=self._state.persistence_dir
+                self._state.id,
+                e,
+                persistence_dir=self._state.persistence_dir,
+                conversation_error=_latest_conversation_error(
+                    self._state.events, _run_start_event_count
+                ),
             ) from e
         except Exception as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 self._state.transition(
                     ConversationExecutionStatus.ERROR,
                     f"run failed with {type(e).__name__}",
@@ -3172,7 +3363,10 @@ class LocalConversation(BaseConversation):
                         self._state.execution_status
                         == ConversationExecutionStatus.FINISHED
                     ):
-                        if find_pending_ask_back(self._state.walk_back()) is not None:
+                        if (
+                            find_pending_user_input_back(self._state.walk_back())
+                            is not None
+                        ):
                             break
                         hook_processor = self._hook_processor
                         if hook_processor is not None and (
@@ -3295,11 +3489,7 @@ class LocalConversation(BaseConversation):
                         last_user_message_id = self._state.last_user_message_id
                         try:
                             self._signal_queued_messages()
-                            await self.agent.astep(
-                                self,
-                                on_event=self._on_event,
-                                on_token=self._on_token,
-                            )
+                            await self._arun_one_step()
                         finally:
                             self._step_holds_state_lock = False
                         self._drain_inbox()
@@ -3607,7 +3797,7 @@ class LocalConversation(BaseConversation):
                 )
                 self._on_event(InterruptEvent())
         except LLMAuthenticationError as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 self._state.transition(
                     ConversationExecutionStatus.ERROR, "LLM authentication failed"
                 )
@@ -3621,10 +3811,15 @@ class LocalConversation(BaseConversation):
                     )
                 )
             raise ConversationRunError(
-                self._state.id, e, persistence_dir=self._state.persistence_dir
+                self._state.id,
+                e,
+                persistence_dir=self._state.persistence_dir,
+                conversation_error=_latest_conversation_error(
+                    self._state.events, _run_start_event_count
+                ),
             ) from e
         except Exception as e:
-            with self._state:
+            with _recording_run_error(), self._state:
                 updated_agent_state = dict(self._state.agent_state)
                 updated_agent_state.pop(ACP_INFLIGHT_PROMPT_USER_MESSAGE_ID, None)
                 updated_agent_state.pop(ACP_SUPERSEDE_INFLIGHT_PROMPT, None)
@@ -3695,32 +3890,149 @@ class LocalConversation(BaseConversation):
             else None
         )
 
+    def respond_to_confirmation(
+        self, accept: bool, reason: str = "User rejected the action"
+    ) -> None:
+        """Answer the tool calls waiting for confirmation with your decision.
+
+        Records the decision with :meth:`decide_pending_actions`. Accepting
+        then runs the conversation, as :meth:`run` does, and returns when that
+        run returns. Rejecting gives each waiting call a
+        ``UserRejectObservation`` with ``reason`` and leaves the conversation
+        idle, without running it.
+        """
+        self.decide_pending_actions(accept, reason)
+        if accept:
+            self.run()
+
+    def decide_pending_actions(
+        self, approve: bool, reason: str = "User rejected the action"
+    ) -> ConfirmationDecisionEvent | None:
+        """Record a caller's decision on the tool calls waiting for confirmation.
+
+        Saves a :class:`ConfirmationDecisionEvent` naming exactly the waiting
+        calls. It records what the caller allowed, not what ran: the calls'
+        own observations and errors show that. A rejection then rejects the
+        same calls as :meth:`reject_pending_actions` does. An approval only
+        records the decision; the next ``run()`` executes the calls, as
+        without it. Returns the saved event, or ``None`` when no call is
+        waiting for confirmation or this exact batch's approval is already
+        recorded.
+
+        For a rejection, callbacks see the decision only once it and every
+        rejection are appended to the event log and the in-memory status has
+        changed.
+        """
+        with self._state:
+            pending = ConversationState.get_unmatched_actions(
+                self._state.active_branch()
+            )
+            event: ConfirmationDecisionEvent | None = None
+            if (
+                pending
+                and self._state.execution_status
+                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+                and not (approve and self._approval_recorded(pending))
+            ):
+                event = ConfirmationDecisionEvent(
+                    decision=(
+                        ConfirmationDecision.APPROVED
+                        if approve
+                        else ConfirmationDecision.REJECTED
+                    ),
+                    action_ids=[action.id for action in pending],
+                )
+                event = cast(
+                    ConfirmationDecisionEvent, self._state._stamp_parent_id(event)
+                )
+            if approve:
+                if event is not None:
+                    self._on_event(event)
+            else:
+                self._reject_actions(pending, reason, decision=event)
+            return event
+
+    def _approval_recorded(self, pending: list[ActionEvent]) -> bool:
+        """Whether an approval of exactly ``pending`` follows those calls."""
+        action_ids = [action.id for action in pending]
+        unseen = set(action_ids)
+        for event in self._state.walk_back():
+            if (
+                isinstance(event, ConfirmationDecisionEvent)
+                and event.decision == ConfirmationDecision.APPROVED
+                and event.action_ids == action_ids
+            ):
+                return True
+            unseen.discard(event.id)
+            if not unseen:
+                return False
+        return False
+
     def reject_pending_actions(self, reason: str = "User rejected the action") -> None:
         """Reject all pending actions from the agent.
 
         This is a non-invasive method to reject actions between run() calls.
-        Also clears the agent_waiting_for_confirmation flag.
+        Also clears the agent_waiting_for_confirmation flag. It records no
+        :class:`ConfirmationDecisionEvent`, as it also serves automatic
+        rejections; use :meth:`respond_to_confirmation` for a caller's
+        explicit rejection.
         """
-        pending_actions = ConversationState.get_unmatched_actions(
-            self._state.active_branch()
-        )
-
         with self._state:
-            # Always clear the agent_waiting_for_confirmation flag
-            if (
-                self._state.execution_status
-                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
-            ):
-                self._state.transition(
-                    ConversationExecutionStatus.IDLE, "pending actions rejected"
-                )
+            self._reject_actions(
+                ConversationState.get_unmatched_actions(self._state.active_branch()),
+                reason,
+            )
 
-            if not pending_actions:
+    @contextlib.contextmanager
+    def _settled_batch(self) -> Iterator[None]:
+        """Append the block's events at once; announce them when it completes.
+
+        Must be called while holding ``self._state``. Each event is appended
+        to the event log as it is emitted. Event callbacks and the visualizer
+        see none of the block's events, including state updates published
+        through ``_on_event``, until the block completes: by then every event
+        record is appended and the in-memory state reflects the whole batch.
+        The base-state snapshot (for example ``execution_status``) is still
+        written later, when the state lock is released, as usual.
+
+        This is not a transaction. An event that fails to append raises at
+        once; records appended before it stay in the log, and none of the
+        block is announced. A nested block joins the outer batch. Callbacks
+        run after the batch is released, so they may emit events as usual.
+        """
+        thread = threading.get_ident()
+        if self._settling is not None and self._settling[0] == thread:
+            yield
+            return
+        batch: list[Event] = []
+        self._settling = (thread, batch)
+        try:
+            yield
+        finally:
+            self._settling = None
+        for event in batch:
+            for observer in self._settled_observers:
+                observer(event)
+
+    def _reject_actions(
+        self,
+        pending: Sequence[ActionEvent],
+        reason: str,
+        decision: ConfirmationDecisionEvent | None = None,
+    ) -> None:
+        """Record ``decision``, reject ``pending`` and leave confirmation.
+
+        Must be called while holding ``self._state``. Every event record is
+        appended before any callback sees one (see :meth:`_settled_batch`),
+        and the in-memory status changes last, once each call has its
+        rejection.
+        """
+        with self._settled_batch():
+            if decision is not None:
+                self._on_event(decision)
+            if not pending:
                 logger.warning("No pending actions to reject")
-                return
-
-            for action_event in pending_actions:
-                # Create rejection observation
+            for action_event in pending:
                 rejection_event = UserRejectObservation(
                     action_id=action_event.id,
                     tool_name=action_event.tool_name,
@@ -3736,6 +4048,13 @@ class LocalConversation(BaseConversation):
                 )
                 self._on_event(rejection_event)
                 logger.info(f"Rejected pending action: {action_event} - {reason}")
+            if (
+                self._state.execution_status
+                == ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+            ):
+                self._state.transition(
+                    ConversationExecutionStatus.IDLE, "pending actions rejected"
+                )
 
     def _emit_orphaned_action_errors(self) -> None:
         """Emit ``AgentErrorEvent`` for actions that have no observation.
@@ -3860,7 +4179,7 @@ class LocalConversation(BaseConversation):
             self._close()
         finally:
             if self._trajectory is not None:
-                self._trajectory.close()
+                self._trajectory.close(self._state)
 
     @captured
     def _close(self) -> None:

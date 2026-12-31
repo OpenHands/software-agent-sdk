@@ -70,6 +70,7 @@ Routes: `POST /api/mcp/test`, `POST /api/mcp/oauth/start`,
 - `F19.conversation-mcp-add-before-init`: on a conversation without a first message the route only records the server (no process, fast answer), with `env` values encrypted by the settings API decrypted for the child and stored encrypted in `base_state.json`; the first message connects it like any configured server.
 - `F19.conversation-mcp-add-errors`: an unknown conversation is 404, a server name the agent already has and an SSE server are 400 with the reason, a server without `command`/`url`, an unknown field and a non-UUID id are 422, none of them changes the agent's `mcp_config`, and a disabled server is stored without being spawned.
 - `F19.conversation-mcp-add-start-failure`: a server that cannot start (a command that exits at once) is refused with the route's 400 naming the server and the cause (`Could not start MCP server <name>: Connection closed`) and is not added.
+- `F19.conversation-mcp-add-retry-failed`: a configured server whose startup failed is not a duplicate: `POST /api/conversations/{conversation_id}/mcp` with its name retries it with the new config (200), the agent stores the new config, and the model's next request offers its tools; a running server's name stays 400. Same promise: `S09.runtime-add-retry-failed`.
 - `F19.conversation-mcp-add-restart`: a server added at runtime is still in the conversation's agent after a restart, and the tools the agent already called keep working under the same names (`qa-f19-rs_qa_echo`, prefixed even as the agent's only server).
 - `F19.conversation-mcp-slow-start`: a conversation whose stdio server delays its handshake by 8 s is created within a few seconds, the server is spawned, and the agent's first model request waits for it and offers its tools; the agent's call returns its result.
 - `F19.conversation-mcp-late-failure`: a server that fails after the startup budget costs only its own tools: the conversation starts at once, the first step waits for the failure, the other server's tools are offered, the run finishes and the log names the failed server.
@@ -1250,6 +1251,8 @@ Preconditions:
   Each refusal leaves the agent's `mcp_config` as it was; the disabled
   server is stored with `enabled: false` and its command never runs; deleting
   the conversation stops the child the add started.
+  A configured server whose startup failed is not a duplicate
+  (`F19.conversation-mcp-add-retry-failed`).
 - **A server that cannot start (`F19.conversation-mcp-add-start-failure`).**
   The command exits at once, so the MCP connection closes during the
   handshake. The SDK raises `MCPServerStartError` and the route answers its
@@ -1263,6 +1266,37 @@ Preconditions:
   ```
   The 400's `detail` names the server and the cause, and the server is not
   added (`agent.mcp_config` keeps no `qa-f19-dies`).
+- **Retry a server that failed to start (`F19.conversation-mcp-add-retry-failed`).**
+  The agent is configured with `qa-f19-rf` as `/bin/true`, which exits at
+  once, so its startup fails on the first message and the conversation
+  goes on without it. Adding `qa-f19-rf` again with the F19 stdio fixture
+  retries it; the stub then calls its tool.
+  ```sh
+  RF_STUB=$(control-agent-server fixture llm-stub --name qa-f19-rf-stub --step 'tool:finish:{"message":"QA_F19_RF_ONE"}' \
+    --step 'tool:qa-f19-rf_qa_echo:{"text":"retried"}' --step 'tool:finish:{"message":"QA_F19_RF_TWO"}' --print-path)
+  RF_AGENT=$(jq -nc --arg b "$RF_STUB/v1" '{llm: {model: "openai/qa-stub", api_key: "qa-stub-key", base_url: $b, num_retries: 0}, tools: [], mcp_config: {"qa-f19-rf": {command: "/bin/true"}}}')
+  RF_MCP=$(control-agent-server fixture mcp-server --name qa-f19-rf | jq -c .mcp_server)
+  RFCID=$(control-agent-server conversation start --body-json "$(jq -nc --argjson a "$RF_AGENT" '{agent: $a}')" --no-autotitle --prompt 'First.' --print-id)
+  control-agent-server conversation wait "$RFCID" --until finished --timeout 90
+  control-agent-server sink read --name qa-f19-rf-stub --expect-min 1 --expect-max 1
+  control-agent-server sink read --name qa-f19-rf-stub --contains qa_echo --expect-max 0
+  control-agent-server api POST "/api/conversations/$RFCID/mcp" --json "$(jq -nc --argjson s "$RF_MCP" '{mcp_servers: {"qa-f19-rf": $s}}')" \
+    --expect 200 --check success eq true --save F19.conversation-mcp-add-retry-failed/retry
+  control-agent-server api GET "/api/conversations/$RFCID" --check agent.mcp_config.qa-f19-rf.command eq "$PY" \
+    --save F19.conversation-mcp-add-retry-failed/get
+  control-agent-server api POST "/api/conversations/$RFCID/mcp" --json "$(jq -nc --argjson s "$RF_MCP" '{mcp_servers: {"qa-f19-rf": $s}}')" \
+    --expect 400 --check detail contains 'MCP server already exists' --save F19.conversation-mcp-add-retry-failed/running-duplicate
+  control-agent-server conversation send "$RFCID" --text 'Again.' --wait --until finished --timeout 90
+  control-agent-server sink read --name qa-f19-rf-stub --contains '"name": "qa-f19-rf_qa_echo"' --expect-min 2
+  control-agent-server conversation events "$RFCID" --kinds ObservationEvent --contains QA_MCP_ECHO:retried --expect-kind ObservationEvent \
+    --save F19.conversation-mcp-add-retry-failed/observation
+  control-agent-server api DELETE "/api/conversations/$RFCID" --expect 200 --quiet
+  ```
+  The first turn's model request offers no MCP tool (the server never
+  started), the retry answers 200 and replaces the stored `/bin/true`
+  config, the same add a second time is 400 because the server now runs,
+  and the next turn calls `qa-f19-rf_qa_echo`, which returns
+  `QA_MCP_ECHO:retried`.
 - **Added servers after a restart (`F19.conversation-mcp-add-restart`).**
   The stub calls the added tool, finishes, and after a restart and a new
   message calls the same tool again.

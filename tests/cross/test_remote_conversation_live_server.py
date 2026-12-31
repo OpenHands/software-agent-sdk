@@ -16,7 +16,7 @@ import time
 import zipfile
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,10 +39,13 @@ from websockets.sync.client import connect
 from openhands.agent_server.config import Config, load_config
 from openhands.agent_server.session_protocol import MAX_FRAME_BYTES
 from openhands.sdk import LLM, Agent, AgentContext, Conversation, Message, TextContent
+from openhands.sdk.agent import ACPAgent
 from openhands.sdk.conversation import RemoteConversation
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.exceptions import WebSocketConnectionError
+from openhands.sdk.conversation.goal import run_goal
+from openhands.sdk.conversation.goal.prompts import JUDGE_SYSTEM_PROMPT
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -57,13 +60,14 @@ from openhands.sdk.event import (
     SecurityAnalysisEvent,
     SystemPromptEvent,
 )
-from openhands.sdk.event.ask_user import find_pending_ask
 from openhands.sdk.event.error_classification import ErrorClassification, FailureKind
+from openhands.sdk.event.user_input import find_pending_user_input
 from openhands.sdk.git.exceptions import GitCommandError
 from openhands.sdk.git.utils import run_git_command
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.io.local import LocalFileStore
 from openhands.sdk.llm import MessageToolCall
+from openhands.sdk.llm.router import RouterLLM
 from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
 from openhands.sdk.skills import Skill
@@ -417,7 +421,7 @@ def test_pending_question_blocks_goal_resume_over_http(
         with httpx.Client(base_url=server_env["host"], timeout=15) as client:
             client.post(path, json={"objective": "Ship the fix"}).raise_for_status()
             assert interrupted.wait(15)
-            assert find_pending_ask(conversation.state.events) is not None
+            assert find_pending_user_input(conversation.state.events) is not None
             assert not marker.exists()
             response = client.post(f"{path}/resume")
             assert response.status_code == 400
@@ -425,10 +429,110 @@ def test_pending_question_blocks_goal_resume_over_http(
             conversation.send_message("Use the flag")
             client.post(f"{path}/resume").raise_for_status()
             assert completed.wait(15)
-            assert find_pending_ask(conversation.state.events) is None
+            assert find_pending_user_input(conversation.state.events) is None
             assert marker.exists()
     finally:
         conversation.close()
+
+
+@pytest.mark.parametrize("driver", ["remote_sdk", "server"])
+@pytest.mark.parametrize(
+    ("context", "initial"), [(False, False), (True, False), (True, True)]
+)
+def test_blocked_goal_prompt(server_env, monkeypatch, driver, context, initial):
+    # A second audit would pass. It must wait for an actual second attempt.
+    judge = TestLLM.from_messages(
+        [
+            Message(role="assistant", content=[TextContent(text=text)])
+            for text in (
+                '{"score":0,"complete":false,"missing":"tests"}',
+                '{"score":1,"complete":true,"missing":""}',
+            )
+        ]
+    )
+
+    agent_llm = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text="attempt")])] * 2
+    )
+
+    def complete(self, messages, tools=None, **kwargs):
+        if messages[0].content[0] == TextContent(text=JUDGE_SYSTEM_PROMPT):
+            return judge.completion(messages, tools, **kwargs)
+        if tools:
+            return agent_llm.completion(messages, tools, **kwargs)
+        return TestLLM.from_messages(
+            [Message(role="assistant", content=[TextContent(text="Title")])]
+        ).completion(messages, tools, **kwargs)
+
+    async def acomplete(self, messages, tools=None, **kwargs):
+        return complete(self, messages, tools, **kwargs)
+
+    monkeypatch.setattr(LLM, "completion", complete)
+    monkeypatch.setattr(LLM, "acompletion", acomplete)
+    stops = Queue()
+
+    def on_event(event):
+        if isinstance(event, ConversationStateUpdateEvent) and event.key == "goal":
+            if not event.value["active"]:
+                stops.put(event.value)
+
+    blocked = "Ship" if initial else "Outstanding: tests"
+    command = python_command(
+        "import json, sys; text = json.load(sys.stdin)['message']; "
+        f"sys.exit(2 if {blocked!r} in text else 0)"
+    )
+    hooks = [HookDefinition(command=command)]
+    if context:
+        hooks.insert(
+            0,
+            HookDefinition(
+                command=python_command('print(\'{"additionalContext": "note"}\')')
+            ),
+        )
+    workspace = RemoteWorkspace(
+        host=server_env["host"], working_dir=str(server_env["workspace_path"])
+    )
+    with (
+        closing(
+            Conversation(
+                agent=Agent(
+                    llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[]
+                ),
+                workspace=workspace,
+                callbacks=[on_event],
+                visualizer=None,
+                hook_config=HookConfig(user_prompt_submit=[HookMatcher(hooks=hooks)]),
+            )
+        ) as conversation,
+        httpx.Client(base_url=server_env["host"], timeout=15) as client,
+    ):
+        if driver == "remote_sdk":
+            with pytest.raises(RuntimeError, match="UserPromptSubmit"):
+                run_goal(conversation, "Ship", judge, max_iterations=2)
+            assert judge.call_count == agent_llm.call_count == (0 if initial else 1)
+            return
+
+        path = f"/api/conversations/{conversation.id}/goal"
+        client.post(
+            path, json={"objective": "Ship", "max_iterations": 2}
+        ).raise_for_status()
+        stop = stops.get(timeout=15)
+        assert stop["status"] == "interrupted"
+        assert (
+            stop["iteration"]
+            == judge.call_count
+            == agent_llm.call_count
+            == (0 if initial else 1)
+        )
+        client.post(f"{path}/resume").raise_for_status()
+        done = stops.get(timeout=15)
+        if initial:
+            assert done["status"] == "interrupted"
+            assert done["iteration"] == judge.call_count == agent_llm.call_count == 0
+            return
+        assert (done["status"], done["iteration"]) == ("complete", 2)
+        assert judge.call_count == 2
+        assert agent_llm.call_count == 2
 
 
 def test_recovery_provenance_served_over_http_and_websocket(server_env):
@@ -1328,6 +1432,9 @@ def test_remote_conversation_over_real_server(server_env, patched_llm):
     # Lifecycle inspection/reprovision is available without a Docker backend.
     runtime_url = f"{server_env['host']}/api/conversations/{conv.id}/runtime"
     with httpx.Client() as client:
+        info = client.get(f"{server_env['host']}/api/conversations/{conv.id}")
+        info.raise_for_status()
+        assert info.json()["run_active"] is False
         before = client.get(runtime_url)
         before.raise_for_status()
         assert before.json() == {
@@ -1508,6 +1615,96 @@ def test_remote_conversation_created_from_agent_settings(server_env):
 
     assert conversation.agent.llm.model == "settings-model"
     conversation.close()
+
+
+def test_unified_reasoning_effort_switch_on_acp_over_http(server_env, monkeypatch):
+    monkeypatch.setenv("FAKE_ACP_EFFORT", "1")
+    acp_server = Path(__file__).parents[1] / "sdk/agent/fake_acp_models_server.py"
+    conversation = Conversation(
+        agent=ACPAgent(acp_command=[sys.executable, str(acp_server)]),
+        workspace=RemoteWorkspace(
+            host=server_env["host"], working_dir=str(server_env["workspace_path"])
+        ),
+        visualizer=None,
+    )
+    with closing(conversation), httpx.Client(base_url=server_env["host"]) as client:
+        url = f"/api/conversations/{conversation.id}"
+        switch = f"{url}/switch_reasoning_effort"
+        legacy = f"{url}/switch_acp_effort"
+
+        assert client.post(switch, json={"effort": None}).status_code == 400
+        client.post(switch, json={"effort": "low"}).raise_for_status()
+        assert client.get(url).raise_for_status().json()["current_effort"] == "low"
+
+        conversation.send_message("Hello")
+        conversation.run()
+        info = client.get(url).raise_for_status().json()
+        assert info["current_effort"] == "low"
+        assert {option["value"] for option in info["available_efforts"]} == {
+            "low",
+            "high",
+        }
+
+        assert client.post(switch, json={"effort": "none"}).status_code == 400
+        client.post(switch, json={"effort": "high"}).raise_for_status()
+        assert client.get(url).raise_for_status().json()["current_effort"] == "high"
+
+        assert client.post(legacy, json={"effort": None}).status_code == 422
+        client.post(legacy, json={"effort": "low"}).raise_for_status()
+        assert client.get(url).raise_for_status().json()["current_effort"] == "low"
+
+
+def test_reasoning_effort_switch_on_pinned_route_over_http(server_env):
+    router = RouterLLM(
+        llms_for_routing={
+            "reasoning": LLM(
+                model="reasoning-model",
+                usage_id="reasoning",
+                capability_overrides={"supports_reasoning_effort": True},
+                reasoning_effort="medium",
+            ),
+            "other": LLM(
+                model="other-model",
+                usage_id="other",
+                capability_overrides={"supports_reasoning_effort": False},
+            ),
+        },
+        last_selected_route_name="reasoning",
+    ).with_manual_route("reasoning")
+    conversation = Conversation(
+        agent=Agent(llm=router, tools=[]),
+        workspace=RemoteWorkspace(
+            host=server_env["host"], working_dir=str(server_env["workspace_path"])
+        ),
+        visualizer=None,
+    )
+    with closing(conversation):
+        assert isinstance(conversation, RemoteConversation)
+        url = f"{server_env['host']}/api/conversations/{conversation.id}"
+
+        def effort_info():
+            response = httpx.get(url).raise_for_status().json()
+            return response["current_effort"], {
+                option["value"] for option in response["available_efforts"]
+            }
+
+        current, options = effort_info()
+        assert current == "medium"
+        assert {"low", "high"} <= options
+        effort_url = f"{url}/switch_reasoning_effort"
+        httpx.post(effort_url, json={"effort": "high"}).raise_for_status()
+        assert effort_info()[0] == "high"
+
+        conversation.switch_routed_llm("other")
+        assert effort_info() == (None, set())
+        assert httpx.post(effort_url, json={"effort": "low"}).status_code == 400
+
+        conversation.resume_auto_llm_routing()
+        assert effort_info() == (None, set())
+        assert httpx.post(effort_url, json={"effort": "low"}).status_code == 400
+
+        conversation.switch_routed_llm("reasoning")
+        assert effort_info()[0] == "high"
 
 
 def test_openai_chat_completions_gateway_over_real_server(
@@ -2567,6 +2764,30 @@ def test_long_conversation_full_state_fits_session_frame(server_env):
         assert len(persisted["stats"]["usage_to_metrics"]["agent"]["costs"]) == len(
             metrics.costs
         )
+
+
+def test_message_sent_twice_under_one_id_is_saved_once(server_env, patched_llm):
+    agent = Agent(llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[])
+    workspace = RemoteWorkspace(
+        host=server_env["host"], working_dir="/tmp/workspace/project"
+    )
+    conv: RemoteConversation = Conversation(agent=agent, workspace=workspace)
+    message_id = uuid4()
+    try:
+        conv.send_message("Say hello", message_id=message_id)
+        conv.run()
+        conv.send_message("Say hello", message_id=message_id)
+
+        with httpx.Client(base_url=server_env["host"]) as client:
+            found = client.get(
+                f"/api/conversations/{conv.id}/events/search",
+                params={"source": "user", "kind": "MessageEvent"},
+            )
+            info = client.get(f"/api/conversations/{conv.id}")
+        assert [e["id"] for e in found.json()["items"]] == [str(message_id)]
+        assert info.json()["execution_status"] == "finished"
+    finally:
+        conv.close()
 
 
 def test_ask_agent_usage_is_in_conversation_info_at_once(server_env, patched_llm):
@@ -4411,3 +4632,58 @@ def test_runtime_added_mcp_tools_keep_their_names_after_server_restart(
     assert [
         (event["tool_name"], event["observation"]["is_error"]) for event in observations
     ] == [("docs_fetch", False), ("docs_fetch", False)]
+
+
+@pytest.mark.parametrize(
+    ("activity", "done", "limit", "expected"),
+    [
+        ("message", True, 2, "complete"),
+        ("message", False, 1, "capped"),
+        ("message", False, 2, "new_input"),
+        ("pause", True, 2, "complete"),
+        ("pause", False, 2, "paused"),
+        ("interrupt", False, 2, "paused"),
+    ],
+)
+def test_remote_judge_blocks_only_stale_corrections(
+    server_env, patched_llm, monkeypatch, activity, done, limit, expected
+):
+    from openhands.sdk.conversation.goal import GoalOutcome, controller
+
+    workspace = RemoteWorkspace(
+        host=server_env["host"], working_dir=str(server_env["workspace_path"])
+    )
+    verdict = json.dumps({"score": int(done), "complete": done, "missing": "tests"})
+    judge = TestLLM.from_messages(
+        [Message(role="assistant", content=[TextContent(text=verdict)])]
+    )
+    audit = controller.judge_goal
+    with closing(
+        Conversation(
+            agent=Agent(
+                llm=LLM(model="gpt-4o-mini", api_key=SecretStr("test")), tools=[]
+            ),
+            workspace=workspace,
+            visualizer=None,
+        )
+    ) as conversation:
+
+        def interject(*args, **kwargs):
+            if activity == "message":
+                conversation.send_message("next request")
+            elif activity == "pause":
+                conversation.pause()
+            else:
+                conversation.interrupt()
+            return audit(*args, **kwargs)
+
+        monkeypatch.setattr(controller, "judge_goal", interject)
+        if expected in ("new_input", "paused"):
+            with pytest.raises(RuntimeError, match=expected):
+                run_goal(conversation, "build x", judge, max_iterations=limit)
+        else:
+            outcome = run_goal(conversation, "build x", judge, max_iterations=limit)
+            assert isinstance(outcome, GoalOutcome) and outcome.status == expected
+        assert judge.call_count == 1
+        status = "idle" if activity == "message" else "finished"
+        assert conversation.state.execution_status.value == status

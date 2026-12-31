@@ -1154,6 +1154,28 @@ class TestTaskManagerBudget:
         assert task.conversation is not None
         assert task.conversation.max_budget_per_run == 7.0
 
+    def test_resume_keeps_parent_run_limits(self, tmp_path):
+        """A resumed task gets the same iteration and budget limits as a new one."""
+        register_builtins_agents()
+        agent = Agent(llm=_make_llm(), tools=[])
+        parent = LocalConversation(
+            agent=agent,
+            workspace=str(tmp_path),
+            visualizer=None,
+            delete_on_close=False,
+            max_iteration_per_run=3,
+            max_budget_per_run=7.0,
+        )
+        manager = TaskManager()
+        manager._ensure_parent(parent)
+        task = manager._create_task(subagent_type="general-purpose", description=None)
+        manager._evict_task(task)
+
+        resumed = manager._resume_task(resume=task.id, subagent_type="general-purpose")
+        assert resumed.conversation is not None
+        assert resumed.conversation.max_iteration_per_run == 3
+        assert resumed.conversation.max_budget_per_run == 7.0
+
 
 class TestRunErrorSurfacing:
     """A sub-agent run that ends in a non-FINISHED status (stuck, paused, run-limit,

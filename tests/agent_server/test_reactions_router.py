@@ -16,9 +16,6 @@ from openhands.agent_server.dependencies import (
 )
 from openhands.agent_server.event_router import event_router
 from openhands.agent_server.exceptions import ServiceInactive
-from openhands.agent_server.experimental_features import (
-    RUNTIME_EXPERIMENTAL_FEATURES_ENV,
-)
 from openhands.agent_server.models import StartConversationRequest
 from openhands.agent_server.persistence import PersistedSettings, ServerStores
 from openhands.sdk import LLM, Agent, Message, TextContent
@@ -33,19 +30,6 @@ async def service(tmp_path) -> AsyncIterator[ConversationService]:
         conversations_dir=tmp_path / "conversations"
     ) as service:
         yield service
-
-
-def _set_reactions(stores: ServerStores, enabled: bool) -> None:
-    def apply(settings: PersistedSettings) -> PersistedSettings:
-        settings.experimental_features = {"conversation_reactions": enabled}
-        return settings
-
-    stores.settings.update(apply)
-
-
-@pytest.fixture(autouse=True)
-def reactions_on(server_stores: ServerStores):
-    _set_reactions(server_stores, True)
 
 
 @pytest.fixture
@@ -135,29 +119,15 @@ async def test_bad_reactions_are_refused(client, service, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_reactions_are_refused_while_the_feature_is_off(
-    client, service, tmp_path, server_stores
-):
+async def test_reactions_need_no_switch(client, service, tmp_path, server_stores):
+    """Reactions graduated: a switch left off in old settings changes nothing."""
     cid, _ = await _conversation_with_answer(service, tmp_path)
-    _set_reactions(server_stores, False)
 
-    response = await client.post(
-        f"/api/conversations/{cid}/reactions", json={"emoji": "+1"}
-    )
+    def turn_off(settings: PersistedSettings) -> PersistedSettings:
+        settings.experimental_features = {"conversation_reactions": False}
+        return settings
 
-    assert response.status_code == 409
-    assert await _reactions(service, cid) == []
-
-
-@pytest.mark.asyncio
-async def test_a_docker_runtime_leaves_the_switch_to_its_host(
-    client, service, tmp_path, monkeypatch, server_stores
-):
-    # In a runtime container the host checks the switch before forwarding;
-    # the container's own settings are empty.
-    monkeypatch.setenv(RUNTIME_EXPERIMENTAL_FEATURES_ENV, "{}")
-    cid, _ = await _conversation_with_answer(service, tmp_path)
-    _set_reactions(server_stores, False)
+    server_stores.settings.update(turn_off)
 
     response = await client.post(
         f"/api/conversations/{cid}/reactions", json={"emoji": "+1"}

@@ -8,6 +8,7 @@ from openhands.agent_server.auth import (
     primary_session_api_key,
 )
 from openhands.agent_server.config import Config
+from openhands.agent_server.session_key_hash import hash_session_api_key
 from openhands.sdk.utils.internal_credential import internal_credential_headers
 
 
@@ -58,3 +59,56 @@ def test_auth_enabled_means_any_credential_method_is_configured(config, expected
 def test_primary_session_api_key_is_first_key_or_none():
     assert primary_session_api_key(Config(session_api_keys=["a", "b"])) == "a"
     assert primary_session_api_key(Config(session_api_keys=[])) is None
+
+
+def test_key_whose_hash_is_configured_is_authenticated():
+    config = Config(
+        session_api_keys=[], session_api_key_hashes=[hash_session_api_key("s")]
+    )
+
+    principal = authenticate(config, None, "s")
+
+    assert principal is not None
+    assert principal.kind is CredentialKind.SESSION_API_KEY
+
+
+@pytest.mark.parametrize("presented", [None, "", "wrong", hash_session_api_key("s")])
+def test_wrong_key_or_the_hash_itself_is_rejected_when_only_hashes_are_configured(
+    presented,
+):
+    config = Config(
+        session_api_keys=[], session_api_key_hashes=[hash_session_api_key("s")]
+    )
+
+    assert authenticate(config, presented) is None
+
+
+def test_hashes_count_as_a_configured_credential():
+    config = Config(
+        session_api_keys=[], session_api_key_hashes=[hash_session_api_key("s")]
+    )
+
+    assert auth_enabled(config) is True
+    assert authenticate(config) is None
+
+
+def test_plaintext_and_hashed_keys_are_both_accepted_when_mixed():
+    config = Config(
+        session_api_keys=["plain"],
+        session_api_key_hashes=[hash_session_api_key("hashed")],
+    )
+
+    assert authenticate(config, "plain") is not None
+    assert authenticate(config, "hashed") is not None
+    assert authenticate(config, "other") is None
+
+
+def test_hashes_never_become_a_session_key_or_an_encryption_key(monkeypatch):
+    monkeypatch.delenv("OH_SECRET_KEY", raising=False)
+    monkeypatch.delenv("SESSION_API_KEY", raising=False)
+    monkeypatch.delenv("OH_SESSION_API_KEYS_0", raising=False)
+    config = Config(session_api_key_hashes=[hash_session_api_key("s")])
+
+    assert config.secret_key is None
+    assert config.cipher is None
+    assert primary_session_api_key(config) is None

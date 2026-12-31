@@ -20,7 +20,8 @@ Examples: `examples/01_standalone_sdk/02_custom_tools.py`, `examples/01_standalo
 - `S17.agent-tool-init`: the agent turns its specs into tools at conversation start, adds the built-in `finish` (and `think` only when `include_default_tools` opts into it), rejects duplicate tool names, and does not let a runtime tool replace an existing one; a custom tool may replace `finish`. Unit: `tests/sdk/agent/test_agent_tool_init.py`. Example: `examples/01_standalone_sdk/02_custom_tools.py`. Real-LLM: none.
 - `S17.llm-schemas`: `to_openai_tool()`, `to_responses_tool()` (with `strict` and parameters) and `to_mcp_tool()` render the action schema without the internal `kind` field, keep required fields and annotations, and expand nested and circular `$ref`s without recursion errors. Unit: `tests/sdk/tool/test_mcp_schema.py`, `tests/sdk/tool/test_to_responses_tool.py`, `tests/sdk/tool/test_tool_definition.py` (`test_to_mcp_tool_*`, `test_mcp_tool_schema_required_fields`). Example: none. Real-LLM: none.
 - `S17.schema-constraints`: the tool schema sent to the model keeps the JSON Schema constraints the `Action` model declares: a field's `pattern`, a one-value `Literal` (`const`), and `additionalProperties: false` from `extra="forbid"`. Unit: **none (untested)**. Example: none. Real-LLM: none.
-- `S17.injected-fields`: a `security_risk` parameter is added to tools that are not read-only (optional, ahead of content parameters, gated by the security setting) and a `summary` parameter is always added, while an MCP tool's own description is kept. Unit: `tests/sdk/tool/test_tool_definition.py` (`test_security_risk_only_added_for_non_readonly_tools`, `test_security_risk_is_optional_field_in_schema`, `test_security_risk_precedes_content_params_in_schema`), `tests/sdk/tool/test_to_responses_tool_security.py`, `tests/sdk/tool/test_to_responses_tool_summary.py`. Example: none. Real-LLM: none.
+- `S17.injected-fields`: a `security_risk` parameter is added to tools that are not read-only (optional, ahead of content parameters, gated by the security setting) and a `summary` parameter is added to every tool (both unless the agent opts out, `S17.schema-opt-out`), while an MCP tool's own description is kept. Unit: `tests/sdk/tool/test_tool_definition.py` (`test_security_risk_only_added_for_non_readonly_tools`, `test_security_risk_is_optional_field_in_schema`, `test_security_risk_precedes_content_params_in_schema`), `tests/sdk/tool/test_to_responses_tool_security.py`, `tests/sdk/tool/test_to_responses_tool_summary.py`. Example: none. Real-LLM: none.
+- `S17.schema-opt-out`: `Agent(include_security_risk_prediction=False)` sends every tool (custom, built-in, MCP and client tools) without the injected `security_risk` parameter and drops the security-risk guidance from the system prompt (`llm_security_analyzer` follows the field unless `system_prompt_kwargs` sets it); `Agent(include_action_summary=False)` sends them without `summary`; the two are independent, both default `True` (the schemas are unchanged), and both survive a JSON round trip of the agent. The same switch is `add_summary=` on `LLM.completion()`/`responses()` and on `to_openai_tool()`/`to_responses_tool()`. Unit: `tests/sdk/agent/test_tool_schema_metadata.py`. Example: none. Real-LLM: none. Server: `F08.schema-opt-out`.
 - `S17.schema-serialization`: `Action`/`Observation` subclasses are frozen and serialize as a discriminated union by `kind`, including nested polymorphic fields; tool definitions are immutable and `set_executor` returns a copy. Unit: `tests/sdk/tool/test_tool_serialization.py`, `tests/sdk/tool/test_schema_immutability.py`, `tests/sdk/tool/test_tool_immutability.py`. Example: none. Real-LLM: none.
 - `S17.py-type`: `py_type()` maps JSON-schema types (string, integer, number, boolean, object, arrays, nullable unions) to Python types for dynamically built actions. Unit: `tests/sdk/tool/test_py_type.py`. Example: none. Real-LLM: none.
 - `S17.output-coercion`: odd executor results (an observation with `None` content and other shapes) still become a valid tool result message. Unit: `tests/sdk/tool/test_tool_call_output_coercion.py`. Example: none. Real-LLM: none.
@@ -156,6 +157,30 @@ Preconditions:
     --check wrong_observation_type contains "instance of WordCountObservation"
   ```
   `security_risk` goes only to the tool that is not read-only, ahead of `summary` and the tool's own fields. The `Section` outline refers to itself; it is sent expanded one level, with no `$ref`. An executor that returns another observation class fails with a `ValidationError` that names the expected class (`Input should be a valid dictionary or instance of WordCountObservation`, `wrong_observation_type`).
+- **Opting out of the injected schema fields (`S17.schema-opt-out`, `S17.injected-fields`).** `programs/S17/schema_opt_out.py`: an `Agent` with the read-only `word_count`, the mutating `add_note`, the built-in `terminal`, the tools of a local stdio MCP server (`programs/S09/mcp_server.py`, e.g. `echo`) and a client tool (`show_notification`, `Conversation(client_tools=...)`) runs one turn against `programs/S16/fake_openai.py`, which records the request. Four agents: no field set (`default`), both `False` (`off`), only `include_security_risk_prediction=False` (`risk_off`), only `include_action_summary=False` (`summary_off`).
+  ```sh
+  export SDK_VERIFY_RUN=$(control-sdk new --field run)
+  control-sdk program S17/schema_opt_out --timeout 300 \
+    --check default.status eq finished --check default.sent_tools contains echo \
+    --check default.sent_tools contains show_notification \
+    --check default.with_security_risk contains add_note --check default.with_security_risk contains terminal \
+    --check default.with_security_risk contains echo --check default.with_security_risk contains show_notification \
+    --check default.with_security_risk not-contains word_count \
+    --check default.with_summary contains word_count --check default.with_summary contains echo \
+    --check default.with_summary contains show_notification --check default.with_summary contains finish \
+    --check default.system_mentions_security_risk eq true \
+    --check off.status eq finished --check off.sent_tools contains echo --check off.sent_tools contains show_notification \
+    --check off.with_security_risk len-eq 0 --check off.with_summary len-eq 0 \
+    --check off.properties.add_note eq '["text", "priority", "tags", "outline"]' \
+    --check off.properties.echo eq '["text"]' --check off.properties.show_notification eq '["message"]' \
+    --check off.system_mentions_security_risk eq false \
+    --check off.roundtrip.include_security_risk_prediction eq false --check off.roundtrip.include_action_summary eq false \
+    --check risk_off.with_security_risk len-eq 0 --check risk_off.with_summary contains echo \
+    --check risk_off.system_mentions_security_risk eq false \
+    --check summary_off.with_summary len-eq 0 --check summary_off.with_security_risk contains add_note \
+    --check summary_off.system_mentions_security_risk eq true
+  ```
+  Expected: by default every tool the model is sent carries `summary` and every tool that is not read-only `security_risk`; each switch removes its own field from every tool, MCP and client tools included, and leaves the tool's own parameters as they were. Turning off the risk prediction also takes the risk guidance out of the system prompt.
 - **Constraints the `Action` declares (`S17.schema-constraints`).** `IssueRefundAction` has `order_id: str = Field(pattern=r"^ORD-[0-9]{6}$")`, `currency: Literal["USD"]` and `model_config = ConfigDict(extra="forbid")`; the program renders its tool with `to_openai_tool()` and `to_responses_tool()` and compares them with pydantic's own schema.
   ```sh
   export SDK_VERIFY_RUN=$(control-sdk new --field run)

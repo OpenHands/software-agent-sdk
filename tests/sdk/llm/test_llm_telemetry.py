@@ -1014,20 +1014,23 @@ class TestTelemetryEdgeCases:
 
     def test_cost_calculation_with_zero_cost(self, basic_telemetry, mock_response):
         """Test cost calculation when cost is zero or None."""
-        with patch.object(basic_telemetry, "_select_cost", return_value=(None, False)):
+        with patch.object(basic_telemetry, "_select_cost", return_value=(None, None)):
             metrics = basic_telemetry.on_response(mock_response)
 
             assert metrics.accumulated_cost == 0.0
             # Should not add to costs list when cost is None
             assert len(basic_telemetry.metrics.costs) == 0
 
-        with patch.object(basic_telemetry, "_select_cost", return_value=(0.0, False)):
+        with patch.object(
+            basic_telemetry, "_select_cost", return_value=(0.0, "provider_header")
+        ):
             metrics = basic_telemetry.on_response(mock_response)
 
             assert metrics.accumulated_cost == 0.0
             # Keep confirmed zero separate from unavailable pricing.
             assert len(basic_telemetry.metrics.costs) == 1
             assert basic_telemetry.metrics.costs[0].cost == 0.0
+            assert basic_telemetry.metrics.costs[0].source == "provider_header"
 
 
 class TestTelemetryCallbacks:

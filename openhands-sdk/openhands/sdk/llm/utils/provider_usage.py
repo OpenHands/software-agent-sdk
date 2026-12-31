@@ -126,6 +126,20 @@ class RawTerminalCost(TypedDict):
     value: bool | int | float | str
 
 
+@dataclass(frozen=True, slots=True)
+class ProviderUsage:
+    """Preserve provider observations before SDK estimates and default values."""
+
+    response_id: str | None = None
+    model: str | None = None
+    tokens: dict[str, int] | None = None
+    cost: float | None = None
+    source: str | None = None
+    stream_id_conflict: bool = False
+    stream_model_conflict: bool = False
+    stream_usage_conflict: bool = False
+
+
 @dataclass(frozen=True)
 class ResponsesUsageObservation:
     response: object
@@ -135,6 +149,18 @@ class ResponsesUsageObservation:
     cost_source: BodyCostSource
     ambiguous: bool
     raw_terminal_cost: RawTerminalCost | None
+    wire_response_id: str | None = None
+    wire_model: str | None = None
+    has_usage: bool = True
+
+    def reported(self) -> ProviderUsage:
+        return ProviderUsage(
+            response_id=self.wire_response_id,
+            model=self.wire_model,
+            tokens=self.tokens if self.has_usage else None,
+            cost=self.cost,
+            source=self.cost_source if self.has_usage else None,
+        )
 
     def matches(self, response: object, response_id: object) -> bool:
         return self.response is response and self.response_id == response_id
@@ -174,6 +200,7 @@ def observe_responses_usage(
     usage: object,
     *,
     wire_response_id: str | None = None,
+    wire_model: object = None,
     collect_tokens: bool = True,
 ) -> ResponsesUsageObservation:
     source: BodyCostSource = "raw_responses_usage"
@@ -206,6 +233,9 @@ def observe_responses_usage(
         source,
         ambiguous,
         wire_cost,
+        wire_response_id=wire_response_id,
+        wire_model=wire_model if isinstance(wire_model, str) and wire_model else None,
+        has_usage=collect_tokens and isinstance(usage, Mapping),
     )
 
 
@@ -245,6 +275,7 @@ def responses_stream_usage(
         None,
         body.get("usage"),
         wire_response_id=wire_id,
+        wire_model=body.get("model"),
         collect_tokens=collect_tokens,
     )
 
@@ -263,6 +294,7 @@ def responses_buffered_usage(
         None,
         body.get("usage"),
         wire_response_id=wire_id,
+        wire_model=body.get("model"),
         collect_tokens=collect_tokens,
     )
 

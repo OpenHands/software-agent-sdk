@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 
+import psutil
 import pytest
 
 
@@ -407,8 +408,13 @@ def test_timeouts_kill_everything_the_recipe_started(demo_map, tmp_path, capsys)
     assert row["result"] == "fail"
     assert "(timeout)" in row["note"]
     pid = int(pidfile.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+
+    def running():
+        with suppress(psutil.NoSuchProcess):
+            return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        return False
+
+    assert not running()
 
 
 def test_reports_take_the_newest_attempt_whatever_the_argument_order(

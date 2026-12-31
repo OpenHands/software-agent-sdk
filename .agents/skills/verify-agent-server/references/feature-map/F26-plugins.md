@@ -27,7 +27,8 @@ Routes: `POST /api/plugins`, `POST /api/plugins/fetch`, `POST /api/plugins/insta
 - `F26.auth`: every plugins route answers 401 without a valid session key and installs nothing.
 - `F26.catalog-project`: `POST /api/plugins` with a `project_dir` lists the plugins under its `.agents/plugins` and `.openhands/plugins` (also from the enclosing git root) with their skills, command skills and files; `load_project: false` or no `project_dir` lists none, and a request without a JSON body is 422.
 - `F26.catalog-user-precedence`: `load_user` lists the plugins under `~/.agents/plugins` and `$OH_PERSISTENCE_DIR/plugins`; a project plugin wins over a user plugin of the same name, and a user-directory plugin wins over an enabled installed plugin of the same name.
-- `F26.fetch-source`: strict fetch pins and describes a git plugin without installing it, reuses the pinned cache, and rejects an unknown ref, escaping subpath or missing secret with a typed 422 error.
+- `F26.fetch-source`: strict fetch pins and describes a git plugin without installing it, reuses the pinned cache, rejects an unknown ref, escaping subpath or missing secret with a typed 422 error, and reports a git host that fails (answers 502) as the retryable 502 `source_unavailable`, with or without a pinned ref. Same promise: `S08.strict-fetch`.
+- `F26.fetch-lookup-webhook-headers`: a `LookupSecret` in a strict fetch whose URL is under a configured webhook's `base_url` is redeemed with that webhook's headers (a header the secret sets itself wins); a `LookupSecret` anywhere else gets none of them.
 - `F26.install-local`: installing a local Claude Code layout plugin answers 200 with its metadata, skills and files, copies it into the store, records it in `.installed.json`, and the ambient catalog lists it (never the store itself).
 - `F26.install-agent-plugins`: a root `plugin.json` with the Agent Plugins `$schema` installs with its `skills/` and `dev.openhands/commands`; an object without `$schema` falls back to the Claude Code layout and infers metadata from its directory.
 - `F26.install-git`: installing from a `file://` git source with `repo_path` records the source, `repo_path` and the resolved commit, and copies only that subdirectory.
@@ -45,6 +46,7 @@ Routes: `POST /api/plugins`, `POST /api/plugins/fetch`, `POST /api/plugins/insta
 - `F26.conversation-ambient`: a new conversation loads an enabled installed plugin on its first message: its `UserPromptSubmit` hook runs (a `HookExecutionEvent`, also on the events socket), its command skill activates, and its skills show in the conversation.
 - `F26.conversation-disabled`: a conversation started after the plugin was disabled loads neither its hook nor its skills, while the user-directory plugins still load.
 - `F26.conversation-resume-disabled`: after a restart, an existing conversation drops a since-disabled plugin entirely: its command, skills and hook, and the MCP server its `.mcp.json` added.
+- `F26.conversation-mcp-secret-over-env`: a `${VAR}` in an enabled plugin's `.mcp.json` takes the conversation secret of that name over the server's environment variable; without the secret the environment applies, and `${VAR:-default}` applies its default when neither exists. Same promise: `S08.secret-expansion`.
 - `F26.restart-persist`: installed plugins, their records and their enabled flags survive a restart.
 - `F26.marketplace-local`: against a local stand-in for the extensions repository, `GET /api/plugins/marketplace` lists only `./plugins/` entries (local contents for local entries, attach coordinates for git entries) with a fresh `installed` flag; a repository without a manifest gives an empty catalog that is not cached.
 - `F26.marketplace-cache`: a non-empty catalog is served from a per-process cache (a new upstream entry appears only after a restart; the 5-minute TTL itself is not waited out), while `installed` stays fresh.
@@ -63,9 +65,14 @@ Routes: `POST /api/plugins`, `POST /api/plugins/fetch`, `POST /api/plugins/insta
 - REST, strict fetch: `POST /api/plugins/fetch` accepts `source`, `ref`,
   `repo_path`, `secrets` and `timeout`, and returns the pinned cache path,
   resolved ref, source, manifest, skills and commands without installing or
-  enabling the plugin (`F26.fetch-source`). Source errors include typed
-  `detail.code` values with 422, 502 or 504 statuses. This route was added
-  in #5987; the pinned TypeScript client has no fetch wrapper yet.
+  enabling the plugin (`F26.fetch-source`). A `LookupSecret` whose URL is
+  under a configured webhook's `base_url` (`OH_WEBHOOKS_0_BASE_URL` and
+  `OH_WEBHOOKS_0_HEADERS`, or the config file's `webhooks`) is redeemed
+  with that webhook's headers
+  (`F26.fetch-lookup-webhook-headers`). Source errors carry a typed
+  `code` with 422 (`detail.code`), 502 or 504 (5xx bodies are rewritten, so
+  the code is in `exception`). The pinned TypeScript client has no fetch
+  wrapper.
 - REST, installed plugins: `POST /api/plugins/install` (`source`, `ref`,
   `repo_path`, `force`), `GET /api/plugins/installed`,
   `GET|PATCH|DELETE /api/plugins/installed/{plugin_name}` (`PATCH` takes
@@ -293,6 +300,14 @@ Preconditions:
   control-agent-server api POST /api/plugins/fetch \
     --json "$(jq -cn --arg source "file://$FETCH_SOURCE" '{source:$source,ref:"qa-no-such-ref",repo_path:"plugins/qa-f26-fetch-plugin"}')" \
     --expect 422 --check detail.code eq ref_not_found --save F26.fetch-source/unknown-ref
+  DOWN=$(control-agent-server fixture http-sink --name qa-f26-git-502 --status 502 --print-path)
+  control-agent-server api POST /api/plugins/fetch --json "$(jq -cn --arg source "$DOWN/qa-f26.git" '{source:$source}')" \
+    --expect 502 --check exception contains "'code': 'source_unavailable'" --check exception contains 'returned error: 502' \
+    --save F26.fetch-source/host-502-unpinned
+  control-agent-server api POST /api/plugins/fetch --json "$(jq -cn --arg source "$DOWN/qa-f26.git" '{source:$source,ref:"v1"}')" \
+    --expect 502 --check exception contains "'code': 'source_unavailable'" --check exception contains 'returned error: 502' \
+    --save F26.fetch-source/host-502-pinned
+  control-agent-server sink read --name qa-f26-git-502 --expect-min 2
   control-agent-server api POST /api/plugins/fetch \
     --json "$(jq -cn --arg source "file://$FETCH_SOURCE" --arg ref "$FETCH_SHA" '{source:$source,ref:$ref,repo_path:"../outside"}')" \
     --expect 422 --check detail.code eq repo_path_not_found --save F26.fetch-source/outside
@@ -303,7 +318,54 @@ Preconditions:
   Fetch returns a pinned cache path, manifest, skill names and command names;
   repeating the same SHA reuses that path. An unknown ref and an escaping
   subpath fail with typed errors, and a missing source secret is rejected
-  before git runs. None of these calls installs or enables the plugin.
+  before git runs. A git host that answers 502 (an `http-sink` stand-in that
+  answers every request with 502, so git does reach it) is
+  `source_unavailable` with status 502 whether or not a ref is pinned: the
+  ref was never looked at, so a client may retry. None of these calls installs or enables the plugin.
+- **Fetch secrets redeemed with the webhook's headers (`F26.fetch-lookup-webhook-headers`).**
+  A second server is launched with one webhook (an `http-sink` stand-in for
+  the Cloud server that issued the sandbox) whose headers carry a callback
+  key. The caller fetches a git plugin whose `ref` is `${QA_F26_REF}`, a
+  `LookupSecret` served by that webhook's server, without sending the key;
+  then once with a header of its own, and once with the same secret served
+  by another host.
+  ```sh
+  LK_SRC=$(control-agent-server fixture git-source --name qa-f26-lookup --print-path)
+  LK_SHA=$(git -C "$LK_SRC" rev-parse HEAD)
+  LK_HOOK=$(control-agent-server fixture http-sink --name qa-f26-lookup-hook --body "$LK_SHA" --print-path)
+  LK_OTHER=$(control-agent-server fixture http-sink --name qa-f26-lookup-other --body "$LK_SHA" --print-path)
+  LKRUN=$(control-agent-server launch --new --name f26-lookup --print-run \
+    --config-json "$(jq -cn --arg u "$LK_HOOK" '{webhooks:[{base_url:$u,headers:{"X-QA-Callback-Key":"qa-f26-callback","X-QA-Owner":"webhook"}}]}')")
+  trap 'control-agent-server stop --run "$LKRUN" >/dev/null' EXIT
+  lk_body() { jq -cn --arg s "file://$LK_SRC" --arg u "$1" --argjson h "$2" \
+    '{source:$s,ref:"${QA_F26_REF}",repo_path:"plugins/qa-f26-lookup-plugin",secrets:{QA_F26_REF:{kind:"LookupSecret",url:$u,headers:$h}}}'; }
+  control-agent-server api POST /api/plugins/fetch --run "$LKRUN" --json "$(lk_body "$LK_HOOK/secrets/qa-ref" '{}')" --expect 200 \
+    --check resolved_ref eq "$LK_SHA" --check manifest.name eq qa-f26-lookup-plugin --save F26.fetch-lookup-webhook-headers/webhook-secret
+  control-agent-server sink read --name qa-f26-lookup-hook --path /secrets/qa-ref --contains '"X-QA-Callback-Key": "qa-f26-callback"' \
+    --expect-min 1 --save F26.fetch-lookup-webhook-headers/lookup-with-webhook-headers
+  control-agent-server api POST /api/plugins/fetch --run "$LKRUN" --json "$(lk_body "$LK_HOOK/secrets/qa-own" '{"X-QA-Owner": "secret"}')" \
+    --expect 200 --check resolved_ref eq "$LK_SHA"
+  control-agent-server sink read --name qa-f26-lookup-hook --path /secrets/qa-own --contains '"X-QA-Owner": "secret"' --expect-min 1
+  control-agent-server sink read --name qa-f26-lookup-hook --path /secrets/qa-own --contains '"X-QA-Callback-Key": "qa-f26-callback"' --expect-min 1
+  control-agent-server sink read --name qa-f26-lookup-hook --path /secrets/qa-own --contains '"X-QA-Owner": "webhook"' --expect-max 0
+  control-agent-server api POST /api/plugins/fetch --run "$LKRUN" --json "$(lk_body "$LK_OTHER/secrets/qa-ref" '{}')" --expect 200 \
+    --check resolved_ref eq "$LK_SHA"
+  control-agent-server sink read --name qa-f26-lookup-other --path /secrets/qa-ref --expect-min 1
+  control-agent-server sink read --name qa-f26-lookup-other --contains qa-f26-callback --expect-max 0 \
+    --save F26.fetch-lookup-webhook-headers/other-host
+  control-agent-server stop --run "$LKRUN"
+  ```
+  Each fetch resolves `${QA_F26_REF}` to the commit the sink answers and
+  pins it. The lookup under the webhook's `base_url` arrives with the
+  webhook's `X-QA-Callback-Key`, which the caller never sent: the server
+  vouches for itself with its own credential. A header the secret already
+  sets (`X-QA-Owner: secret`) is kept over the webhook's, while the
+  webhook's other headers are still added. The same secret served by
+  another host arrives without the callback key, so the credential goes
+  only to the server that issued it. A URL matches when it starts with the
+  webhook's `base_url` followed by `/`. Of the plugin routes, only
+  `POST /api/plugins/fetch` adds webhook headers to its secrets
+  (`with_webhook_headers` in `plugins_service.py`).
 - **Agent Plugins layout (`F26.install-agent-plugins`).** Install a root
   `plugin.json` with the Agent Plugins `$schema`, then the same manifest
   without it.
@@ -733,6 +795,51 @@ Preconditions:
   than deleting caller content by name. The command is sent here for the
   first time because a keyword skill activates once per conversation
   (`activated_knowledge_skills`). The plugin stays disabled.
+- **Conversation secret over the server's environment (`F26.conversation-mcp-secret-over-env`).**
+  A second server is launched with `QA_F26_TOKEN` and `QA_F26_HOSTONLY` in
+  its environment. A plugin installed there adds a stdio MCP server whose
+  `.mcp.json` `env` maps `QA_F26_TOKEN=${QA_F26_TOKEN}`,
+  `QA_F26_HOSTONLY=${QA_F26_HOSTONLY}` and
+  `QA_F26_DFLT=${QA_F26_NOPE:-qa-f26-default}`; the server's command is a
+  shell that writes the three values it received to a file, then starts
+  the fixture MCP server. One conversation has a `QA_F26_TOKEN` secret, the
+  next has none.
+  ```sh
+  ENVRUN=$(control-agent-server launch --new --name f26-env --print-run \
+    --env QA_F26_TOKEN=qa-f26-host-token --env QA_F26_HOSTONLY=qa-f26-host-only)
+  trap 'control-agent-server stop --run "$ENVRUN" >/dev/null' EXIT
+  control-agent-server llm preset deepseek --run "$ENVRUN"
+  SEEN="$ENVRUN/fixtures/qa-f26-env-seen"
+  PENV=$(control-agent-server fixture plugin --run "$ENVRUN" --name qa-f26-envplug --print-path)
+  MENV=$(control-agent-server fixture mcp-server --run "$ENVRUN" --name qa-f26-envmcp | jq -c .mcp_server)
+  jq -n --argjson m "$MENV" --arg out "$SEEN" '{mcpServers: {"qa-f26-envmcp": {command: "sh",
+    args: (["-c", "printf \"%s|%s|%s\" \"$QA_F26_TOKEN\" \"$QA_F26_HOSTONLY\" \"$QA_F26_DFLT\" > \"$0\"; exec \"$@\"", $out, $m.command] + $m.args),
+    env: {QA_F26_TOKEN: "${QA_F26_TOKEN}", QA_F26_HOSTONLY: "${QA_F26_HOSTONLY}", QA_F26_DFLT: "${QA_F26_NOPE:-qa-f26-default}"}}}}' > "$PENV/.mcp.json"
+  control-agent-server api POST /api/plugins/install --run "$ENVRUN" --json "$(jq -cn --arg s "$PENV" '{source:$s}')" --expect 200 \
+    --check enabled eq true
+  CIDS=$(control-agent-server conversation start --run "$ENVRUN" --tools none --no-autotitle --secret QA_F26_TOKEN=qa-f26-secret-token \
+    --prompt 'Reply with the single word: ok' --wait --timeout 240 --print-id)
+  control-agent-server api GET "/api/conversations/$CIDS" --run "$ENVRUN" --expect 200 --check agent.mcp_config.qa-f26-envmcp.command eq sh \
+    --quiet --save F26.conversation-mcp-secret-over-env/with-secret
+  control-agent-server assert --value "$(cat "$SEEN")" --check . eq 'qa-f26-secret-token|qa-f26-host-only|qa-f26-default'
+  rm "$SEEN"
+  CIDN=$(control-agent-server conversation start --run "$ENVRUN" --tools none --no-autotitle \
+    --prompt 'Reply with the single word: ok' --wait --timeout 240 --print-id)
+  control-agent-server api GET "/api/conversations/$CIDN" --run "$ENVRUN" --expect 200 --check agent.mcp_config.qa-f26-envmcp.command eq sh \
+    --quiet --save F26.conversation-mcp-secret-over-env/without-secret
+  control-agent-server assert --value "$(cat "$SEEN")" --check . eq 'qa-f26-host-token|qa-f26-host-only|qa-f26-default'
+  control-agent-server stop --run "$ENVRUN"
+  ```
+  With the secret, the MCP server receives `qa-f26-secret-token` although
+  the server's own environment has `QA_F26_TOKEN=qa-f26-host-token`; the
+  placeholder with no secret takes the environment's value, and the one
+  with neither takes its default. Without the secret, `QA_F26_TOKEN` comes
+  from the environment. Plugin loading leaves every `${VAR}` in `.mcp.json`
+  for the conversation's expansion, which tries the conversation's secrets,
+  then the server's environment, then the default
+  (`ClaudeCodePluginFormat` loads with `expand_env=False`). The REST view
+  of `agent.mcp_config` leaves out the server's `env`, so the values are
+  read from what the MCP server received.
 - **Persistence across a restart (`F26.restart-persist`).** Disable
   `qa-f26-inst` (a no-op after the previous bullets), restart, read the store
   back, then re-enable the plugin.

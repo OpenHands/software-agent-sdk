@@ -217,6 +217,18 @@ class AgentProfileBase(BaseModel):
             "the host's own. null = the host's default strategy."
         ),
     )
+    # Host-defined and never resolved into ``AgentSettings``, like ``sandbox``.
+    # It sits beside ``sandbox`` for the same reason as the strategy: a profile
+    # can limit what a sandbox may do without naming a spec.
+    sandbox_permission_level: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "How much of the host's API the credentials inside a new sandbox "
+            "may use. The values are the host's own. null = the host's default "
+            "level."
+        ),
+    )
 
 
 class OpenHandsAgentProfile(AgentProfileBase):

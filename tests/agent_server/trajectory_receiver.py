@@ -33,6 +33,7 @@ class Receiver:
         self.captures: dict[str, Stored] = defaultdict(Stored)
         self.requests: list[tuple[str, str, int | None]] = []
         self.faults: deque[httpx.Response | str] = deque()
+        self.waf_marker: bytes | None = None
         self.hang = False
         self.transport = httpx.MockTransport(self.handle)
 
@@ -43,6 +44,8 @@ class Receiver:
         self.requests.append((request.method, key, int(first) if first else None))
         if self.hang:
             await asyncio.sleep(3600)
+        if self.waf_marker is not None and self.waf_marker in request.content:
+            return httpx.Response(403, text="<html>Forbidden</html>")
         if self.faults:
             fault = self.faults.popleft()
             if fault == "lose_ack":
@@ -66,15 +69,23 @@ class Receiver:
             return httpx.Response(413)
         first = int(request.url.params["first"])
         last = first + len(lines) - 1
-        if [json.loads(line)["seq"] for line in lines] != list(range(first, last + 1)):
-            return httpx.Response(422)
-        existing = stored.segments.get((first, last))
-        if existing is not None:
-            if existing != body:
+        conversation, capture = request.url.path.rsplit("/", 2)[-2:]
+        for seq, line in enumerate(lines, first):
+            row = json.loads(line)
+            if row["seq"] != seq or (row["kind"] == "capture_start") != (seq == 1):
                 return httpx.Response(422)
-            return httpx.Response(200, json={"acked_through": stored.acked_through})
+            if seq == 1 and (
+                row["data"]["conversation_id"] != conversation
+                or row["data"]["capture_id"] != capture
+            ):
+                return httpx.Response(422)
         if first != stored.acked_through + 1:
             return httpx.Response(409, json={"acked_through": stored.acked_through})
+        existing = stored.segments.get((first, last))
+        if existing is not None and existing != body:
+            return httpx.Response(
+                422, json={"detail": "Trajectory rows differ from the stored range"}
+            )
         stored.segments[(first, last)] = body
         stored.acked_through = last
         return httpx.Response(200, json={"acked_through": last})

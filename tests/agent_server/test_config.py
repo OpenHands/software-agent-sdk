@@ -15,6 +15,7 @@ from openhands.agent_server.config import (
     load_config,
 )
 from openhands.agent_server.init_router import InitRequest, _build_initialized_config
+from openhands.agent_server.session_key_hash import hash_session_api_key
 
 
 def test_load_config_reads_registered_marketplaces_from_env(monkeypatch, tmp_path):
@@ -311,3 +312,23 @@ class TestExportSessionApiKey:
         export_session_api_key(Config(session_api_keys=[]))
 
         assert V1_SESSION_API_KEY_ENV not in os.environ
+
+
+def test_load_config_reads_session_api_key_hashes_from_env(monkeypatch, tmp_path):
+    monkeypatch.setenv(CONFIG_PATH_ENV, str(tmp_path / "missing.json"))
+    digest = hash_session_api_key("s")
+    monkeypatch.setenv("OH_SESSION_API_KEY_HASHES_0", "sha256:" + digest[7:].upper())
+
+    assert load_config().session_api_key_hashes == [digest]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "plaintext-key", "sha256:abc", "md5:" + "a" * 32, "sha256:" + "g" * 64],
+)
+def test_malformed_session_api_key_hash_is_a_config_error(monkeypatch, tmp_path, value):
+    monkeypatch.setenv(CONFIG_PATH_ENV, str(tmp_path / "missing.json"))
+    monkeypatch.setenv("OH_SESSION_API_KEY_HASHES_0", value)
+
+    with pytest.raises(ValidationError):
+        load_config()

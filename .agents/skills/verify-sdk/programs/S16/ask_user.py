@@ -6,14 +6,14 @@ Usage: ask_user.py [scripted|live]
 Scripted (TestLLM through the real agent loop, one conversation per scenario):
   ask        the agent asks; the call ends the turn, the question is pending,
              and survives reloading the persisted conversation
-  answer     wrong id, missing option, empty answer, then a tap (option and
-             words) recorded as an AskUserAnswerEvent plus the user message
+  answer     wrong id, missing option, empty accept, then a tap (option and
+             words) recorded as a UserInputAnswerEvent plus the user message
              the agent reads; the next run answers; a second tap is refused
-  labels     two options with the same label: the answer names the option
+  skip       a decline: the agent is told to decide itself and goes on
   chat       a relayed message (with a sender) does not close the question; a
              message of the user's own does
-  invalid    one option, an out-of-range recommendation, a blank label, and two
-             questions in one response
+  invalid    one option, an out-of-range recommendation, a blank label, two
+             options with the same label, and two questions in one response
   confirm    AlwaysConfirm: asking needs no confirmation
   stop-hook  a Stop hook that denies completion once: it does not run over the
              question (sync and async), and runs once the user has answered
@@ -30,10 +30,11 @@ from sdk_verify import emit, make_llm, run_paths
 from openhands.sdk import Agent, Conversation, Tool
 from openhands.sdk.critic import CriticBase, CriticResult, IterativeRefinementConfig
 from openhands.sdk.event import ActionEvent, MessageEvent, ObservationEvent
-from openhands.sdk.event.ask_user import find_pending_ask
+from openhands.sdk.event.user_input import find_pending_user_input
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
 from openhands.sdk.llm import Message, TextContent
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
+from openhands.sdk.user_input import UserInputAnswer
 from openhands.tools.ask_user import AskUserTool
 
 
@@ -71,7 +72,7 @@ def conversation_for(script, *, llm=None, **kw):
 
 def pending(conversation):
     with conversation.state:
-        return find_pending_ask(conversation.state.active_branch())
+        return find_pending_user_input(conversation.state.active_branch())
 
 
 def observations(conversation) -> list[dict]:
@@ -116,7 +117,7 @@ def live() -> None:
                 if isinstance(e, ActionEvent) and e.tool_name == "ask_user"
             ),
             "pending": p is not None,
-            "options": len(p.option_labels) if p else 0,
+            "options": len(p.choice.options) if p and p.choice else 0,
         }
     )
     conversation.close()
@@ -145,39 +146,53 @@ out["ask"] = {
     "question": action.action.question,
     "recommended": action.action.recommended,
     "observations": observations(conversation),
-    "pending_id_is_action": p is not None and p.ask_id == action.id,
-    "pending_labels": list(p.option_labels) if p else [],
-    "pending_recommended": p.recommended if p else None,
+    "pending_id_is_action": p is not None and p.request_id == action.id,
+    "pending_labels": [o.title for o in p.choice.options] if p and p.choice else [],
+    "pending_recommended": p.choice.recommended if p and p.choice else None,
+    "pending_asked_by": p.request.asked_by.type if p else None,
 }
 conversation.close()
 reloaded = conversation_for(
     [], persistence_dir=str(paths["conversations"]), conversation_id=cid
 )
 rp = pending(reloaded)
-out["ask"]["pending_after_reload"] = rp is not None and rp.ask_id == action.id
+out["ask"]["pending_after_reload"] = rp is not None and rp.request_id == action.id
 reloaded.close()
 
+
 # answer: refusals, a tap, the next turn, a second tap
+def tap(choice=None, words=None) -> UserInputAnswer:
+    content = {k: v for k, v in (("choice", choice), ("words", words)) if v}
+    return UserInputAnswer(action="accept", content=content)
+
+
 llm = make_llm([ask(), {"finish": "Kept the caches."}])
 conversation = conversation_for(None, llm=llm)
 conversation.send_message("Clean up the build machine.")
 conversation.run()
-ask_id = pending(conversation).ask_id
+request_id = pending(conversation).request_id
 answer = {
-    "wrong_id": attempt(lambda: conversation.answer_ask("not-the-question", 0)),
-    "missing_option": attempt(lambda: conversation.answer_ask(ask_id, 2)),
-    "empty": attempt(lambda: conversation.answer_ask(ask_id, None, "   ")),
-    "events_after_refusals": kinds(conversation).count("AskUserAnswerEvent"),
+    "wrong_id": attempt(
+        lambda: conversation.answer_user_input("not-the-question", tap("Keep them"))
+    ),
+    "missing_option": attempt(
+        lambda: conversation.answer_user_input(request_id, tap("Archive them"))
+    ),
+    "empty": attempt(
+        lambda: conversation.answer_user_input(request_id, tap(words="   "))
+    ),
+    "events_after_refusals": kinds(conversation).count("UserInputAnswerEvent"),
 }
-event, message = conversation.answer_ask(ask_id, 1, "  keep them for a week  ")
+event, message = conversation.answer_user_input(
+    request_id, tap("Keep them", "  keep them for a week  ")
+)
 answer.update(
     {
         "event_kind": type(event).__name__,
         "event_source": event.source,
-        "event_ask_id_matches": event.ask_id == ask_id,
-        "option_index": event.option_index,
-        "option_label": event.option_label,
-        "text": event.text,
+        "event_request_id_matches": event.request_id == request_id,
+        "action": event.answer.action,
+        "content": event.answer.content,
         "event_parent_is_observation": event.parent_id
         == next(
             e.id for e in conversation.state.events if isinstance(e, ObservationEvent)
@@ -194,20 +209,37 @@ answer.update(
     {
         "status": conversation.state.execution_status.value,
         "llm_calls": llm.call_count,
-        "second_tap": attempt(lambda: conversation.answer_ask(ask_id, 0)),
+        "second_tap": attempt(
+            lambda: conversation.answer_user_input(request_id, tap("Delete them"))
+        ),
         "kinds_tail": kinds(conversation)[-5:],
     }
 )
 out["answer"] = answer
 conversation.close()
 
-# labels: equal labels stay distinguishable
-same = [{"label": "Default"}, {"label": "Default"}]
-conversation = conversation_for([ask(options=same, recommended=None)])
-conversation.send_message("Pick the profile.")
+# skip: a decline tells the agent to decide itself
+llm = make_llm([ask(), {"finish": "Kept them; nothing to lose."}])
+conversation = conversation_for(None, llm=llm)
+conversation.send_message("Clean up the build machine.")
 conversation.run()
-_, message = conversation.answer_ask(pending(conversation).ask_id, 1)
-out["labels"] = {"message_text": message.content[0].text}
+request_id = pending(conversation).request_id
+content_on_decline = attempt(
+    lambda: UserInputAnswer(action="decline", content={"choice": "Keep them"})
+)
+event, message = conversation.answer_user_input(
+    request_id, UserInputAnswer(action="decline")
+)
+conversation.send_message(message)
+conversation.run()
+out["skip"] = {
+    "content_on_decline": content_on_decline,
+    "action": event.answer.action,
+    "message_text": message.content[0].text,
+    "pending_after_message": pending(conversation) is not None,
+    "status": conversation.state.execution_status.value,
+    "llm_calls": llm.call_count,
+}
 conversation.close()
 
 # chat: a relayed message does not answer; the user's own words do
@@ -236,6 +268,7 @@ for name, step in [
     ("one_option", ask(options=[{"label": "Only"}], recommended=None)),
     ("bad_recommended", ask(recommended=5)),
     ("blank_label", ask(options=[{"label": "  "}, {"label": "Keep"}])),
+    ("same_label", ask(options=[{"label": "Default"}, {"label": "Default"}])),
 ]:
     llm = make_llm([step, {"finish": "Asked nothing."}])
     conversation = conversation_for(None, llm=llm)
@@ -267,7 +300,7 @@ conversation.run()
 p = pending(conversation)
 invalid["two_questions"] = {
     "observations": observations(conversation),
-    "pending_question": p.question if p else None,
+    "pending_question": p.message if p else None,
     "llm_calls": llm.call_count,
     "status": conversation.state.execution_status.value,
 }

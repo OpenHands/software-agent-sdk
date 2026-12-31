@@ -46,9 +46,11 @@ from openhands.agent_server.project_wake import (
 )
 from openhands.agent_server.projects_router import projects_router
 from openhands.sdk import LLM, Agent, Message, TextContent
+from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.errors import Unprocessable
 from openhands.sdk.event import MessageEvent
+from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.profiles import ACPAgentProfile, OpenHandsAgentProfile
 from openhands.sdk.workspace import LocalWorkspace
 from tests.agent_server.conftest import install_test_context, update_test_context
@@ -2097,3 +2099,246 @@ def test_a_workspace_file_opens_where_files_cannot_be_nonblocking(
 
     with open_workspace_file(tmp_path, "notes.md") as file:
         assert file.read() == b"hello"
+
+
+# Usage
+
+
+def _metrics(model: str, cost: float, prompt: int, completion: int) -> Metrics:
+    metrics = Metrics(model_name=model)
+    metrics.add_cost(cost)
+    metrics.add_token_usage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+        context_window=128_000,
+        response_id="r",
+    )
+    return metrics
+
+
+async def _spend(
+    service: ConversationService, conversation_id: UUID, **by_usage: Metrics
+) -> None:
+    """Give a conversation usage, saved as a run saves it."""
+    event_service = await service.get_event_service(conversation_id)
+    assert event_service is not None
+    state = await event_service.get_state()
+    with state:
+        state.stats = ConversationStats(usage_to_metrics=dict(by_usage))
+
+
+@pytest.mark.asyncio
+async def test_usage_sums_every_member_with_the_coordinator_first(
+    client, service, stores, tmp_path
+):
+    coordinator = await _start(service, tmp_path, title="Coordinator")
+    project = await _project_led_by(client, stores, service, coordinator)
+    pid = project["id"]
+    cheap = await _start(service, tmp_path, title="Cheap worker")
+    costly = await _start(service, tmp_path, title="Costly worker")
+    idle = await _start(service, tmp_path, title="No spend yet")
+    outsider = await _start(service, tmp_path, title="Not in the project")
+    for worker in (cheap, costly, idle):
+        await _join(service, pid, worker)
+    await _spend(service, coordinator, agent=_metrics("deepseek", 0.01, 100, 10))
+    await _spend(service, cheap, agent=_metrics("deepseek", 0.02, 200, 20))
+    await _spend(
+        service,
+        costly,
+        agent=_metrics("deepseek", 0.5, 5000, 500),
+        condenser=_metrics("gpt-mini", 0.1, 1000, 100),
+    )
+    await _spend(service, outsider, agent=_metrics("deepseek", 9.0, 1, 1))
+    await client.post(f"/api/projects/{pid}/conversations/{cheap}/resolve")
+
+    body = (await client.get(f"/api/projects/{pid}/usage")).json()
+
+    assert body["total"]["cost"] == pytest.approx(0.63)
+    assert body["complete"] is True
+    assert body["total"]["accumulated_token_usage"]["prompt_tokens"] == 6300
+    assert body["total"]["model_name"] is None
+    assert [(m["model_name"], m["cost"]) for m in body["models"]] == [
+        ("deepseek", pytest.approx(0.53)),
+        ("gpt-mini", pytest.approx(0.1)),
+    ]
+    rows = body["conversations"]
+    assert [(r["title"], r["coordinator"]) for r in rows] == [
+        ("Coordinator", True),
+        ("Costly worker", False),
+        ("Cheap worker", False),
+        ("No spend yet", False),
+    ]
+    assert rows[1]["usage"]["cost"] == pytest.approx(0.6)
+    assert rows[3]["usage"]["cost"] == 0
+
+
+@pytest.mark.asyncio
+async def test_archived_members_keep_counting(client, service, stores, tmp_path):
+    coordinator = await _start(service, tmp_path)
+    project = await _project_led_by(client, stores, service, coordinator)
+    pid = project["id"]
+    worker = await _start(service, tmp_path)
+    await _join(service, pid, worker)
+    await _spend(service, worker, agent=_metrics("deepseek", 0.25, 10, 1))
+
+    await service.set_conversation_archived(worker, archived=True)
+    body = (await client.get(f"/api/projects/{pid}/usage")).json()
+
+    assert await service.is_conversation_archived(worker)
+    assert body["total"]["cost"] == pytest.approx(0.25)
+    assert body["total"]["model_name"] == "deepseek"
+
+
+@pytest.mark.asyncio
+async def test_a_removed_conversation_stops_counting(client, service, stores, tmp_path):
+    coordinator = await _start(service, tmp_path)
+    project = await _project_led_by(client, stores, service, coordinator)
+    pid = project["id"]
+    worker = await _start(service, tmp_path)
+    await _join(service, pid, worker)
+    await _spend(service, worker, agent=_metrics("deepseek", 0.25, 10, 1))
+
+    await client.delete(f"/api/projects/{pid}/conversations/{worker}")
+    body = (await client.get(f"/api/projects/{pid}/usage")).json()
+
+    assert body["total"]["cost"] == 0
+    assert body["models"] == []
+    assert [r["conversation_id"] for r in body["conversations"]] == [coordinator.hex]
+
+
+@pytest.mark.asyncio
+async def test_usage_of_an_unknown_project_is_404(client):
+    response = await client.get("/api/projects/00000000000000000000000000000000/usage")
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_member_whose_state_cannot_be_read_marks_the_total_incomplete(
+    client, service, stores, tmp_path
+):
+    coordinator = await _start(service, tmp_path)
+    project = await _project_led_by(client, stores, service, coordinator)
+    pid = project["id"]
+    worker = await _start(service, tmp_path)
+    await _join(service, pid, worker)
+    await _spend(service, coordinator, agent=_metrics("deepseek", 0.25, 10, 1))
+    base_state = tmp_path / "conversations" / worker.hex / "base_state.json"
+    base_state.write_text("{not json")
+
+    body = (await client.get(f"/api/projects/{pid}/usage")).json()
+
+    assert body["complete"] is False
+    assert body["total"]["cost"] == pytest.approx(0.25)
+    rows = {r["conversation_id"]: r for r in body["conversations"]}
+    assert rows[worker.hex]["usage"] is None
+
+
+@pytest.mark.asyncio
+async def test_costs_in_different_currencies_are_not_added_up(
+    client, service, stores, tmp_path
+):
+    coordinator = await _start(service, tmp_path)
+    project = await _project_led_by(client, stores, service, coordinator)
+    pid = project["id"]
+    acp_worker = await _start(service, tmp_path)
+    await _join(service, pid, acp_worker)
+    euros = Metrics(model_name="claude-code")
+    euros.add_cost(2.0, currency="EUR")
+    await _spend(service, coordinator, agent=_metrics("deepseek", 1.0, 10, 1))
+    await _spend(service, acp_worker, agent=euros)
+
+    body = (await client.get(f"/api/projects/{pid}/usage")).json()
+
+    assert (body["total"]["cost"], body["total"]["currency"]) == (None, None)
+    assert body["total"]["cost_by_currency"] == {
+        "EUR": pytest.approx(2.0),
+        "USD": pytest.approx(1.0),
+    }
+    rows = {r["conversation_id"]: r["usage"] for r in body["conversations"]}
+    assert (rows[acp_worker.hex]["cost"], rows[acp_worker.hex]["currency"]) == (
+        pytest.approx(2.0),
+        "EUR",
+    )
+    models = {m["model_name"]: m for m in body["models"]}
+    assert models["claude-code"]["currency"] == "EUR"
+
+
+@pytest.mark.asyncio
+async def test_one_conversation_charged_in_two_currencies_keeps_both(
+    client, service, stores, tmp_path
+):
+    """Saved and read back from disk, a ledger in euros and credits is
+    neither 5 of anything nor dollars."""
+    coordinator = await _start(service, tmp_path)
+    project = await _project_led_by(client, stores, service, coordinator)
+    pid = project["id"]
+    mixed = Metrics(model_name="claude-code")
+    mixed.add_cost(2.0, currency="EUR")
+    mixed.add_cost(3.0, currency="XCR")
+    await _spend(service, coordinator, agent=mixed)
+
+    body = (await client.get(f"/api/projects/{pid}/usage")).json()
+
+    row = body["conversations"][0]["usage"]
+    for spend in (row, body["total"], body["models"][0]):
+        assert (spend["cost"], spend["currency"]) == (None, None)
+        assert spend["cost_by_currency"] == {
+            "EUR": pytest.approx(2.0),
+            "XCR": pytest.approx(3.0),
+        }
+
+
+@pytest.mark.asyncio
+async def test_tokens_with_no_price_are_flagged_before_grouping(
+    client, service, stores, tmp_path
+):
+    """A priced coordinator and an unpriced worker on the same model: the
+    model's row and the total say the cost leaves tokens out."""
+    coordinator = await _start(service, tmp_path)
+    project = await _project_led_by(client, stores, service, coordinator)
+    pid = project["id"]
+    worker = await _start(service, tmp_path)
+    await _join(service, pid, worker)
+    await _spend(service, coordinator, agent=_metrics("acme", 0.5, 100, 10))
+    await _spend(service, worker, agent=_metrics("acme", 0.0, 5000, 500))
+
+    body = (await client.get(f"/api/projects/{pid}/usage")).json()
+
+    assert body["total"]["priced"] is False
+    assert [(m["model_name"], m["priced"]) for m in body["models"]] == [("acme", False)]
+    rows = {r["conversation_id"]: r["usage"] for r in body["conversations"]}
+    assert rows[coordinator.hex]["priced"] is True
+    assert rows[worker.hex]["priced"] is False
+
+
+@pytest.mark.asyncio
+async def test_currencies_survive_a_server_restart(client, service, stores, tmp_path):
+    """Euros and credits, saved, then read by a new server from disk alone:
+    still {EUR: 2, XCR: 3}, never 5 dollars."""
+    from openhands.agent_server.project_usage import project_usage
+
+    coordinator = await _start(service, tmp_path)
+    project = await _project_led_by(client, stores, service, coordinator)
+    mixed = Metrics(model_name="claude-code")
+    mixed.add_cost(2.0, currency="EUR")
+    mixed.add_cost(3.0, currency="XCR")
+    await _spend(service, coordinator, agent=mixed)
+    saved = json.loads(
+        (service.conversations_dir / coordinator.hex / "base_state.json").read_text()
+    )
+    assert saved["stats"]["usage_to_metrics"]["agent"]["cost_by_currency"] == {
+        "EUR": 2.0,
+        "XCR": 3.0,
+    }
+
+    async with ConversationService(
+        conversations_dir=service.conversations_dir, stores=stores
+    ) as restarted:
+        usage = await project_usage(restarted, UUID(project["id"]), coordinator)
+
+    for spend in (usage.total, usage.conversations[0].usage, usage.models[0]):
+        assert spend is not None
+        assert (spend.cost, spend.currency) == (None, None)
+        assert spend.cost_by_currency == {"EUR": 2.0, "XCR": 3.0}

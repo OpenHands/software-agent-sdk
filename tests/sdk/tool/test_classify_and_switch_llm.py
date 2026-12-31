@@ -102,13 +102,13 @@ def _patch_classifier(
     """Make the classifier profile resolve to a scripted TestLLM."""
     real_load = conversation._profile_store.load
 
-    def fake_load(name: str, *, cipher=None):
+    def fake_load(name: str):
         if name == "classifier":
             return TestLLM.from_messages(
                 [Message(role="assistant", content=[TextContent(text=reply)])],
                 usage_id="classifier",
             )
-        return real_load(name, cipher=cipher)
+        return real_load(name)
 
     monkeypatch.setattr(conversation._profile_store, "load", fake_load)
 
@@ -632,9 +632,9 @@ def test_classifier_call_receives_conversation_call_context(
             seen.append(kwargs.get("call_context"))
             return super().completion(messages, *args, **kwargs)
 
-    def fake_load(name: str, *, cipher=None):
+    def fake_load(name: str):
         if name != "classifier":
-            return real_load(name, cipher=cipher)
+            return real_load(name)
         return RecordingClassifier.from_messages(
             [Message(role="assistant", content=[TextContent(text="1")])],
             usage_id="classifier",

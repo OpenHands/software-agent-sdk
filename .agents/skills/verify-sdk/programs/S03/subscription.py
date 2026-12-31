@@ -52,9 +52,32 @@ if llm is not None:
         "stream": llm.stream,
         "uses_responses_api": llm.uses_responses_api(),
     }
-_, out["unsupported_model_error"] = attempt(
-    lambda: LLM.subscription_login(vendor="openai", model="gpt-4o")
-)
+# Any OpenAI model ID is accepted, bare or with `openai/` (OpenAI decides what
+# the account may use); an empty or other-provider ID is refused.
+out["custom_model"] = {}
+for label, model in (
+    ("bare", "custom-codex-preview"),
+    ("prefixed", "openai/custom-codex-preview"),
+):
+    custom, err = attempt(
+        lambda model=model: LLM.subscription_login(vendor="openai", model=model)
+    )
+    out["custom_model"][label] = (
+        {
+            "model": custom.model,
+            "api_mode": custom.api_mode,
+            "uses_responses_api": custom.uses_responses_api(),
+            "base_url": custom.base_url,
+        }
+        if custom is not None
+        else {"error": err}
+    )
+out["invalid_model_errors"] = {
+    label: attempt(
+        lambda model=model: LLM.subscription_login(vendor="openai", model=model)
+    )[1]
+    for label, model in (("empty", ""), ("other_provider", "anthropic/claude-x"))
+}
 # A fresh login needs consent; without a terminal and without a prior consent
 # marker it refuses instead of opening a browser.
 _, out["forced_login_error"] = attempt(
@@ -145,6 +168,36 @@ if llm is not None:
         out["restored_effort"][label] = (
             restored.reasoning_effort if restored is not None else err
         )
+    restored, err = attempt(
+        lambda: create_subscription_llm_from_config(
+            LLM(model="openai/custom-codex-preview", auth_type="subscription")
+        )
+    )
+    out["restored_custom"] = (
+        {
+            "model": restored.model,
+            "uses_responses_api": restored.uses_responses_api(),
+        }
+        if restored is not None
+        else {"error": err}
+    )
+    # The custom ID goes to the Responses endpoint like a listed one.
+    custom, _ = attempt(
+        lambda: LLM.subscription_login(vendor="openai", model="custom-codex-preview")
+    )
+    if custom is not None:
+        with FakeProvider([{"text": "custom reply"}]) as server:
+            local = custom.model_copy(update={"base_url": server.url})
+            reply, err = attempt(
+                lambda: local.responses(messages, on_token=lambda _e: None)
+            )
+            out["custom_request"] = {
+                "error": err,
+                "paths": [q["path"] for q in server.requests],
+                "model": server.requests[-1]["body"].get("model")
+                if server.requests
+                else None,
+            }
 
     dumped = llm.model_dump_json()
     restored = LLM.model_validate_json(dumped)

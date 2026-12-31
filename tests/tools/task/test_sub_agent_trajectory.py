@@ -69,4 +69,10 @@ def test_sub_agent_records_into_the_parent_journal(tmp_path, monkeypatch):
         child_kinds
     )
     assert "capture_start" not in child_kinds
+    (close,) = [row["data"] for row in journal_rows if row["kind"] == "child_close"]
+    assert close["conversation_id"] == child
+    assert close["execution_status"] == "finished"
+    assert close["event_count"] > operation["data"]["initial_event_count"]
+    assert close["sdk_metrics"]["response_entries"] == 1
+    assert close["sdk_metrics"]["token_entries"] == 1
     assert journal_rows[-1]["kind"] == "capture_end"

@@ -21,6 +21,7 @@ from openhands.agent_server.dependencies import (
     get_conversation_service,
 )
 from openhands.agent_server.event_service import EventService
+from openhands.agent_server.session_key_hash import hash_session_api_key
 from openhands.agent_server.workspace_session import (
     MAX_WORKSPACE_SESSIONS,
     WorkspaceSessionStore,
@@ -43,6 +44,8 @@ def client_factory(tmp_path):
         workspace_dir=None,
         web_url: str | None = None,
         auth_public_keys=(),
+        session_api_keys=(SESSION_KEY,),
+        session_api_key_hashes=(),
     ) -> TestClient:
         ws = workspace_dir if workspace_dir is not None else tmp_path
 
@@ -61,7 +64,8 @@ def client_factory(tmp_path):
 
         app = create_app(
             Config(
-                session_api_keys=[SESSION_KEY],
+                session_api_keys=list(session_api_keys),
+                session_api_key_hashes=list(session_api_key_hashes),
                 auth_public_keys=list(auth_public_keys),
                 web_url=web_url,
             )
@@ -545,3 +549,29 @@ def test_session_store_evicts_the_oldest_non_expiring_session():
     assert not store.is_valid(tokens[0])
     assert store.is_valid(tokens[1])
     assert store.is_valid(tokens[-1])
+
+
+def test_hashed_session_key_mints_a_random_cookie_that_opens_workspace_files(
+    client_factory, workspace_with_index
+):
+    cid = uuid4()
+    client = client_factory(
+        conversation_id=cid,
+        workspace_dir=workspace_with_index,
+        session_api_keys=(),
+        session_api_key_hashes=(hash_session_api_key(SESSION_KEY),),
+    )
+    headers = {"X-Session-API-Key": SESSION_KEY}
+
+    assert client.post("/api/auth/workspace-session").status_code == 401
+    wrong = client.post(
+        "/api/auth/workspace-session", headers={"X-Session-API-Key": "wrong"}
+    )
+    assert wrong.status_code == 401
+    minted = client.post("/api/auth/workspace-session", headers=headers)
+    assert minted.status_code == 204
+
+    cookie = client.cookies[WORKSPACE_SESSION_COOKIE_NAME]
+    assert cookie not in (SESSION_KEY, hash_session_api_key(SESSION_KEY))
+    assert client.get(_workspace_url(cid)).status_code == 200
+    assert client.get("/api/conversations").status_code == 401

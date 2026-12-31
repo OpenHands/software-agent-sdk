@@ -8,8 +8,13 @@ Usage: llm_calls.py MODE
                   bump, then raised; a length-capped empty reply and a
                   reasoning-only reply returned
   errors          provider errors mapped to the SDK's typed exceptions
+  long-prompt-wordings  each provider's "prompt too long" error text mapped
+                  to the SDK's exceptions
   timeouts        per-attempt timeout and async stream idle timeout; the
                   timeout retry budget and the final error's summary
+  zero-timeout    timeout=0 (completion, acompletion) and
+                  stream_idle_timeout=0 (streamed acompletion) against a reply
+                  that takes 0.5 s, next to timeout=None
   streaming       sync/async streaming callbacks, and stream without callback
   prompted        text replies parsed back into tool calls (non-native)
   cache-too-small a prompt-cache rejection retried without cache markers
@@ -274,6 +279,40 @@ elif mode == "errors":
     mapped["connection_refused"] = err
     out["mapped"] = mapped
 
+elif mode == "long-prompt-wordings":
+    # Each provider's "prompt too long" text, sent by an OpenAI-compatible
+    # endpoint; the SDK classifies on the text, so one wire format serves all.
+    cases = {
+        "openai": (
+            400,
+            "This model's maximum context length is 32768 tokens. However, your "
+            "messages resulted in 35000 tokens. Please reduce the length of the "
+            "messages.",
+        ),
+        "dashscope": (400, "Range of input length should be [1, 129024]"),
+        "zai_1261": (400, "Prompt exceeds max length"),
+        "zai_glm": (400, "tokens in request more than max tokens allowed"),
+        "deepinfra": (
+            400,
+            "Requested input length 600010 exceeds maximum input length 131071",
+        ),
+        "workers_ai": (
+            413,
+            "AiError: Ai: The estimated number of input and maximum output tokens "
+            "(900047) exceeded this model context window limit (32000).",
+        ),
+        "bedrock_nova": (
+            400,
+            "Input Tokens Exceeded: Number of input tokens exceeds maximum length.",
+        ),
+    }
+    mapped = {}
+    for name, (status, message) in cases.items():
+        with FakeProvider([{"status": status, "message": message}]) as s:
+            _, err, _ = attempt(lambda: chat_llm(s, num_retries=1).completion(MESSAGES))
+            mapped[name] = err
+    out["mapped"] = mapped
+
 elif mode == "timeouts":
     with FakeProvider(
         [{"delay": 3, "text": "late"}, {"delay": 3, "text": "late"}]
@@ -384,6 +423,46 @@ elif mode == "timeouts":
             ],
         }
         conversation.close()
+
+elif mode == "zero-timeout":
+    # A reply that takes 0.5 s (or a stream that pauses 0.5 s) under each
+    # setting; one attempt each so a failure shows at once.
+    def call(stream: bool, paths=("completion", "acompletion"), **kw) -> dict:
+        step = {"stall": 0.5} if stream else {"delay": 0.5}
+        result = {}
+        for path in paths:
+            with FakeProvider([{**step, "text": "slow ok"}]) as s:
+                llm = chat_llm(s, num_retries=1, stream=stream, **FAST, **kw)
+
+                async def ignore(chunk) -> None:
+                    pass
+
+                def run_sync():
+                    return llm.completion(MESSAGES)
+
+                def run_async():
+                    return asyncio.run(
+                        llm.acompletion(MESSAGES, on_token=ignore if stream else None)
+                    )
+
+                fn = run_sync if path == "completion" else run_async
+                r, err, text, secs = attempt_message(fn)
+                result[path] = {
+                    "text": text_of(r) if r else None,
+                    "error": err,
+                    "message": text,
+                    "seconds": secs,
+                    "requests": len(s.requests),
+                }
+        result["timeout"] = llm.timeout
+        result["stream_idle_timeout"] = llm.stream_idle_timeout
+        return result
+
+    out["none"] = call(False, timeout=None)
+    out["zero"] = call(False, timeout=0)
+    out["zero_idle"] = call(
+        True, paths=("acompletion",), timeout=None, stream_idle_timeout=0
+    )
 
 elif mode == "streaming":
     with FakeProvider([{"text": "plain reply"}]) as s:

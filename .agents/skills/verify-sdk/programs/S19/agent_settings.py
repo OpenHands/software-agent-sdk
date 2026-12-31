@@ -444,7 +444,18 @@ def _():
     current = OpenHandsAgentSettings(llm=llm()).model_dump(
         mode="json", context={"expose_secrets": "plaintext"}
     )
+    # A v10 payload saved with the removed `llm.log_completions` key.
+    v10 = validate_agent_settings(
+        {
+            "schema_version": 10,
+            "agent_kind": "openhands",
+            "llm": {"model": "m", "log_completions": True},
+        }
+    )
+    v10_llm = v10.model_dump(mode="json")["llm"]
     return {
+        "v10_log_completions_to_file": v10_llm.get("log_completions_to_file"),
+        "v10_dump_has_old_key": "log_completions" in v10_llm,
         "current_version": AGENT_SETTINGS_SCHEMA_VERSION,
         "v0_loaded": type(v0).__name__,
         "v0_dump_version": v0.model_dump(mode="json")["schema_version"],
