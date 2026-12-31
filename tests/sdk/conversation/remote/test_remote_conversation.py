@@ -1,6 +1,8 @@
 """Tests for RemoteConversation."""
 
+import gc
 import uuid
+import weakref
 from unittest.mock import Mock, patch
 
 import httpx
@@ -875,6 +877,38 @@ class TestRemoteConversation:
         assert chunks[0].choices[0].delta.content == "Hel"
         assert chunks[0].choices[0].delta.reasoning_content == "think"
         assert delta in events
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_streamed_delta_ids_are_released_after_delivery(
+        self, mock_ws_client: Mock
+    ) -> None:
+        self.setup_mock_client()
+        mock_ws_client.return_value = Mock()
+        events: list[Event] = []
+        Conversation(
+            agent=self.agent,
+            workspace=self.workspace,
+            visualizer=None,
+            callbacks=[events.append],
+        )
+        socket_callback = mock_ws_client.call_args.kwargs["callback"]
+
+        # A str subclass lets us observe ID lifetime without inspecting the cache.
+        class DeltaID(str):
+            pass
+
+        delta = StreamingDeltaEvent(content="hello")
+        delta = delta.model_copy(update={"id": DeltaID(delta.id)})
+        id_ref = weakref.ref(delta.id)
+        socket_callback(delta)
+        assert delta in events
+
+        events.clear()
+        del delta
+        gc.collect()
+        assert id_ref() is None
 
     @patch(
         "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
