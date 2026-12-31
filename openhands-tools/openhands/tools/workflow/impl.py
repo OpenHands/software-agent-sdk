@@ -26,6 +26,8 @@ _MAX_SCRIPT_CHARS = 20_000
 _MAX_REDUCE_INPUT_CHARS = 12_000
 _TRUNCATION_MARKER = "\n... [truncated workflow intermediate results]"
 _WORKFLOW_TIMEOUT_SECONDS = 3600.0  # 1 hour; prevents indefinitely hung workflows
+_STOP_GRACE_SECONDS = 30.0
+_STOP_POLL_SECONDS = 0.1
 _UNSAFE_CALLS = frozenset(
     {
         "breakpoint",
@@ -69,6 +71,8 @@ class _TaskStarter(Protocol):
         description: str | None = None,
         conversation: LocalConversation | None = None,
     ) -> _TaskLike: ...
+
+    def interrupt_tasks(self) -> int: ...
 
     def close(self) -> None: ...
 
@@ -252,6 +256,14 @@ class WorkflowContext:
             else:
                 flattened.append(value)
         return flattened
+
+    async def _stop_agents(self) -> None:
+        """Interrupt running sub-agents and wait briefly for them to stop."""
+        deadline = asyncio.get_running_loop().time() + _STOP_GRACE_SECONDS
+        while self._manager.interrupt_tasks():
+            if asyncio.get_running_loop().time() >= deadline:
+                return
+            await asyncio.sleep(_STOP_POLL_SECONDS)
 
     def close(self) -> None:
         if self._closed:
@@ -437,15 +449,24 @@ def execute_workflow_script(script: str, context: WorkflowContext) -> Any:
         raise WorkflowScriptError("Workflow entry point must be async")
 
     async def _run_with_timeout() -> Any:
-        async with asyncio.timeout(_WORKFLOW_TIMEOUT_SECONDS):
-            return await main(context)
+        try:
+            async with asyncio.timeout(_WORKFLOW_TIMEOUT_SECONDS):
+                return await main(context)
+        except TimeoutError:
+            await context._stop_agents()
+            raise
 
     try:
         return asyncio.run(_run_with_timeout())
     except TimeoutError:
-        raise WorkflowScriptError(
-            f"Workflow timed out after {_WORKFLOW_TIMEOUT_SECONDS:.0f} seconds"
-        ) from None
+        message = f"Workflow timed out after {_WORKFLOW_TIMEOUT_SECONDS:.0f} seconds"
+        # asyncio.run() has also waited for the sub-agent threads by now.
+        if still_running := context._manager.interrupt_tasks():
+            message += (
+                f"; {still_running} sub-agent(s) still running a step will stop "
+                "when it ends"
+            )
+        raise WorkflowScriptError(message) from None
 
 
 def _format_exception(error: Exception) -> str:
