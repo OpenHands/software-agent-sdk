@@ -4324,19 +4324,72 @@ async def test_event_service_start_failure_releases_startup_resources(
         lease_ttl_seconds=30.0,
     )
     lease_path = tmp_path / stored.id.hex / LEASE_FILE_NAME
+    executor = None
 
-    with patch.object(service, "_scrub_persisted_credentials", new=AsyncMock()):
+    async def capture_startup_resources():
+        nonlocal executor
+        executor = service._state_executor
+        assert lease_path.exists()
+
+    with patch.object(
+        service, "_scrub_persisted_credentials", capture_startup_resources
+    ):
         try:
             with pytest.raises(ValueError, match="without an agent"):
                 await service.start()
 
+            assert executor is not None
+            with pytest.raises(RuntimeError, match="after shutdown"):
+                executor.submit(lambda: None)
+            assert not lease_path.exists()
             assert service._state_executor is None
             assert service._lease is None
             assert service._lease_generation is None
-            assert not lease_path.exists()
         finally:
             # Keep the regression test itself from leaking resources on the
             # unfixed implementation, so the failure remains isolated.
+            await service.close()
+
+
+@pytest.mark.asyncio
+async def test_event_service_start_cancellation_releases_startup_resources(
+    tmp_path: Path,
+) -> None:
+    stored = _make_stored(tmp_path)
+    service = EventService(
+        stored=stored, conversations_dir=tmp_path, lease_ttl_seconds=30.0
+    )
+    lease_path = tmp_path / stored.id.hex / LEASE_FILE_NAME
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_scrub():
+        entered.set()
+        await release.wait()
+
+    with patch.object(service, "_scrub_persisted_credentials", blocked_scrub):
+        task = asyncio.create_task(service.start())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            executor = service._state_executor
+            assert executor is not None
+            assert lease_path.exists()
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            with pytest.raises(RuntimeError, match="after shutdown"):
+                executor.submit(lambda: None)
+            assert not lease_path.exists()
+            assert service._state_executor is None
+            assert service._lease is None
+            assert service._lease_generation is None
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
             await service.close()
 
 
