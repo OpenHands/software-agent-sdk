@@ -4312,6 +4312,35 @@ async def test_event_service_skips_lease_when_ttl_is_zero(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_event_service_start_failure_releases_startup_resources(
+    tmp_path: Path,
+) -> None:
+    """A failed start must not leave its executor or conversation lease alive."""
+    stored = _make_stored(tmp_path)
+    service = EventService(
+        stored=stored,
+        agent=None,
+        conversations_dir=tmp_path,
+        lease_ttl_seconds=30.0,
+    )
+    lease_path = tmp_path / stored.id.hex / LEASE_FILE_NAME
+
+    with patch.object(service, "_scrub_persisted_credentials", new=AsyncMock()):
+        try:
+            with pytest.raises(ValueError, match="without an agent"):
+                await service.start()
+
+            assert service._state_executor is None
+            assert service._lease is None
+            assert service._lease_generation is None
+            assert not lease_path.exists()
+        finally:
+            # Keep the regression test itself from leaking resources on the
+            # unfixed implementation, so the failure remains isolated.
+            await service.close()
+
+
+@pytest.mark.asyncio
 async def test_event_service_creates_lease_with_custom_ttl(tmp_path: Path) -> None:
     stored = _make_stored(tmp_path)
     service = EventService(
