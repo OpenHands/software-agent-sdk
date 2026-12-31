@@ -2168,6 +2168,12 @@ export type AgentErrorEvent = {
    */
   recovery_reason?: 'server_restart' | null;
   /**
+   * Skip Reason
+   *
+   * Why the agent skipped execution of this tool call.
+   */
+  skip_reason?: 'after_finish' | null;
+  /**
    * Source
    */
   source?: 'agent' | 'user' | 'environment' | 'hook';
