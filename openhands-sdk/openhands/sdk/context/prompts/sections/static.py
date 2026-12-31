@@ -167,6 +167,8 @@ Maintenance habits:
         )
 
     def render(self, ctx: PromptContext) -> str | None:
+        if ctx.has_memory_recorder:
+            return None
         if ctx.template_kwargs.get("memory_enabled"):
             guidance = self._TWO_TIER_GUIDANCE.format(
                 user_memory_line=self._user_memory_line()

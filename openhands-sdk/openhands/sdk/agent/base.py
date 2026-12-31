@@ -39,6 +39,7 @@ from openhands.sdk.mcp.tool import MCPToolDefinition, MCPToolExecutor
 from openhands.sdk.tool import (
     BUILT_IN_TOOL_CLASSES,
     BUILT_IN_TOOLS,
+    MemoryRecordingTool,
     Tool,
     ToolDefinition,
     resolve_tool,
@@ -103,6 +104,11 @@ def _load_soul_md() -> str:
     except Exception as exc:
         logger.debug("Could not read SOUL.md from %s: %s", _SOUL_PATH, exc)
     return _DEFAULT_SOUL
+
+
+def _check_memory_recorders(tools: Iterable[ToolDefinition]) -> None:
+    if sum(isinstance(t, MemoryRecordingTool) for t in tools) > 1:
+        raise ValueError("Select only one memory recording tool per agent")
 
 
 class AgentBase(DiscriminatedUnionMixin, ABC):
@@ -514,8 +520,13 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
                 "security_policy_content": policy_content,
             }
 
+        with self._tools_lock:
+            has_recorder = any(
+                isinstance(t, MemoryRecordingTool) for t in self._tools.values()
+            )
         return PromptContext(
             template_kwargs=template_kwargs,
+            has_memory_recorder=has_recorder,
             tool_names=tuple(t.name for t in self.tools),
             tool_guidance=self._tool_guidance(),
             platform=Platform.current(),
@@ -657,6 +668,8 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
         if len(tool_names) != len(set(tool_names)):
             duplicates = set(name for name in tool_names if tool_names.count(name) > 1)
             raise ValueError(f"Duplicate tool names found: {duplicates}")
+
+        _check_memory_recorders(tools)
 
         # Store tools in a dict for easy access
         self._tools = {tool.name: tool for tool in tools}
@@ -911,6 +924,7 @@ class AgentBase(DiscriminatedUnionMixin, ABC):
             # AgentBase is frozen; replace the tool map rather than mutating
             # it in place, so Agent.model_copy() snapshots don't share state.
             updated = {**self._tools, **{tool.name: tool for tool in tools}}
+            _check_memory_recorders(updated.values())
             object.__setattr__(self, "_tools", updated)
 
     def _on_mcp_tools_changed(self, tools: Sequence[ToolDefinition]) -> None:

@@ -80,6 +80,7 @@ class PromptContext(BaseModel):
     )
     tool_names: tuple[str, ...] = Field(default_factory=tuple)
     tool_guidance: tuple[str, ...] = Field(default_factory=tuple)
+    has_memory_recorder: bool = False
     platform: Platform = Field(default_factory=Platform.current)
     working_dir: str | None = None
     now: str | None = None

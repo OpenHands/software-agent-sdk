@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 from openhands.sdk.logger import get_logger
 from openhands.sdk.tool.spec import Tool
-from openhands.sdk.tool.tool import ToolDefinition
+from openhands.sdk.tool.tool import MemoryRecordingTool, ToolDefinition
 
 
 if TYPE_CHECKING:
@@ -134,6 +134,8 @@ def register_tool(
     if not isinstance(name, str) or not name.strip():
         raise ValueError("ToolDefinition name must be a non-empty string")
 
+    if isinstance(factory, MemoryRecordingTool):
+        raise TypeError("Register a memory recorder class, not a shared instance")
     if isinstance(factory, ToolDefinition):
         resolver = _resolver_from_instance(name, factory)
         usability_checker = _usability_from_instance(factory)
@@ -151,6 +153,13 @@ def register_tool(
     with _LOCK:
         # TODO: throw exception when registering duplicate name tools
         if name in _REG:
+            previous = _TOOL_CLASSES[name]
+            if issubclass(previous, MemoryRecordingTool) or issubclass(
+                tool_class, MemoryRecordingTool
+            ):
+                if previous is tool_class:
+                    return
+                raise ValueError(f"Conflicting memory recorder registration: {name}")
             logger.warning(f"Duplicate tool name registered: {name}")
         _REG[name] = resolver
         _USABILITY_REG[name] = usability_checker

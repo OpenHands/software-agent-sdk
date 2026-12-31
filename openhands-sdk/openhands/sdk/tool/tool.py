@@ -862,6 +862,13 @@ class ToolDefinition[ActionT, ObservationT](DiscriminatedUnionMixin, ABC):
         raise ValueError(error_msg)
 
 
+class MemoryRecordingTool[ActionT, ObservationT](ToolDefinition[ActionT, ObservationT]):
+    """Supply memory instructions through prompt_guidance and serialize note writes."""
+
+    def declared_resources(self, action: Action) -> DeclaredResources:  # noqa: ARG002
+        return DeclaredResources(keys=("memory:notes",), declared=True)
+
+
 def _prioritize_schema_fields(
     schema: dict[str, Any], priority: tuple[str, ...]
 ) -> None:
