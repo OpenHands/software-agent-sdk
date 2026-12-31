@@ -1487,6 +1487,13 @@ class EventService:
             )
 
     async def start(self):
+        try:
+            await self._start()
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _start(self):
         # Store the main event loop for cross-thread communication
         self._main_loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
         # Created here, not lazily: _emit_event_from_thread submits to it from
