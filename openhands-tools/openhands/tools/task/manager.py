@@ -112,6 +112,7 @@ class TaskManager:
 
         self._tasks: dict[str, Task] = {}
         self._tasks_lock = threading.Lock()
+        self._interrupted = False
 
         # Set once in _ensure_parent: uses the parent's subagents dir
         # when the parent persists, otherwise a temporary directory.
@@ -290,6 +291,8 @@ class TaskManager:
         )
 
         with self._tasks_lock:
+            if self._interrupted:
+                raise RuntimeError("Sub-agent tasks were stopped.")
             task_id, conversation_id = self._generate_ids()
 
             sub_conversation = self._get_conversation(
@@ -544,6 +547,23 @@ class TaskManager:
             parent.conversation_stats.usage_to_metrics[f"task:{task.id}"] = (
                 task.conversation.conversation_stats.get_combined_metrics()
             )
+
+    def interrupt_tasks(self) -> int:
+        """Interrupt running tasks and refuse new ones.
+
+        A task that is in the middle of a step stops when the step ends. Call
+        again until this returns 0: an interrupt that lands just before a task
+        starts its run does not stop that run.
+
+        Returns:
+            The number of tasks that had not stopped yet.
+        """
+        with self._tasks_lock:
+            self._interrupted = True
+            running = [t.conversation for t in self._tasks.values() if t.conversation]
+        for conversation in running:
+            conversation.interrupt()
+        return len(running)
 
     def close(self) -> None:
         """Clean up temporary directory (if used) and remove all created tasks."""

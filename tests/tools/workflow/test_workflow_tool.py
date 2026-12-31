@@ -4,11 +4,18 @@ import asyncio
 import json
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from typing import cast
 
 import pytest
 
+from openhands.sdk import Agent, Tool
 from openhands.sdk.conversation.impl.local_conversation import LocalConversation
+from openhands.sdk.llm import Message, MessageToolCall, TextContent
+from openhands.sdk.subagent.registry import _reset_registry_for_tests, register_agent
+from openhands.sdk.testing import TestLLM
+from openhands.tools.task.manager import TaskManager
+from openhands.tools.terminal import TerminalTool
 from openhands.tools.workflow import (
     WorkflowAction,
     WorkflowContext,
@@ -47,6 +54,9 @@ class _FakeTaskManager:
         self.prompts.append(f"{subagent_type}: {prompt}")
         self.descriptions.append(description)
         return _FakeTask(result=f"result:{prompt}")
+
+    def interrupt_tasks(self) -> int:
+        return 0
 
     def close(self) -> None:
         self.closed = True
@@ -507,3 +517,88 @@ def test_format_value_long_string_char_truncated() -> None:
     out = _format_value("q" * (_MAX_REDUCE_INPUT_CHARS + 100))
     assert out.endswith("[truncated workflow intermediate results]")
     assert len(out) <= _MAX_REDUCE_INPUT_CHARS + 60
+
+
+@pytest.fixture
+def looping_parent(tmp_path: Path):
+    """A parent whose ``looper`` sub-agent appends 40 lines to ``log``."""
+    steps = [
+        Message(
+            role="assistant",
+            content=[TextContent(text="")],
+            tool_calls=[
+                MessageToolCall(
+                    id=f"call_{i}",
+                    name="terminal",
+                    arguments=json.dumps({"command": f"echo {i} >> log; sleep 0.1"}),
+                    origin="completion",
+                )
+            ],
+        )
+        for i in range(40)
+    ]
+    done = Message(role="assistant", content=[TextContent(text="done")])
+    llm = TestLLM.from_messages([*steps, done])
+    _reset_registry_for_tests()
+    register_agent(
+        name="looper",
+        factory_func=lambda _: Agent(llm=llm, tools=[Tool(name=TerminalTool.name)]),
+        description="appends lines",
+    )
+    parent = LocalConversation(
+        agent=Agent(llm=TestLLM.from_messages([]), tools=[]),
+        workspace=str(tmp_path),
+        visualizer=None,
+    )
+    yield parent
+    parent.close()
+    _reset_registry_for_tests()
+
+
+def test_workflow_timeout_stops_running_sub_agents(
+    looping_parent: LocalConversation,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("openhands.tools.workflow.impl._WORKFLOW_TIMEOUT_SECONDS", 2.0)
+    script = "async def main(wf):\n    return await wf.run_agent('go', 'looper')"
+
+    observation = WorkflowExecutor()(
+        WorkflowAction(name="loop", script=script), looping_parent
+    )
+
+    assert observation.is_error
+    assert observation.text == "Workflow timed out after 2 seconds"
+    assert 0 < len((tmp_path / "log").read_text().splitlines()) < 40
+
+
+def test_interrupted_task_manager_starts_no_more_tasks(
+    looping_parent: LocalConversation, tmp_path: Path
+) -> None:
+    manager = TaskManager()
+    manager.attach_parent(looping_parent)
+
+    assert manager.interrupt_tasks() == 0
+
+    with pytest.raises(RuntimeError, match="stopped"):
+        manager.start_task("go", "looper")
+    assert not (tmp_path / "log").exists()
+
+
+def test_workflow_timeout_reports_sub_agents_that_did_not_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class UnstoppableTaskManager(_FakeTaskManager):
+        def interrupt_tasks(self) -> int:
+            return 2
+
+    monkeypatch.setattr("openhands.tools.workflow.impl._WORKFLOW_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr("openhands.tools.workflow.impl._STOP_GRACE_SECONDS", 0.01)
+    script = """
+async def main(wf):
+    while True:
+        await wf.pipeline([1], lambda item: wf.run_agent("go"))
+"""
+
+    with pytest.raises(WorkflowScriptError, match="2 sub-agent.* still running"):
+        execute_workflow_script(script, _context(UnstoppableTaskManager()))
