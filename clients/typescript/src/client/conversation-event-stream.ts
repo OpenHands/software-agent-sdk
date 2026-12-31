@@ -1,9 +1,20 @@
+import { resolveCredential, webSocketAuthFrame } from './credentials';
+import type { ApiKeyProvider, AuthScheme } from './credentials';
+
 /** Browser transport for the Agent Server conversation event socket. */
 export interface ConversationEventStreamOptions {
   /** Full event socket URL, including any reverse-proxy prefix. */
   url: string;
   queryParams?: Record<string, string | boolean>;
   sessionApiKey?: string | null;
+  /**
+   * Called on every (re)connect for the credential to present in the auth
+   * frame, so a refreshed token is used. Overrides `sessionApiKey`. The stream
+   * reports as connected only once the auth frame is sent.
+   */
+  apiKeyProvider?: ApiKeyProvider;
+  /** How the credential is sent in the auth frame. Defaults to `session-api-key`. */
+  authScheme?: AuthScheme;
   /** Optional WebSocket constructor adapter for environments without the native API. */
   createWebSocket?: (url: string) => WebSocket;
   onOpen?: (event: Event) => void;
@@ -123,42 +134,81 @@ export class ConversationEventStream {
         ? this.options.createWebSocket(url.toString())
         : new WebSocket(url.toString());
       this.socket = socket;
+      let opened = false;
+      let failed = false;
+      // Every terminal outcome of an attempt ends here once. Node 22's undici
+      // WebSocket fires only `error` for a refused handshake, never `close`.
+      const settle = (error: Error | null): boolean => {
+        if (this.socket !== socket) return false;
+        clearTimeout(this.handshakeTimer);
+        this.socket = null;
+        this.update({ isConnected: false, ...(error ? { error } : {}) });
+        return true;
+      };
+      const failHandshake = (error: Error, event: Event): void => {
+        if (!settle(error)) return;
+        failed = true;
+        this.options.onError?.(event);
+        this.scheduleReconnect();
+      };
       this.handshakeTimer = setTimeout(() => {
-        if (this.socket === socket && socket.readyState === 0) socket.close();
+        if (opened || this.socket !== socket) return;
+        failHandshake(new Error('WebSocket handshake timed out'), new Event('error'));
+        socket.close();
       }, 10_000);
       socket.onopen = (event) => {
         if (this.socket !== socket || !this.active) return;
+        opened = true;
         clearTimeout(this.handshakeTimer);
-        const key = this.options.sessionApiKey;
-        if (key) socket.send(JSON.stringify({ type: 'auth', session_api_key: key }));
-        this.update({ isConnected: true, isReconnecting: false, attemptCount: 0, error: null });
-        this.options.onOpen?.(event);
+        const ready = (): void => {
+          this.update({ isConnected: true, isReconnecting: false, attemptCount: 0, error: null });
+          this.options.onOpen?.(event);
+        };
+        const { sessionApiKey, apiKeyProvider, authScheme } = this.options;
+        if (!apiKeyProvider) {
+          if (sessionApiKey) socket.send(webSocketAuthFrame(sessionApiKey, authScheme));
+          ready();
+          return;
+        }
+        // Nothing may be sent before the auth frame, so connect only once it is out.
+        resolveCredential({ apiKey: sessionApiKey ?? undefined, apiKeyProvider }).then(
+          (credential) => {
+            if (this.socket !== socket || !this.active) return;
+            if (credential) socket.send(webSocketAuthFrame(credential, authScheme));
+            ready();
+          },
+          (error: unknown) => {
+            if (this.socket !== socket || !this.active) return;
+            failHandshake(error instanceof Error ? error : new Error(String(error)), event);
+            socket.close();
+          }
+        );
       };
       socket.onmessage = (event) => {
         if (this.socket === socket && this.active) this.options.onMessage?.(event);
       };
       socket.onerror = (event) => {
         if (this.socket !== socket || !this.active) return;
+        if (!opened) {
+          failHandshake(new Error('WebSocket connection failed'), event);
+          return;
+        }
         this.update({ isConnected: false });
         this.options.onError?.(event);
       };
       socket.onclose = (event) => {
         if (this.socket !== socket) {
-          if (!this.active && this.socket === null) this.options.onClose?.(event);
+          // A failed attempt (or a stopped stream) still reports its own close.
+          if (failed || (!this.active && this.socket === null)) this.options.onClose?.(event);
           return;
         }
-        clearTimeout(this.handshakeTimer);
-        this.socket = null;
-        this.update({
-          isConnected: false,
-          ...(event.code !== 1000
-            ? {
-                error: new Error(
-                  `WebSocket closed with code ${event.code}: ${event.reason || 'Connection closed unexpectedly'}`
-                ),
-              }
-            : {}),
-        });
+        settle(
+          event.code !== 1000
+            ? new Error(
+                `WebSocket closed with code ${event.code}: ${event.reason || 'Connection closed unexpectedly'}`
+              )
+            : null
+        );
         if (event.code !== 1000) this.options.onError?.(event);
         this.options.onClose?.(event);
         this.scheduleReconnect();

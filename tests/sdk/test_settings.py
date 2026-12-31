@@ -179,6 +179,7 @@ def test_acp_agent_settings_export_schema_has_acp_section() -> None:
         "acp_command",
         "acp_args",
         "acp_model",
+        "acp_effort",
         "acp_session_mode",
         "acp_prompt_timeout",
         "acp_startup_timeout",
@@ -206,9 +207,18 @@ def test_conversation_settings_export_schema_groups_sections() -> None:
 
     sections = {s.key: s for s in schema.sections}
     general_fields = {f.key: f for f in sections["general"].fields}
-    assert set(general_fields) == {"max_iterations"}
+    assert set(general_fields) == {"max_iterations", "max_budget_per_run"}
     assert general_fields["max_iterations"].default == 500
     assert general_fields["max_iterations"].prominence is SettingProminence.MAJOR
+    assert general_fields["max_budget_per_run"].default is None
+    assert general_fields["max_budget_per_run"].prominence is SettingProminence.MAJOR
+    assert (
+        general_fields["max_budget_per_run"].label
+        == "Default budget per conversation (USD)"
+    )
+    assert "new conversations" in (
+        general_fields["max_budget_per_run"].description or ""
+    )
 
     verification_fields = {f.key: f for f in sections["verification"].fields}
     assert set(verification_fields) == {
@@ -338,6 +348,7 @@ def test_conversation_settings_validates_observability_metadata() -> None:
 def test_conversation_settings_model_dump_roundtrip() -> None:
     settings = ConversationSettings(
         max_iterations=42,
+        max_budget_per_run=2.5,
         confirmation_mode=True,
         security_analyzer="none",
     )
@@ -380,6 +391,41 @@ def test_conversation_settings_create_request() -> None:
     assert overridden_request.max_iterations == 5
     assert isinstance(overridden_request.confirmation_policy, AlwaysConfirm)
     assert overridden_request.security_analyzer is None
+
+
+def test_conversation_settings_create_request_forwards_budget() -> None:
+    workspace = LocalWorkspace(working_dir="/tmp")
+    agent = OpenHandsAgentSettings(llm=LLM(model="test-model")).create_agent()
+
+    unset = ConversationSettings().create_request(
+        StartConversationRequest, agent=agent, workspace=workspace
+    )
+    budgeted = ConversationSettings(max_budget_per_run=2.5).create_request(
+        StartConversationRequest, agent=agent, workspace=workspace
+    )
+    overridden = ConversationSettings(max_budget_per_run=2.5).create_request(
+        StartConversationRequest,
+        agent=agent,
+        workspace=workspace,
+        max_budget_per_run=None,
+    )
+    raised = ConversationSettings(max_budget_per_run=2.5).create_request(
+        StartConversationRequest,
+        agent=agent,
+        workspace=workspace,
+        max_budget_per_run=5.0,
+    )
+
+    assert unset.max_budget_per_run is None
+    assert budgeted.max_budget_per_run == 2.5
+    assert overridden.max_budget_per_run is None
+    assert raised.max_budget_per_run == 5.0
+
+
+@pytest.mark.parametrize("budget", [0, -1])
+def test_conversation_settings_rejects_non_positive_budget(budget: float) -> None:
+    with pytest.raises(ValidationError):
+        ConversationSettings(max_budget_per_run=budget)
 
 
 def test_conversation_settings_create_request_with_acp_agent() -> None:
@@ -490,6 +536,7 @@ def test_export_agent_settings_schema_emits_variant_tagged_sections() -> None:
         "claude-code",
         "codex",
         "gemini-cli",
+        "antigravity",
         "kimi-code",
         "pi",
         "opencode",
@@ -906,6 +953,77 @@ def test_openhands_mcp_config_reject_unknown_server_fields() -> None:
                 }
             }
         )
+
+
+@pytest.mark.parametrize("schema_version", [8, 9])
+def test_validate_agent_settings_drops_legacy_mcp_server_without_endpoint(
+    schema_version: int,
+) -> None:
+    settings = validate_agent_settings(
+        {
+            "schema_version": schema_version,
+            "agent_kind": "openhands",
+            "llm": {"model": "gpt-4o"},
+            "mcp_config": {
+                "good": {"command": "uvx", "args": ["fetch"]},
+                "qa-empty": {"enabled": True},
+            },
+        }
+    )
+
+    assert isinstance(settings, OpenHandsAgentSettings)
+    assert settings.schema_version == AGENT_SETTINGS_SCHEMA_VERSION
+    assert list(settings.mcp_config) == ["good"]
+
+
+@pytest.mark.parametrize("schema_version", [None, AGENT_SETTINGS_SCHEMA_VERSION])
+def test_agent_settings_reject_mcp_server_without_endpoint(
+    schema_version: int | None,
+) -> None:
+    payload: dict = {"agent_kind": "openhands", "mcp_config": {"qa-empty": {}}}
+    if schema_version is not None:
+        payload["schema_version"] = schema_version
+    with pytest.raises(ValidationError, match="require 'command' or 'url'"):
+        validate_agent_settings(payload)
+
+
+@pytest.mark.parametrize("schema_version", [9, 10])
+def test_validate_agent_settings_renames_legacy_log_completions(
+    schema_version: int,
+) -> None:
+    settings = validate_agent_settings(
+        {
+            "schema_version": schema_version,
+            "agent_kind": "openhands",
+            "llm": {"model": "gpt-4o", "log_completions": True},
+            "meta_profile_llms": {
+                "fast": {"model": "gpt-4o-mini", "log_completions": True}
+            },
+        }
+    )
+
+    assert isinstance(settings, OpenHandsAgentSettings)
+    assert settings.schema_version == AGENT_SETTINGS_SCHEMA_VERSION
+    assert settings.llm.log_completions_to_file is True
+    assert settings.meta_profile_llms["fast"].log_completions_to_file is True
+    assert "log_completions" not in settings.model_dump(mode="json")["llm"]
+
+
+def test_validate_agent_settings_keeps_new_log_completions_key_over_legacy() -> None:
+    settings = validate_agent_settings(
+        {
+            "schema_version": 10,
+            "agent_kind": "openhands",
+            "llm": {
+                "model": "gpt-4o",
+                "log_completions": True,
+                "log_completions_to_file": False,
+            },
+        }
+    )
+
+    assert isinstance(settings, OpenHandsAgentSettings)
+    assert settings.llm.log_completions_to_file is False
 
 
 def test_current_agent_settings_reject_legacy_mcp_wrapper_without_migration() -> None:
@@ -1910,7 +2028,7 @@ def test_acp_create_agent_uses_server_default_command(
         "npx",
         "-y",
         "--prefer-offline",
-        "@agentclientprotocol/claude-agent-acp@0.63.0",
+        "@agentclientprotocol/claude-agent-acp@0.119.2",
     ]
     assert agent.acp_model == "claude-opus-4-6"
     # The authoritative provider key is carried onto the agent.

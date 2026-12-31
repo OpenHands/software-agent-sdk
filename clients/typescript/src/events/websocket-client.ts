@@ -7,6 +7,7 @@ import {
   ConversationEventStream,
   buildConversationEventStreamUrl,
 } from '../client/conversation-event-stream';
+import type { ApiKeyProvider, AuthScheme } from '../client/credentials';
 import { WEBSOCKET_UNAVAILABLE_MESSAGE, getGlobalWebSocket } from './global-websocket';
 
 /**
@@ -20,6 +21,10 @@ export interface WebSocketClientOptions {
   conversationId: string;
   callback: ConversationCallbackType;
   apiKey?: string;
+  /** Called on every (re)connect for the credential to present; overrides `apiKey`. */
+  apiKeyProvider?: ApiKeyProvider;
+  /** How the credential is sent in the auth frame. Defaults to `session-api-key`. */
+  authScheme?: AuthScheme;
   /** Optional error callback. Called for non-fatal errors (parse failures, connection issues). */
   onError?: ErrorCallbackType;
 }
@@ -36,6 +41,8 @@ export class WebSocketCallbackClient {
     return new ConversationEventStream({
       url: buildConversationEventStreamUrl(options.host, options.conversationId),
       sessionApiKey: options.apiKey,
+      apiKeyProvider: options.apiKeyProvider,
+      authScheme: options.authScheme,
       reconnect: { enabled: true },
       createWebSocket: (url) => {
         const WebSocketImpl = getGlobalWebSocket();

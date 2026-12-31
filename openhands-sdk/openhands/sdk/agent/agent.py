@@ -13,7 +13,10 @@ import openhands.sdk.security.analyzer as analyzer
 import openhands.sdk.security.risk as risk
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.critic_mixin import CriticMixin
-from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
+from openhands.sdk.agent.parallel_executor import (
+    ParallelToolExecutor,
+    _ToolBatchCancelled,
+)
 from openhands.sdk.agent.response_dispatch import (
     LLMResponseType,
     ResponseDispatchMixin,
@@ -21,7 +24,6 @@ from openhands.sdk.agent.response_dispatch import (
 )
 from openhands.sdk.agent.stream_context import StreamContext
 from openhands.sdk.agent.utils import (
-    aprepare_llm_messages,
     fix_malformed_tool_arguments,
     normalize_tool_call,
     parse_tool_call_arguments,
@@ -40,15 +42,12 @@ from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
     Event,
+    MessageEditEvent,
     MessageEvent,
     ObservationEvent,
     SystemPromptEvent,
     TokenEvent,
     UserRejectObservation,
-)
-from openhands.sdk.event.condenser import (
-    Condensation,
-    CondensationRequest,
 )
 from openhands.sdk.event.error_classification import AGENT_OUTCOME
 from openhands.sdk.event.llm_convertible.observation import ToolValidationError
@@ -66,11 +65,10 @@ from openhands.sdk.llm import (
     ThinkingBlock,
 )
 from openhands.sdk.llm.call_context import llm_call_context_scope
+from openhands.sdk.llm.chat_replay import ChatReplay
 from openhands.sdk.llm.exceptions import (
     FunctionCallValidationError,
     LLMContentPolicyViolationError,
-    LLMContextWindowExceedError,
-    LLMMalformedConversationHistoryError,
 )
 from openhands.sdk.llm.router.base import RouterLLM
 from openhands.sdk.logger import get_logger
@@ -113,7 +111,7 @@ def _tool_has_summary_param(tool: ToolDefinition) -> bool:
     if "summary" in tool.action_type.model_fields:
         return True
     if isinstance(tool, MCPToolDefinition):
-        props = tool.mcp_tool.inputSchema.get("properties", {})
+        props = tool.mcp_tool.input_schema.get("properties", {})
         if "summary" in props:
             return True
     return False
@@ -143,6 +141,11 @@ def _latest_user_message_contains_image(messages: list[Message]) -> bool:
     return False
 
 
+def _messages_contain_image(messages: list[Message]) -> bool:
+    """True if any message (user, tool observation, ...) carries an image."""
+    return any(message.contains_image for message in messages)
+
+
 def _non_multimodal_image_message(model: str) -> Message:
     """Create an error message for when images are sent to a non-vision model.
 
@@ -170,30 +173,31 @@ def _non_multimodal_image_message(model: str) -> Message:
     )
 
 
-def _replace_latest_user_images_with_references(
+def _replace_images_with_references(
     messages: list[Message],
 ) -> list[Message]:
-    """Replace images in the most recent user message containing images.
+    """Replace images in every image-bearing message with vision references.
 
-    Searches backward, skipping user messages without images. Each image URL
-    becomes a textual reference to the inspect_image_with_vision tool, with a
-    zero-based image index within the selected message.
+    Covers tool observations (e.g. browser screenshots) and non-latest user
+    messages, not just the latest user message: the LLM request guard rejects
+    image-bearing requests to text-only models, so every image must become
+    delegable. Each image URL becomes a textual reference to the
+    inspect_image_with_vision tool, numbered in conversation order matching
+    the vision executor's ``image_index``.
 
     Args:
         messages: List of conversation messages to process.
 
     Returns:
-        A new list with the selected message copied and its images replaced.
-        Other messages and non-image content are unchanged. If no user message
-        contains images, returns a shallow copy of the original list.
+        A new list with image-bearing messages copied and their images
+        replaced. Non-image content is unchanged.
     """
     rewritten = list(messages)
-    for index in range(len(rewritten) - 1, -1, -1):
-        message = rewritten[index]
-        if message.role != "user" or not message.contains_image:
+    image_index = 0
+    for index, message in enumerate(rewritten):
+        if not message.contains_image:
             continue
 
-        image_index = 0
         content: list[TextContent | ImageContent] = []
         for item in message.content:
             if isinstance(item, ImageContent):
@@ -201,9 +205,10 @@ def _replace_latest_user_images_with_references(
                     content.append(
                         TextContent(
                             text=(
-                                f"[Image {image_index} is attached to the latest "
-                                "user message. Use the inspect_image_with_vision "
-                                f"tool with image_index={image_index} to inspect it.]"
+                                f"[Image {image_index} is attached in the "
+                                "conversation history. Use the "
+                                "inspect_image_with_vision tool with "
+                                f"image_index={image_index} to inspect it.]"
                             )
                         )
                     )
@@ -212,8 +217,11 @@ def _replace_latest_user_images_with_references(
                 content.append(item)
 
         rewritten[index] = message.model_copy(update={"content": content})
-        break
     return rewritten
+
+
+# Backwards-compatible alias for the pre-generalization helper.
+_replace_latest_user_images_with_references = _replace_images_with_references
 
 
 def _should_handle_non_multimodal_image_input(
@@ -221,7 +229,19 @@ def _should_handle_non_multimodal_image_input(
 ) -> bool:
     if isinstance(llm, RouterLLM):
         return False
-    return _latest_user_message_contains_image(messages) and not llm.vision_is_active()
+    return _messages_contain_image(messages) and not llm.vision_is_active()
+
+
+_ONE_TURN_ENDER = (
+    "Not shown: this response already ends the turn with an earlier call. "
+    "Ask one question at a time; ask this one after the user answers."
+)
+
+_ONE_EDIT_PER_MESSAGE = (
+    "Not edited: an earlier call in this response already edits this "
+    "message, and both edits started from the same text. Edit it again in "
+    "your next response, quoting it as it reads now:\n"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,8 +257,10 @@ class _ActionBatch:
 
     action_events: list[ActionEvent]
     has_finish: bool
+    ends_turn: bool = False
     blocked_reasons: dict[str, str] = field(default_factory=dict)
     results_by_id: dict[str, list[Event]] = field(default_factory=dict)
+    discarded: list[ActionEvent] = field(default_factory=list)
 
     @staticmethod
     def _truncate_at_finish(
@@ -268,6 +290,82 @@ class _ActionBatch:
             )
         return action_events[: finish_idx + 1], True
 
+    @staticmethod
+    def _ends_turn(
+        executed: list[ActionEvent],
+        results_by_id: dict[str, list[Event]],
+        tools: dict[str, ToolDefinition] | None,
+    ) -> bool:
+        """Whether a call to an ``ends_turn`` tool succeeded in this batch.
+
+        Only the first such call counts: any later one in the same batch has
+        its result replaced by an error, so one response asks one question
+        and only that one waits for an answer.
+        """
+        ended = False
+        for ae in executed:
+            tool = (tools or {}).get(ae.tool_name)
+            if tool is None or not tool.ends_turn:
+                continue
+            results = results_by_id.get(ae.id, [])
+            succeeded = any(
+                isinstance(event, ObservationEvent) and not event.observation.is_error
+                for event in results
+            )
+            if not succeeded:
+                continue
+            if not ended:
+                ended = True
+                continue
+            refused = (tool.observation_type or Observation).from_text(
+                _ONE_TURN_ENDER, is_error=True
+            )
+            results_by_id[ae.id] = [
+                event.model_copy(update={"observation": refused})
+                if isinstance(event, ObservationEvent)
+                else event
+                for event in results
+            ]
+        return ended
+
+    @staticmethod
+    def _one_edit_per_message(
+        executed: list[ActionEvent],
+        results_by_id: dict[str, list[Event]],
+        tools: dict[str, ToolDefinition] | None,
+    ) -> None:
+        """Refuse a second edit of the same message in one batch.
+
+        Every call in a batch reads the conversation before any result is
+        recorded, so two edits of one message both start from the same text
+        and the later one would silently undo the earlier. The first edit in
+        action order stands; a later one is replaced by an error that quotes
+        the message as the first edit left it.
+        """
+        edited: dict[EventID, str] = {}
+        for ae in executed:
+            results = results_by_id.get(ae.id, [])
+            edits = [e for e in results if isinstance(e, MessageEditEvent)]
+            if not edits:
+                continue
+            if all(e.target_event_id not in edited for e in edits):
+                edited.update((e.target_event_id, e.text) for e in edits)
+                continue
+            tool = (tools or {}).get(ae.tool_name)
+            current = next(
+                edited[e.target_event_id] for e in edits if e.target_event_id in edited
+            )
+            refused = (
+                (tool.observation_type if tool else None) or Observation
+            ).from_text(_ONE_EDIT_PER_MESSAGE + current, is_error=True)
+            results_by_id[ae.id] = [
+                event.model_copy(update={"observation": refused})
+                if isinstance(event, ObservationEvent)
+                else event
+                for event in results
+                if not isinstance(event, MessageEditEvent)
+            ]
+
     @classmethod
     def prepare(
         cls,
@@ -280,7 +378,11 @@ class _ActionBatch:
         span_owner: object | None = None,
     ) -> _ActionBatch:
         """Truncate, partition blocked actions, execute the rest, return the batch."""
-        action_events, has_finish = cls._truncate_at_finish(action_events)
+        kept, has_finish = cls._truncate_at_finish(action_events)
+        discarded = action_events[len(kept) :]
+        action_events = kept
+        for ae in discarded:
+            state.pop_blocked_action(ae.id)
 
         blocked_reasons: dict[str, str] = {}
         executable: list[ActionEvent] = []
@@ -299,12 +401,15 @@ class _ActionBatch:
             span_owner=span_owner,
         )
         results_by_id = dict(zip([ae.id for ae in executable], executed_results))
+        cls._one_edit_per_message(executable, results_by_id, tools)
 
         return cls(
             action_events=action_events,
             has_finish=has_finish,
+            ends_turn=cls._ends_turn(executable, results_by_id, tools),
             blocked_reasons=blocked_reasons,
             results_by_id=results_by_id,
+            discarded=discarded,
         )
 
     @classmethod
@@ -317,6 +422,8 @@ class _ActionBatch:
         tools: dict[str, ToolDefinition] | None = None,
         cancel_token: CancellationToken | None = None,
         span_owner: object | None = None,
+        *,
+        on_cancel: Callable[[_ActionBatch], None],
     ) -> _ActionBatch:
         """Async variant of :meth:`prepare`.
 
@@ -324,7 +431,11 @@ class _ActionBatch:
         tool call runs in its own thread and multiple calls are
         dispatched concurrently via :func:`asyncio.gather`.
         """
-        action_events, has_finish = cls._truncate_at_finish(action_events)
+        kept, has_finish = cls._truncate_at_finish(action_events)
+        discarded = action_events[len(kept) :]
+        action_events = kept
+        for ae in discarded:
+            state.pop_blocked_action(ae.id)
 
         blocked_reasons: dict[str, str] = {}
         executable: list[ActionEvent] = []
@@ -335,21 +446,33 @@ class _ActionBatch:
             else:
                 executable.append(ae)
 
-        executed_results = await executor.aexecute_batch(
-            executable,
-            tool_runner,
-            tools,
-            cancel_token,
-            span_owner=span_owner,
-        )
-        results_by_id = dict(zip([ae.id for ae in executable], executed_results))
+        interrupted: _ToolBatchCancelled | None = None
+        try:
+            executed_results = await executor.aexecute_batch(
+                executable,
+                tool_runner,
+                tools,
+                cancel_token,
+                span_owner=span_owner,
+            )
+            results_by_id = dict(zip([ae.id for ae in executable], executed_results))
+        except _ToolBatchCancelled as exc:
+            interrupted = exc
+            results_by_id = exc.results_by_id
+        cls._one_edit_per_message(executable, results_by_id, tools)
 
-        return cls(
+        batch = cls(
             action_events=action_events,
             has_finish=has_finish,
+            ends_turn=cls._ends_turn(executable, results_by_id, tools),
             blocked_reasons=blocked_reasons,
             results_by_id=results_by_id,
+            discarded=discarded,
         )
+        if interrupted is not None:
+            on_cancel(batch)
+            raise interrupted
+        return batch
 
     def emit(
         self,
@@ -377,8 +500,28 @@ class _ActionBatch:
                 )
                 on_event(rejection)
             else:
-                for event in self.results_by_id[ae.id]:
+                for event in self.results_by_id.get(ae.id, []):
                     on_event(event)
+
+        for ae in self.discarded:
+            error = AgentErrorEvent(
+                error=(
+                    "Tool call not executed: it came after the finish tool call "
+                    "in the same response."
+                ),
+                action_id=ae.id,
+                tool_name=ae.tool_name,
+                tool_call_id=ae.tool_call_id,
+                classification=AGENT_OUTCOME,
+            )
+            record_tool_result(
+                conversation,
+                name=extract_action_name(ae),
+                tool_call_id=ae.tool_call_id,
+                tool_input=ae.action,
+                tool_output=error.to_llm_message(),
+            )
+            on_event(error)
 
     def finalize(
         self,
@@ -395,6 +538,10 @@ class _ActionBatch:
             mark_finished: Called to set the conversation execution status
                 to FINISHED when the agent is done.
         """
+        if self.ends_turn:
+            mark_finished()
+            return
+
         # Nothing to finalise: no FinishTool, or it was blocked by a hook.
         if not self.has_finish or self.action_events[-1].id in self.blocked_reasons:
             return
@@ -466,6 +613,19 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             "template receives it as the `persona` kwarg."
         ),
     )
+    include_security_risk_prediction: bool = Field(
+        default=True,
+        description=(
+            "Whether to inject the `security_risk` field into non-read-only tool "
+            "schemas and include security risk assessment prompt guidance."
+        ),
+    )
+    include_action_summary: bool = Field(
+        default=True,
+        description=(
+            "Whether to inject the SDK `summary` metadata field into tool schemas."
+        ),
+    )
     _parallel_executor: ParallelToolExecutor = PrivateAttr(
         default_factory=ParallelToolExecutor
     )
@@ -485,7 +645,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
     @model_validator(mode="before")
     @classmethod
     def _add_security_prompt_as_default(cls, data):
-        """Ensure llm_security_analyzer=True is always set before initialization."""
+        """Ensure llm_security_analyzer matches include_security_risk_prediction."""
         if not isinstance(data, dict):
             return data
 
@@ -493,7 +653,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         if not isinstance(kwargs, dict):
             kwargs = {}
 
-        kwargs.setdefault("llm_security_analyzer", True)
+        default_risk = data.get("include_security_risk_prediction", True)
+        kwargs.setdefault("llm_security_analyzer", bool(default_risk))
         data["system_prompt_kwargs"] = kwargs
         return data
 
@@ -664,7 +825,24 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
 
     @staticmethod
     def _mark_conversation_finished(state: ConversationState) -> None:
-        state.execution_status = ConversationExecutionStatus.FINISHED
+        state.transition(ConversationExecutionStatus.FINISHED, "agent finished")
+
+    @staticmethod
+    def _restore_resumed_batch(
+        state: ConversationState, actions: list[ActionEvent]
+    ) -> None:
+        """Put resumed tool calls back into the view once their results exist.
+
+        Navigation and cold load rebuild the view without tool calls that have
+        no result yet. The view then only appends the new results, so the next
+        request would carry results without their calls. Only the branch since
+        the first resumed call is read to check; a rebuild, like the one
+        navigation already did, happens only when a call is missing.
+        """
+        since = sum(1 for _ in state.walk_back(until=actions[0].id))
+        recent = {event.id for event in state.view.events[-since:]}
+        if any(action.id not in recent for action in actions):
+            state.rebuild_view()
 
     def _execute_actions(
         self,
@@ -686,8 +864,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         batch.emit(conversation, on_event)
         batch.finalize(
             on_event=on_event,
-            check_iterative_refinement=lambda ae: (
-                self._check_iterative_refinement(conversation, ae)
+            check_iterative_refinement=lambda ae: self._check_iterative_refinement(
+                conversation, ae
             ),
             mark_finished=lambda: self._mark_conversation_finished(state),
         )
@@ -705,6 +883,17 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         loop an ``await`` boundary between every tool invocation.
         """
         state = conversation.state
+        # Each tool masks its observation in a worker thread while arun() holds
+        # the state lock. A lookup made there may call a server on this event
+        # loop that registers secrets on the conversation, which needs that lock
+        # (#6642). Resolve lookups first with the lock released, as astep does
+        # for agent messages, so masking under the lock finds them cached.
+        while True:
+            sources = dict(state.secret_registry.secret_sources)
+            async with conversation._released_state_lock_during_io():
+                await asyncio.to_thread(state.secret_registry.resolve_uncached_values)
+            if sources == state.secret_registry.secret_sources:
+                break
         batch = await _ActionBatch.aprepare(
             action_events,
             state=state,
@@ -713,12 +902,13 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             tools=self.tools_map,
             cancel_token=conversation.cancel_token,
             span_owner=conversation,
+            on_cancel=lambda partial: partial.emit(conversation, on_event),
         )
         batch.emit(conversation, on_event)
         batch.finalize(
             on_event=on_event,
-            check_iterative_refinement=lambda ae: (
-                self._check_iterative_refinement(conversation, ae)
+            check_iterative_refinement=lambda ae: self._check_iterative_refinement(
+                conversation, ae
             ),
             mark_finished=lambda: self._mark_conversation_finished(state),
         )
@@ -753,6 +943,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 len(pending_actions),
             )
             self._execute_actions(conversation, pending_actions, on_event)
+            self._restore_resumed_batch(state, pending_actions)
             return
 
         # Check if the last user message was blocked by a UserPromptSubmit hook
@@ -761,7 +952,9 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             reason = state.pop_blocked_message(state.last_user_message_id)
             if reason is not None:
                 logger.info(f"User message blocked by hook: {reason}")
-                state.execution_status = ConversationExecutionStatus.FINISHED
+                state.transition(
+                    ConversationExecutionStatus.FINISHED, "user message blocked by hook"
+                )
                 return
         elif state.blocked_messages:
             logger.debug(
@@ -773,23 +966,12 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         # LLM calls in this step (avoids shared mutable state on the LLM).
         call_context: LLMCallContext = conversation.get_llm_call_context()
 
-        # Establish route-aware runtime metadata (cached, no I/O on a hit)
-        # before the condenser decides a token threshold, so a routed model's
-        # real endpoint limit drives condensation on the first step.
         self.llm.resolve_runtime_metadata()
 
-        # Prepare LLM messages from the cached, incrementally-maintained view.
-        # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
-        _messages_or_condensation = prepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm
-        )
-
-        # Process condensation event before agent sampels another action
-        if isinstance(_messages_or_condensation, Condensation):
-            on_event(_messages_or_condensation)
-            return
-
-        _messages = _messages_or_condensation
+        # Build messages from the cached, incrementally-maintained view
+        # (https://github.com/OpenHands/software-agent-sdk/issues/3053).
+        # Condensation already happened on the event log, between steps.
+        _messages = prepare_llm_messages(conversation.agent_view)
 
         if _should_handle_non_multimodal_image_input(self.llm, _messages):
             if VISION_INSPECT_TOOL_NAME in self.tools_map:
@@ -798,8 +980,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     "image references and vision inspection tool",
                     self.llm.model,
                 )
-                _messages = _replace_latest_user_images_with_references(_messages)
-            else:
+                _messages = _replace_images_with_references(_messages)
+            elif _latest_user_message_contains_image(_messages):
                 logger.info(
                     "Image input received while selected model does not support "
                     "vision: %s",
@@ -811,8 +993,15 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                         llm_message=_non_multimodal_image_message(self.llm.model),
                     )
                 )
-                state.execution_status = ConversationExecutionStatus.FINISHED
+                state.transition(
+                    ConversationExecutionStatus.FINISHED,
+                    "model cannot read the attached images",
+                )
                 return
+            # Images only in tool observations or older messages, with no
+            # vision tool to delegate to: fall through and let the formatter
+            # drop the pixels so the turn continues degraded instead of
+            # hard-failing (see LLM._validate_image_request).
 
         logger.debug(
             "Sending messages to LLM: "
@@ -824,7 +1013,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 messages=_messages,
                 tools=list(self.tools_map.values()),
                 store=False,
-                add_security_risk_prediction=True,
+                add_security_risk_prediction=self.include_security_risk_prediction,
+                add_summary=self.include_action_summary,
                 on_token=stream.token_callback,
                 call_context=call_context,
             )
@@ -861,48 +1051,6 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 )
             )
             return
-        except LLMMalformedConversationHistoryError as e:
-            # The provider rejected the current message history as structurally
-            # invalid (for example, broken tool_use/tool_result pairing). Route
-            # this into condensation recovery, but keep the logs distinct from
-            # true context-window exhaustion so upstream event-stream bugs remain
-            # visible.
-            if (
-                self.condenser is not None
-                and self.condenser.handles_condensation_requests()
-            ):
-                logger.warning(
-                    "LLM raised malformed conversation history error, "
-                    "triggering condensation retry with condensed history: "
-                    f"{e}"
-                )
-                # The incremental view may itself be the source of the
-                # malformed history.  Re-derive with full enforcement so
-                # the condenser operates on a clean view.
-                state.rebuild_view()
-                on_event(CondensationRequest())
-                return
-            logger.warning(
-                "LLM raised malformed conversation history error but no "
-                "condenser can handle condensation requests. This usually "
-                "indicates an upstream event-stream or resume bug: "
-                f"{e}"
-            )
-            raise e
-        except LLMContextWindowExceedError as e:
-            # If condenser is available and handles requests, trigger condensation
-            if (
-                self.condenser is not None
-                and self.condenser.handles_condensation_requests()
-            ):
-                logger.warning(
-                    "LLM raised context window exceeded error, triggering condensation"
-                )
-                on_event(CondensationRequest())
-                return
-            # No condenser available or doesn't handle requests; log helpful warning
-            self._log_context_window_exceeded_warning()
-            raise e
 
         # LLMResponse already contains the converted message and metrics snapshot
         message: Message = llm_response.message
@@ -910,6 +1058,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
 
         match response_type:
             case LLMResponseType.TOOL_CALLS:
+                if message.chat_replay is not None:
+                    message = self._mask_secrets(message, conversation)
                 self._handle_tool_calls(
                     message, llm_response, conversation, state, on_event, stream
                 )
@@ -966,13 +1116,16 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 len(pending_actions),
             )
             await self._aexecute_actions(conversation, pending_actions, on_event)
+            self._restore_resumed_batch(state, pending_actions)
             return
 
         if state.last_user_message_id is not None:
             reason = state.pop_blocked_message(state.last_user_message_id)
             if reason is not None:
                 logger.info(f"User message blocked by hook: {reason}")
-                state.execution_status = ConversationExecutionStatus.FINISHED
+                state.transition(
+                    ConversationExecutionStatus.FINISHED, "user message blocked by hook"
+                )
                 return
         elif state.blocked_messages:
             logger.debug(
@@ -982,22 +1135,10 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
 
         call_context: LLMCallContext = conversation.get_llm_call_context()
 
-        # Establish route-aware runtime metadata (cached, no I/O on a hit)
-        # before the condenser decides a token threshold, so a routed model's
-        # real endpoint limit drives condensation on the first step.
         await self.llm.aresolve_runtime_metadata()
 
-        # Prepare LLM messages from the cached, incrementally-maintained view.
-        # See https://github.com/OpenHands/software-agent-sdk/issues/3053.
-        _messages_or_condensation = await aprepare_llm_messages(
-            state.view, condenser=self.condenser, llm=self.llm
-        )
-
-        if isinstance(_messages_or_condensation, Condensation):
-            on_event(_messages_or_condensation)
-            return
-
-        _messages = _messages_or_condensation
+        # Condensation already happened on the event log, between steps.
+        _messages = prepare_llm_messages(conversation.agent_view)
 
         if _should_handle_non_multimodal_image_input(self.llm, _messages):
             if VISION_INSPECT_TOOL_NAME in self.tools_map:
@@ -1006,8 +1147,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     "image references and vision inspection tool",
                     self.llm.model,
                 )
-                _messages = _replace_latest_user_images_with_references(_messages)
-            else:
+                _messages = _replace_images_with_references(_messages)
+            elif _latest_user_message_contains_image(_messages):
                 logger.info(
                     "Image input received while selected model does not support "
                     "vision: %s",
@@ -1019,8 +1160,15 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                         llm_message=_non_multimodal_image_message(self.llm.model),
                     )
                 )
-                state.execution_status = ConversationExecutionStatus.FINISHED
+                state.transition(
+                    ConversationExecutionStatus.FINISHED,
+                    "model cannot read the attached images",
+                )
                 return
+            # Images only in tool observations or older messages, with no
+            # vision tool to delegate to: fall through and let the formatter
+            # drop the pixels so the turn continues degraded instead of
+            # hard-failing (see LLM._validate_image_request).
 
         logger.debug(
             "Sending messages to LLM: "
@@ -1036,7 +1184,8 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     messages=_messages,
                     tools=list(self.tools_map.values()),
                     store=False,
-                    add_security_risk_prediction=True,
+                    add_security_risk_prediction=self.include_security_risk_prediction,
+                    add_summary=self.include_action_summary,
                     on_token=stream.token_callback,
                     call_context=call_context,
                 )
@@ -1073,55 +1222,13 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 )
             )
             return
-        except LLMMalformedConversationHistoryError as e:
-            # The provider rejected the current message history as
-            # structurally invalid (for example, broken
-            # tool_use/tool_result pairing).  Route this into
-            # condensation recovery, but keep the logs distinct from
-            # true context-window exhaustion so upstream event-stream
-            # bugs remain visible.
-            if (
-                self.condenser is not None
-                and self.condenser.handles_condensation_requests()
-            ):
-                logger.warning(
-                    "LLM raised malformed conversation history error, "
-                    "triggering condensation retry with condensed "
-                    "history: %s",
-                    e,
-                )
-                # Mirror step(): re-derive the cached view with full
-                # enforcement before the condensation retry.
-                state.rebuild_view()
-                on_event(CondensationRequest())
-                return
-            logger.warning(
-                "LLM raised malformed conversation history error but "
-                "no condenser can handle condensation requests. This "
-                "usually indicates an upstream event-stream or resume "
-                "bug: %s",
-                e,
-            )
-            raise e
-        except LLMContextWindowExceedError as e:
-            # If condenser is available and handles requests, trigger
-            # condensation
-            if (
-                self.condenser is not None
-                and self.condenser.handles_condensation_requests()
-            ):
-                logger.warning(
-                    "LLM raised context window exceeded error, triggering condensation"
-                )
-                on_event(CondensationRequest())
-                return
-            # No condenser available; log helpful warning
-            self._log_context_window_exceeded_warning()
-            raise e
 
         message: Message = llm_response.message
         response_type = classify_response(message)
-        if response_type is not LLMResponseType.TOOL_CALLS:
+        if (
+            response_type is not LLMResponseType.TOOL_CALLS
+            or message.chat_replay is not None
+        ):
             # Resolve outside the event loop and state lock. A lookup may call
             # this server, and update_secrets() may register another source while
             # we await it. Repeat until the registry is stable under the lock.
@@ -1197,9 +1304,12 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
     def _analyze_for_confirmation(
         self, state: ConversationState, action_events: list[ActionEvent]
     ) -> tuple[list[risk.SecurityRisk], SecurityAnalysisEvent | None]:
-        # A single `FinishAction` or `ThinkAction` never requires confirmation
-        if len(action_events) == 1 and isinstance(
-            action_events[0].action, (FinishAction, ThinkAction)
+        # A single `FinishAction` or `ThinkAction` never requires confirmation,
+        # nor does a single call that only ends the turn (`ask_user`): it asks
+        # the user, so confirming it would be asking twice.
+        if len(action_events) == 1 and (
+            isinstance(action_events[0].action, (FinishAction, ThinkAction))
+            or self._only_ends_turn(action_events[0])
         ):
             return [], None
 
@@ -1222,13 +1332,24 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         )
         return [analysis.risk for _, analysis in analyses], event
 
+    def _only_ends_turn(self, action_event: ActionEvent) -> bool:
+        """Whether the call is to a read-only tool that ends the turn."""
+        tool = self.tools_map.get(action_event.tool_name)
+        return (
+            tool is not None
+            and tool.ends_turn
+            and tool.annotations is not None
+            and tool.annotations.readOnlyHint is True
+        )
+
     @staticmethod
     def _set_confirmation_status(
         state: ConversationState, risks: list[risk.SecurityRisk]
     ) -> bool:
         if any(state.confirmation_policy.should_confirm(risk) for risk in risks):
-            state.execution_status = (
-                ConversationExecutionStatus.WAITING_FOR_CONFIRMATION
+            state.transition(
+                ConversationExecutionStatus.WAITING_FOR_CONFIRMATION,
+                "action needs user confirmation",
             )
             return True
 
@@ -1319,6 +1440,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         llm_response_id: str,
         on_event: ConversationCallbackType,
         thought: list[TextContent] | None = None,
+        chat_replay: ChatReplay | None = None,
         reasoning_content: str | None = None,
         thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None,
         responses_reasoning_item: ReasoningItemModel | None = None,
@@ -1346,6 +1468,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             **minted,
             source="agent",
             thought=thought or [],
+            chat_replay=chat_replay,
             reasoning_content=reasoning_content,
             thinking_blocks=thinking_blocks or [],
             responses_reasoning_item=responses_reasoning_item,
@@ -1360,6 +1483,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             stream.commit()
         error_event = AgentErrorEvent(
             error=error,
+            action_id=tc_event.id,
             tool_name=tool_name,
             tool_call_id=tool_call.id,
             classification=AGENT_OUTCOME,
@@ -1382,6 +1506,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
         on_event: ConversationCallbackType,
         security_analyzer: analyzer.SecurityAnalyzerBase | None = None,
         thought: list[TextContent] | None = None,
+        chat_replay: ChatReplay | None = None,
         reasoning_content: str | None = None,
         thinking_blocks: list[ThinkingBlock | RedactedThinkingBlock] | None = None,
         responses_reasoning_item: ReasoningItemModel | None = None,
@@ -1425,6 +1550,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                     llm_response_id=llm_response_id,
                     on_event=on_event,
                     thought=thought,
+                    chat_replay=chat_replay,
                     reasoning_content=reasoning_content,
                     thinking_blocks=thinking_blocks,
                     responses_reasoning_item=responses_reasoning_item,
@@ -1488,6 +1614,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 llm_response_id=llm_response_id,
                 on_event=on_event,
                 thought=thought,
+                chat_replay=chat_replay,
                 reasoning_content=reasoning_content,
                 thinking_blocks=thinking_blocks,
                 responses_reasoning_item=responses_reasoning_item,
@@ -1518,6 +1645,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             **minted,
             action=action,
             thought=thought or [],
+            chat_replay=chat_replay,
             reasoning_content=reasoning_content,
             thinking_blocks=thinking_blocks or [],
             responses_reasoning_item=responses_reasoning_item,
@@ -1593,6 +1721,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             logger.warning(err)
             error_event = AgentErrorEvent(
                 error=err,
+                action_id=action_event.id,
                 tool_name=tool.name,
                 tool_call_id=action_event.tool_call.id,
                 classification=AGENT_OUTCOME,
@@ -1605,7 +1734,7 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
             tool_name=tool.name,
             tool_call_id=action_event.tool_call.id,
         )
-        return [obs_event]
+        return [obs_event, *observation.follow_up_events()]
 
     def _maybe_emit_vllm_tokens(
         self, llm_response: LLMResponse, on_event: ConversationCallbackType
@@ -1621,80 +1750,3 @@ class Agent(CriticMixin, ResponseDispatchMixin, AgentBase):
                 ]["token_ids"],
             )
             on_event(token_event)
-
-    def _log_context_window_exceeded_warning(self) -> None:
-        """Log a helpful warning when context window is exceeded without a condenser."""
-        if self.condenser is None:
-            situation = (
-                "The LLM's context window has been exceeded, but no condenser is "
-                "configured."
-            )
-            config = f"  • Condenser: None\n  • LLM Model: {self.llm.model}"
-            advice = (
-                "To prevent this error, configure a condenser to automatically "
-                "summarize\n"
-                "conversation history when it gets too long."
-            )
-        else:
-            condenser_type = type(self.condenser).__name__
-            handles_requests = self.condenser.handles_condensation_requests()
-            condenser_config = self.condenser.model_dump(
-                exclude={"llm"}, exclude_none=True
-            )
-            condenser_llm_obj = self.condenser.get_llm()
-            condenser_llm = (
-                condenser_llm_obj.model if condenser_llm_obj is not None else "N/A"
-            )
-
-            situation = "The LLM's context window has been exceeded."
-            config = (
-                f"  • Condenser Type: {condenser_type}\n"
-                f"  • Handles Condensation Requests: {handles_requests}\n"
-                f"  • Condenser LLM: {condenser_llm}\n"
-                f"  • Agent LLM Model: {self.llm.model}\n"
-                f"  • Condenser Config: {json.dumps(condenser_config, indent=4)}"
-            )
-            advice = (
-                "Your condenser is configured but does not handle condensation "
-                "requests\n"
-                "(handles_condensation_requests() returned False).\n"
-                "\n"
-                "To fix this:\n"
-                "  1. Use LLMSummarizingCondenser which handles condensation "
-                "requests, OR\n"
-                "  2. Implement handles_condensation_requests() in your custom "
-                "condenser"
-            )
-
-        logger.warning(
-            "\n"
-            "=" * 80 + "\n"
-            "⚠️  CONTEXT WINDOW EXCEEDED ERROR\n"
-            "=" * 80 + "\n"
-            "\n"
-            f"{situation}\n"
-            "\n"
-            "Current configuration:\n"
-            f"{config}\n"
-            "\n"
-            f"{advice}\n"
-            "\n"
-            "Example configuration:\n"
-            "\n"
-            "  from openhands.sdk import Agent, LLM\n"
-            "  from openhands.sdk.context.condenser import "
-            "LLMSummarizingCondenser\n"
-            "\n"
-            "  agent = Agent(\n"
-            "      llm=LLM(model='your-model'),\n"
-            "      condenser=LLMSummarizingCondenser(\n"
-            "          llm=LLM(model='your-model'),\n"
-            "          max_size=240,\n"
-            "          keep_first=2\n"
-            "      )\n"
-            "  )\n"
-            "\n"
-            "For more information, see: "
-            "https://docs.openhands.dev/sdk/guides/context-condenser\n"
-            "=" * 80
-        )

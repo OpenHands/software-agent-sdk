@@ -18,6 +18,7 @@ from openhands.sdk.llm import (
     TextContent,
     ThinkingBlock,
 )
+from openhands.sdk.llm.chat_replay import ChatReplay
 from openhands.sdk.security import risk
 from openhands.sdk.tool.builtins.finish import FinishAction
 from openhands.sdk.tool.schema import Action
@@ -41,6 +42,7 @@ class ActionEvent(LLMConvertibleEvent):
     thought: Sequence[TextContent] = Field(
         ..., description="The thought process of the agent before taking this action"
     )
+    chat_replay: ChatReplay | None = Field(default=None, repr=False)
     reasoning_content: str | None = Field(
         default=None,
         description="Intermediate reasoning/thinking content from reasoning models",
@@ -71,12 +73,7 @@ class ActionEvent(LLMConvertibleEvent):
         ),
     )
     llm_response_id: EventID = Field(
-        description=(
-            "Completion or Response ID of the LLM response that generated this event"
-            "E.g., Can be used to group related actions from same LLM response. "
-            "This helps in tracking and managing results of parallel function calling "
-            "from the same LLM response."
-        ),
+        description="Response ID returned by the LLM adapter. Providers may reuse IDs."
     )
 
     security_risk: risk.SecurityRisk = Field(
@@ -102,6 +99,15 @@ class ActionEvent(LLMConvertibleEvent):
             "'viewing directory structure to locate source files'"
         ),
     )
+
+    @property
+    def llm_attempt_id(self) -> EventID | None:
+        return self.tool_call.attempt_id
+
+    @property
+    def llm_batch_id(self) -> str:
+        """Group parallel calls, falling back to the provider ID for old events."""
+        return self.llm_attempt_id or self.llm_response_id
 
     @property
     def message(self) -> str | None:
@@ -169,6 +175,7 @@ class ActionEvent(LLMConvertibleEvent):
             content=self.thought,
             tool_calls=[self.tool_call],
             reasoning_content=self.reasoning_content,
+            chat_replay=self.chat_replay,
             thinking_blocks=self.thinking_blocks,
             responses_reasoning_item=self.responses_reasoning_item,
         )

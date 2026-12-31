@@ -1,13 +1,23 @@
 import { createRuntimeHttpClients } from './runtime-transport';
 import type { RuntimeServiceClientOptions } from './runtime-transport';
-import type { HttpClient } from './http-client';
+import type { HttpClient, CallOptions } from './http-client';
 import type {
   FileHomeOptions,
   FileHomeResponse,
   FileSearchSubdirsOptions,
   FileSubdirectoryPage,
 } from '../models/api';
+import type { AgentServerArchiveQuery } from '../models/agent-server-api';
 import type { Success } from '../types/base';
+
+export type FileArchiveFormat = NonNullable<AgentServerArchiveQuery['format']>;
+
+export interface FileArchiveOptions {
+  format?: FileArchiveFormat;
+  baseRef?: string | null;
+  useDefaultExcludes?: boolean;
+  exclude?: string[];
+}
 
 export type FileClientOptions = RuntimeServiceClientOptions;
 
@@ -29,7 +39,8 @@ export class FileClient {
 
   async searchSubdirectories(
     path: string,
-    options: FileSearchSubdirsOptions = {}
+    options: FileSearchSubdirsOptions = {},
+    callOptions?: CallOptions
   ): Promise<FileSubdirectoryPage> {
     const response = await this.serverClient.get<FileSubdirectoryPage>('/api/file/search_subdirs', {
       params: {
@@ -38,36 +49,43 @@ export class FileClient {
         limit: options.limit,
         include_hidden: options.includeHidden || undefined,
       },
+      ...callOptions,
     });
     return response.data;
   }
 
-  async getHome(options: FileHomeOptions = {}): Promise<FileHomeResponse> {
+  async getHome(
+    options: FileHomeOptions = {},
+    callOptions?: CallOptions
+  ): Promise<FileHomeResponse> {
     const response = await this.serverClient.get<FileHomeResponse>('/api/file/home', {
       params: {
         include_hidden: options.includeHidden || undefined,
       },
+      ...callOptions,
     });
     return response.data;
   }
 
-  async downloadFile(path: string): Promise<ArrayBuffer> {
+  async downloadFile(path: string, callOptions?: CallOptions): Promise<ArrayBuffer> {
     const response = await this.runtimeClient.get<ArrayBuffer>('/api/file/download', {
       params: { path },
       responseType: 'arrayBuffer',
       cache: 'no-store',
+      ...callOptions,
     });
     return response.data;
   }
 
-  async downloadTextFile(path: string): Promise<string> {
-    return new TextDecoder().decode(await this.downloadFile(path));
+  async downloadTextFile(path: string, callOptions?: CallOptions): Promise<string> {
+    return new TextDecoder().decode(await this.downloadFile(path, callOptions));
   }
 
   async uploadFile(
     content: FileUploadContent,
     destinationPath: string,
-    fileName?: string
+    fileName?: string,
+    callOptions?: CallOptions
   ): Promise<Success> {
     const formData = new FormData();
     const fileConstructor = typeof File === 'undefined' ? undefined : File;
@@ -86,18 +104,66 @@ export class FileClient {
 
     const response = await this.runtimeClient.post<Success>('/api/file/upload', formData, {
       params: { path: destinationPath },
+      ...callOptions,
     });
     return response.data;
   }
 
-  async uploadTextFile(text: string, destinationPath: string, fileName?: string): Promise<Success> {
-    return this.uploadFile(text, destinationPath, fileName);
+  async uploadTextFile(
+    text: string,
+    destinationPath: string,
+    fileName?: string,
+    callOptions?: CallOptions
+  ): Promise<Success> {
+    return this.uploadFile(text, destinationPath, fileName, callOptions);
   }
 
-  async downloadTrajectory(conversationId: string): Promise<Blob> {
+  /** Download a zip/tar archive of a directory as a browser-compatible Blob. */
+  async downloadArchive(
+    path: string,
+    options: FileArchiveOptions = {},
+    callOptions?: CallOptions
+  ): Promise<Blob> {
+    const response = await this.runtimeClient.get<Blob>('/api/file/archive', {
+      params: {
+        path,
+        format: options.format,
+        base_ref: options.baseRef ?? undefined,
+        use_default_excludes: options.useDefaultExcludes,
+        exclude: options.exclude,
+      },
+      responseType: 'blob',
+      cache: 'no-store',
+      ...callOptions,
+    });
+    return response.data;
+  }
+
+  /** Same archive as {@link downloadArchive}, as an ArrayBuffer. */
+  async downloadArchiveBuffer(
+    path: string,
+    options: FileArchiveOptions = {},
+    callOptions?: CallOptions
+  ): Promise<ArrayBuffer> {
+    const response = await this.runtimeClient.get<ArrayBuffer>('/api/file/archive', {
+      params: {
+        path,
+        format: options.format,
+        base_ref: options.baseRef ?? undefined,
+        use_default_excludes: options.useDefaultExcludes,
+        exclude: options.exclude,
+      },
+      responseType: 'arrayBuffer',
+      cache: 'no-store',
+      ...callOptions,
+    });
+    return response.data;
+  }
+
+  async downloadTrajectory(conversationId: string, callOptions?: CallOptions): Promise<Blob> {
     const response = await this.runtimeClient.get<Blob>(
       `/api/file/download-trajectory/${encodeURIComponent(conversationId)}`,
-      { responseType: 'blob' }
+      { responseType: 'blob', ...callOptions }
     );
     return response.data;
   }

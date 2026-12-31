@@ -17,16 +17,17 @@ from typing import (
     Union,
     get_args,
     get_origin,
-    overload,
 )
 
 from pydantic import BaseModel
 
-from openhands.sdk.context.condenser.base import CondenserBase
 from openhands.sdk.context.view import View
 from openhands.sdk.event.base import LLMConvertibleEvent
-from openhands.sdk.event.condenser import Condensation
-from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm import Message, TextContent
+from openhands.sdk.llm.mixins.fn_call_converter import (
+    TERMINAL_COMMAND_PREFIX_ALIASES,
+    TOOL_NAME_ALIASES,
+)
 
 
 # Regex matching raw ASCII control characters (U+0000–U+001F) that are
@@ -186,7 +187,11 @@ def fix_malformed_tool_arguments(
 
             origin = get_origin(expected_type)
             if origin is Union or origin is types.UnionType:
-                type_args = get_args(expected_type)
+                # Unwrap Annotated members too, e.g. Annotated[list[int], ...] | None
+                type_args = [
+                    get_args(arg)[0] if get_origin(arg) is Annotated else arg
+                    for arg in get_args(expected_type)
+                ]
                 expected_origins = [get_origin(arg) or arg for arg in type_args]
             else:
                 expected_origins = [origin or expected_type]
@@ -240,17 +245,6 @@ def fix_malformed_tool_arguments(
     return fixed_arguments
 
 
-TOOL_NAME_ALIASES: dict[str, str] = {
-    "bash": "terminal",
-    "command": "terminal",
-    "execute": "terminal",
-    "execute_bash": "terminal",
-    "git": "terminal",
-    "reset": "terminal",
-    "str_replace": "file_editor",
-    "str_replace_editor": "file_editor",
-}
-
 # Regex to detect malformed tool names (e.g., "str_replace </parameter"
 # or "str_replace</function>"). These occur when LLMs emit XML/HTML
 # tag fragments in tool names. The leading identifier is extracted and
@@ -269,12 +263,6 @@ def _extract_tool_name_base(tool_name: str) -> str:
     match = _MALFORMED_TOOL_NAME_RE.match(tool_name)
     return match.group(1) if match else tool_name
 
-
-# Terminal aliases that prepend the tool name to the command argument.
-# Unlike 'bash' which passes through the command directly, these tools
-# (e.g., 'git', 'reset') are themselves commands that should be combined
-# with their arguments (e.g., 'git status', 'reset clear').
-_TERMINAL_COMMAND_PREFIX_ALIASES = frozenset({"git", "reset"})
 
 # This fallback is intentionally tiny: it only accepts exact, bare command names
 # that are useful as read-only defaults when some models emit them as tool names.
@@ -506,7 +494,7 @@ def normalize_tool_call(
             # For terminal alias with prefix, combine tool name with command
             if (
                 alias_target == "terminal"
-                and base_name in _TERMINAL_COMMAND_PREFIX_ALIASES
+                and base_name in TERMINAL_COMMAND_PREFIX_ALIASES
             ):
                 original_command = arguments.get("command")
                 normalized_arguments = {
@@ -588,109 +576,33 @@ def _ensure_trailing_user_message(messages: list[Message]) -> None:
     )
 
 
-@overload
 def prepare_llm_messages(
     view: View,
-    condenser: None = None,
     additional_messages: list[Message] | None = None,
-    llm: LLM | None = None,
-) -> list[Message]: ...
+) -> list[Message]:
+    """Build the LLM messages for a conversation view.
 
+    Shared by ``Agent.step()`` and ``LocalConversation.ask_agent()``. It does
+    not condense: the conversation run loop condenses before the agent step
+    (see ``openhands.sdk.conversation.condensation``), and the view passed in
+    already reflects that.
 
-@overload
-def prepare_llm_messages(
-    view: View,
-    condenser: CondenserBase,
-    additional_messages: list[Message] | None = None,
-    llm: LLM | None = None,
-) -> list[Message] | Condensation: ...
-
-
-def prepare_llm_messages(
-    view: View,
-    condenser: CondenserBase | None = None,
-    additional_messages: list[Message] | None = None,
-    llm: LLM | None = None,
-) -> list[Message] | Condensation:
-    """Prepare LLM messages from a conversation view.
-
-    This utility function extracts the common logic for preparing conversation
-    context that is shared between agent.step() and ask_agent() methods.
-    It handles condensation internally and calls the callback when needed.
-
-    Callers should pass the cached `ConversationState.view`, which is
-    maintained incrementally as events are appended. This avoids paying the
-    O(n) `View.from_events` (with `enforce_properties`) cost on every step.
+    Callers should pass the cached `ConversationState.view` (or the step's
+    ``LocalConversation.agent_view``), which is maintained incrementally as
+    events are appended. This avoids paying the O(n) `View.from_events` (with
+    `enforce_properties`) cost on every step.
     See https://github.com/OpenHands/software-agent-sdk/issues/3053.
 
     Args:
-        view: A `View` of the conversation history. The view is treated as
-            read-only — see `CondenserBase.condense` for the same contract.
-        condenser: Optional condenser for handling context window limits
+        view: A `View` of the conversation history, treated as read-only.
         additional_messages: Optional additional messages to append
-        llm: Optional LLM instance from the agent, passed to condenser for
-            token counting or other LLM features
 
     Returns:
-        List of messages ready for LLM completion, or a Condensation event
-        if condensation is needed
+        List of messages ready for LLM completion.
     """
-    llm_convertible_events: list[LLMConvertibleEvent] = view.events
-
-    # If a condenser is registered, we need to give it an
-    # opportunity to transform the events. This will either
-    # produce a list of events, exactly as expected, or a
-    # new condensation that needs to be processed
-    if condenser is not None:
-        condensation_result = condenser.condense(view, agent_llm=llm)
-
-        match condensation_result:
-            case View():
-                llm_convertible_events = condensation_result.events
-
-            case Condensation():
-                return condensation_result
-
-    # Convert events to messages
-    messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
+    messages = LLMConvertibleEvent.events_to_messages(view.events)
 
     # Add any additional messages (e.g., user question for ask_agent)
-    if additional_messages:
-        messages.extend(additional_messages)
-
-    _ensure_trailing_user_message(messages)
-    return messages
-
-
-# ---------------------------------------------------------------------------
-# Async variants
-# ---------------------------------------------------------------------------
-
-
-async def aprepare_llm_messages(
-    view: View,
-    condenser: CondenserBase | None = None,
-    additional_messages: list[Message] | None = None,
-    llm: LLM | None = None,
-) -> list[Message] | Condensation:
-    """Async variant of :func:`prepare_llm_messages`.
-
-    Calls ``condenser.acondense()`` so that condensers backed by an LLM can
-    use async completions without blocking the event loop.
-    """
-    llm_convertible_events: list[LLMConvertibleEvent] = view.events
-
-    if condenser is not None:
-        condensation_result = await condenser.acondense(view, agent_llm=llm)
-
-        match condensation_result:
-            case View():
-                llm_convertible_events = condensation_result.events
-            case Condensation():
-                return condensation_result
-
-    messages = LLMConvertibleEvent.events_to_messages(llm_convertible_events)
-
     if additional_messages:
         messages.extend(additional_messages)
 

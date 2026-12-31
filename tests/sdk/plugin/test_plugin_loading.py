@@ -297,6 +297,26 @@ Body.
         assert not plugin.hooks.is_empty()
         assert len(plugin.hooks.pre_tool_use) == 1
 
+    def test_load_plugin_binds_plugin_root_to_hooks(self, tmp_path: Path):
+        """Every hook records the resolved plugin directory as its plugin root."""
+        plugin_dir = tmp_path / "hook-plugin"
+        hooks_dir = plugin_dir / "hooks"
+        hooks_dir.mkdir(parents=True)
+        (hooks_dir / "hooks.json").write_text(
+            """{
+            "hooks": {
+                "PreToolUse": [{"hooks": [{"command": "echo pre"}]}],
+                "Stop": [{"hooks": [{"command": "echo stop"}]}]
+            }
+        }"""
+        )
+
+        plugin = Plugin.load(plugin_dir)
+
+        assert plugin.hooks is not None
+        hooks = [*plugin.hooks.pre_tool_use[0].hooks, *plugin.hooks.stop[0].hooks]
+        assert [h.plugin_root for h in hooks] == [str(plugin_dir.resolve())] * 2
+
     def test_load_plugin_with_agents(self, tmp_path: Path):
         """Test loading a plugin with agent definitions."""
         plugin_dir = tmp_path / "agent-plugin"
@@ -981,6 +1001,47 @@ class TestPluginMcpConfigLoading:
         command = dump_mcp_config(plugin.mcp_config)["test-server"]["command"]
         assert str(plugin_dir) in command
         assert "${SKILL_ROOT}" not in command
+
+    def test_plugin_mcp_config_secret_wins_over_host_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A host variable must not pre-empt the conversation secret (#6643).
+
+        Plugin loading used to expand ${TOKEN} from os.environ, so the later pass
+        with the conversation's secrets found no placeholder left.
+        """
+        import json
+
+        from openhands.sdk.skills.utils import expand_mcp_servers
+
+        plugin_dir = tmp_path / "test-plugin"
+        (plugin_dir / ".plugin").mkdir(parents=True)
+        (plugin_dir / ".plugin" / "plugin.json").write_text(
+            json.dumps({"name": "test-plugin", "version": "1.0.0"})
+        )
+        (plugin_dir / ".mcp.json").write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "test-server": {
+                            "command": "server",
+                            "env": {"TOKEN": "${TOKEN}", "HOME_ONLY": "${HOME_ONLY}"},
+                        }
+                    }
+                }
+            )
+        )
+        monkeypatch.setenv("TOKEN", "host-token")
+        monkeypatch.setenv("HOME_ONLY", "host-only")
+
+        plugin = Plugin.load(plugin_dir)
+        env = dump_mcp_config(plugin.mcp_config)["test-server"]["env"]
+        assert env == {"TOKEN": "${TOKEN}", "HOME_ONLY": "${HOME_ONLY}"}
+
+        expanded = expand_mcp_servers(plugin.mcp_config, {"TOKEN": "secret"}.get)
+        env = dump_mcp_config(expanded)["test-server"]["env"]
+        # The secret wins; a variable with no secret still comes from the host.
+        assert env == {"TOKEN": "secret", "HOME_ONLY": "host-only"}
 
 
 class TestRootSkillMcpHandling:

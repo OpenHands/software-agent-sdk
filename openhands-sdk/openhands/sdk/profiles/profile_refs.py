@@ -10,14 +10,16 @@ never the filesystem, so the file store and a cloud DB store reuse them verbatim
 
 Lock order: agent-profiles before llm-profiles (never the reverse — deadlock).
 A guarded delete/rename holds the re-entrant agent-profiles ``lock()`` across the
-whole scan→mutate window to close the TOCTOU. The FK covers ``llm_profile_ref``
-only; ``mcp_server_refs`` are checked at resolve-time (#3717).
+whole scan→mutate window to close the TOCTOU. The FK covers
+``llm_profile_ref`` and ``available_llm_profile_refs``; ``mcp_server_refs`` are checked
+at resolve-time (#3717).
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from openhands.sdk.errors import Invalid
 from openhands.sdk.llm.llm_profile_store import canonical_profile_name
 from openhands.sdk.logger import get_logger
 from openhands.sdk.profiles.agent_profile_store import PROFILE_NAME_REGEX
@@ -49,7 +51,17 @@ class ProfileReferenced(Exception):
 def _validate_name(name: str) -> None:
     """Reject names that are not legal profile keys (path traversal etc.)."""
     if not PROFILE_NAME_REGEX.match(name):
-        raise ValueError(f"Invalid profile name: {name!r}.")
+        raise Invalid(f"Invalid profile name: {name!r}.")
+
+
+def _summary_llm_refs(summary: dict[str, object]) -> list[str]:
+    refs: list[str] = []
+    if isinstance(ref := summary.get("llm_profile_ref"), str):
+        refs.append(ref)
+    extra = summary.get("available_llm_profile_refs")
+    if isinstance(extra, list):
+        refs.extend(ref for ref in extra if isinstance(ref, str))
+    return list(dict.fromkeys(refs))
 
 
 def _scan_referrers(
@@ -58,16 +70,17 @@ def _scan_referrers(
     """Return citing agent-profile names. Caller must hold :meth:`store.lock`.
 
     Reads metadata via ``list_summaries`` (no validation / secret
-    instantiation). Only the OpenHands variant carries ``llm_profile_ref``.
-    Names compare by store key, so ``foo.json`` matches ``foo``.
+    instantiation). Only the OpenHands variant carries LLM profile refs. Names
+    compare by store key, so ``foo.json`` matches ``foo``.
     """
     key = canonical_profile_name(llm_profile_name)
     return [
         str(summary["name"])
         for summary in store.list_summaries()
         if summary.get("agent_kind", "openhands") == "openhands"
-        and isinstance(ref := summary.get("llm_profile_ref"), str)
-        and canonical_profile_name(ref) == key
+        and any(
+            canonical_profile_name(ref) == key for ref in _summary_llm_refs(summary)
+        )
     ]
 
 
@@ -84,7 +97,7 @@ def _rewrite_refs(
     rewritten = _scan_referrers(store, old_name)
     new_key = canonical_profile_name(new_name)
     for name in rewritten:
-        store.set_llm_profile_ref(name, new_key)
+        store.set_llm_profile_ref(name, new_key, old_ref=old_name)
     return rewritten
 
 

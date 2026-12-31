@@ -17,6 +17,7 @@ import type {
   ErrorClassification as AgentServerErrorClassification,
   Event as AgentServerEvent,
   HookExecutionEvent as AgentServerHookExecutionEvent,
+  ImageContent as AgentServerImageContent,
   LlmCompletionLogEvent as AgentServerLlmCompletionLogEvent,
   MessageEvent as AgentServerMessageEvent,
   MessageToolCall as AgentServerMessageToolCall,
@@ -25,6 +26,7 @@ import type {
   SecurityRisk as AgentServerSecurityRisk,
   StreamingDeltaEvent as AgentServerStreamingDeltaEvent,
   SystemPromptEvent as AgentServerSystemPromptEvent,
+  TextContent as AgentServerTextContent,
   TokenEvent as AgentServerTokenEvent,
   ToolDefinition as AgentServerToolDefinition,
   UserRejectObservation as AgentServerUserRejectObservation,
@@ -165,11 +167,140 @@ export interface ThinkEvent extends BaseEvent {
   thought: string;
 }
 
+/** Emoji shortcodes a reaction can use. */
+export type ReactionEmoji = 'eyes' | '+1' | 'white_check_mark' | 'tada' | 'thinking_face' | 'heart';
+
+/**
+ * Reaction event - an emoji put on (or taken off) a message.
+ *
+ * The latest event for a (target, emoji, source) triple is the current state.
+ * The agent sees the user's reactions on its next turn, as one line with the
+ * end of the message (`target_text_ending`); its own stay out of what it sees.
+ */
+export interface ReactionEvent extends BaseEvent {
+  kind: 'ReactionEvent';
+  /** The message or finish action the reaction is on */
+  target_event_id: EventID;
+  emoji: ReactionEmoji;
+  /** True when this event takes the reaction off */
+  removed: boolean;
+  /** Who reacted: the agent or the user */
+  source: 'agent' | 'user';
+  /** The end of the reacted message's text (at most 500 characters), on the user's reactions */
+  target_text_ending?: string | null;
+  /** True when the message is longer than `target_text_ending` */
+  target_text_clipped?: boolean;
+}
+
+/** The `openhands.tools.ask_user` tool's question payload. */
+export interface AskUserAction {
+  kind: 'AskUserAction' | 'AskUserForConversationAction';
+  question: string;
+  options: { label: string; consequence?: string }[];
+  recommended?: number | null;
+  for_conversation?: string | null;
+}
+
+/** The tool result acknowledges display; the answer arrives separately. */
+export interface AskUserObservation {
+  kind: 'AskUserObservation';
+  content: (AgentServerTextContent | AgentServerImageContent)[];
+  is_error: boolean;
+}
+
+/** A value in a filled form: text, a number, true/false, or picked labels. */
+export type UserInputAnswerValue = string | number | boolean | string[];
+
+/**
+ * The user's answer to a request for their input, in MCP elicitation's
+ * shape. Only an `accept` carries `content`, keyed by the form's fields; for
+ * an `ask_user` question those are `choice` (the picked option's label) and
+ * `words` (the user's own words). `decline` means the user skipped it.
+ */
+export interface UserInputAnswer {
+  action: 'accept' | 'decline' | 'cancel';
+  content?: Record<string, UserInputAnswerValue> | null;
+}
+
+/**
+ * The user answered a pending request for their input on its card.
+ *
+ * For an `ask_user` question, `request_id` is the agent's `ask_user`
+ * ActionEvent. The request stays pending until a genuine user MessageEvent
+ * (source='user', no sender) follows it; an ordinary chat reply counts too.
+ * This event alone does not close it: a crash before its following user
+ * message is saved leaves it retryable. The agent reads that message, not
+ * this event. Needs the `ask_user` feature.
+ */
+export interface UserInputAnswerEvent extends BaseEvent {
+  kind: 'UserInputAnswerEvent';
+  source: 'user';
+  /** The request answered */
+  request_id: EventID;
+  answer: UserInputAnswer;
+}
+
+/**
+ * An answer to an `ask_user` question saved by agent servers v1.64 to v1.71.
+ * Nothing writes it now; older conversations can still hold one.
+ */
+export interface AskUserAnswerEvent extends BaseEvent {
+  kind: 'AskUserAnswerEvent';
+  source: 'user';
+  /** The `ask_user` ActionEvent answered */
+  ask_id: EventID;
+  /** The option picked, counted from 0 */
+  option_index?: number | null;
+  /** The picked option's label, as it was shown */
+  option_label?: string | null;
+  /** The user's own words, when they added any */
+  text?: string | null;
+}
+
+/**
+ * Confirmation decision event - a caller's explicit approval or rejection of
+ * the tool calls that were waiting for confirmation.
+ *
+ * Informational history: it names exactly the calls the decision covered and
+ * says what the caller allowed, not what ran. Each call's `ObservationEvent`,
+ * `AgentErrorEvent` or `UserRejectObservation` (which carries a rejection's
+ * reason) shows what happened to it; an approved call may never run, for
+ * example when the run is stopped first. The LLM does not see this event.
+ */
+export interface ConfirmationDecisionEvent extends BaseEvent {
+  kind: 'ConfirmationDecisionEvent';
+  source: 'user';
+  decision: 'approved' | 'rejected';
+  /** The ActionEvent ids the decision covered, in order; not proof they ran */
+  action_ids: EventID[];
+}
+
+/**
+ * Message edit event - the agent's edit of one of its earlier messages.
+ *
+ * The event log is append-only: the message itself never changes. Show the
+ * latest edit's `text` in place of the message's text, marked as edited.
+ * The LLM does not see this event. Needs the `message_edits` feature.
+ */
+export interface MessageEditEvent extends BaseEvent {
+  kind: 'MessageEditEvent';
+  /** The agent's message or finish action that was edited */
+  target_event_id: EventID;
+  /** The message's whole text after the edit */
+  text: string;
+  source: 'agent';
+}
+
 /**
  * Union type of all conversation events
  */
 export type ConversationEvent =
   | AgentServerEvent
+  | ReactionEvent
+  | UserInputAnswerEvent
+  | AskUserAnswerEvent
+  | ConfirmationDecisionEvent
+  | MessageEditEvent
   | ConfirmationRequestEvent
   | ConfirmationResponseEvent
   | StuckDetectionEvent
@@ -181,6 +312,41 @@ export type ConversationEvent =
  */
 export function isMessageEvent(event: BaseEvent): event is MessageEvent {
   return event.kind === 'MessageEvent';
+}
+
+/**
+ * Type guard to check if an event is a ReactionEvent
+ */
+export function isReactionEvent(event: BaseEvent): event is ReactionEvent {
+  return event.kind === 'ReactionEvent';
+}
+
+/**
+ * Type guard to check if an event is a UserInputAnswerEvent
+ */
+export function isUserInputAnswerEvent(event: BaseEvent): event is UserInputAnswerEvent {
+  return event.kind === 'UserInputAnswerEvent';
+}
+
+/**
+ * Type guard for the answer event older servers saved (see AskUserAnswerEvent)
+ */
+export function isAskUserAnswerEvent(event: BaseEvent): event is AskUserAnswerEvent {
+  return event.kind === 'AskUserAnswerEvent';
+}
+
+/**
+ * Type guard to check if an event is a ConfirmationDecisionEvent
+ */
+export function isConfirmationDecisionEvent(event: BaseEvent): event is ConfirmationDecisionEvent {
+  return event.kind === 'ConfirmationDecisionEvent';
+}
+
+/**
+ * Type guard to check if an event is a MessageEditEvent
+ */
+export function isMessageEditEvent(event: BaseEvent): event is MessageEditEvent {
+  return event.kind === 'MessageEditEvent';
 }
 
 /**

@@ -66,8 +66,8 @@ Routes: `GET /api/conversations/{conversation_id}/runtime`,
 - `F12.managed-key-refresh`: with `OH_LLM_API_KEY_REFRESH_URL`, `OH_LLM_API_KEY_REFRESH_BASE_URLS` naming the LLM's `base_url` and `OH_LLM_API_KEY_REFRESH_HEADERS` (values expanded from the server environment), a model call rejected with 401 makes exactly one `GET` of the refresh URL with the expanded headers and one retry, and the run finishes; the fetched key is not written to the server's state.
 - `F12.managed-key-scope`: an LLM whose `base_url` is outside the allow-list, or any LLM once the allow-list is empty, surfaces the 401 (`LLMAuthenticationError`, status `error`) after one model call and no refresh request; the empty allow-list is logged as "stays off".
 - `F12.managed-key-switch`: an in-scope LLM installed with `switch_llm` (or `switch_profile`) recovers from a 401 through the refresh URL like the LLM the conversation was loaded with.
-- `F12.docker-runtime-contract`: on a server with `OH_CONVERSATION_RUNTIME=docker` and no Docker daemon, fork, `switch_llm`, `switch_profile` and credential bindings answer 501 before any lookup (the binding source is never contacted); the runtime routes, `DELETE .../runtime`, `POST .../runtime/credentials` and `/run` answer 404 `Conversation not found` for an unknown id, and the two Docker-only routes 401 without a key; both conversation sockets close with 1008 for an unknown id; create refuses a missing body (400), a non-object (422), a non-local workspace (422) and a bad `conversation_id` (400) without writing a runtime manifest; a well-formed create answers 502, leaving a manifest whose runtime info is 404, whose reprovision is 502 and whose socket closes with 1011, until `DELETE /api/conversations/{id}` removes it.
-- `F12.docker-runtime`: with a Docker daemon, a create starts a container with the configured `--memory`, `--cpus` and `--pids-limit`, the launched profile in `OH_RUNTIME_LAUNCHED_PROFILE`; `POST .../runtime/credentials` returns the container's session key, `DELETE .../runtime` stops it (204) while the conversation stays readable, reprovision restores workspace files, proxied requests carrying `X-Expose-Secrets` are refused with 422, and archived runtimes preserve history but refuse reprovision with 410.
+- `F12.docker-runtime-contract`: on a server with `OH_CONVERSATION_RUNTIME=docker` and no Docker daemon, fork, `switch_llm`, `switch_profile` and credential bindings answer 501 before any lookup (the binding source is never contacted); the runtime routes, `DELETE .../runtime`, `POST .../runtime/credentials`, `/run`, `/archive` and `/unarchive` answer 404 `Conversation not found` for an unknown id, and the two Docker-only routes 401 without a key; both conversation sockets close with 1008 for an unknown id; create refuses a missing body (400), a non-object (422), a non-local workspace (422) and a bad `conversation_id` (400) without writing a runtime manifest; a well-formed create answers 502, leaving a manifest whose runtime info is 404, whose reprovision is 502 and whose socket closes with 1011, until `DELETE /api/conversations/{id}` removes it.
+- `F12.docker-runtime`: with a Docker daemon, a create starts a container with the configured `--memory`, `--cpus` and `--pids-limit`, the launched profile in `OH_RUNTIME_LAUNCHED_PROFILE`; `POST .../runtime/credentials` returns the container's session key, `DELETE .../runtime` stops it (204) while the conversation stays readable, reprovision restores workspace files, proxied requests carrying `X-Expose-Secrets` are refused with 422, and a runtime expired by retention preserves history but reports `runtime_error.code` `runtime_expired` and refuses reprovision with 410.
 - `F12.docker-startup-timeout`: a container that misses `conversation_container_startup_timeout` makes create return 502 within a bounded response time, removes the failed container, and permits deletion of the remaining runtime manifest.
 
 ## How to get to it (agent POV)
@@ -367,11 +367,12 @@ control-agent-server api GET "/api/conversations/$R" --check execution_status eq
   `QA_F12_AFTER_PAUSE` message that the fresh sockets get (the events socket
   keeps its one initial `ConversationStateUpdateEvent`, the session socket
   its `sync` frame and initial state; still the same 20 s later). The pause
-  closes the conversation's pub/sub without closing the socket subscribers
-  (`_WebSocketSubscriber` and the session socket's `_SessionSubscriber`
-  inherit the no-op `Subscriber.close()`), leaving the clients attached to a
-  discarded `EventService`. Idle eviction avoids this by never evicting a
-  conversation with an external subscriber; the pause has no such guard.
+  exits each `EventService` without calling its `close_connections` (which
+  delete and shutdown use, with 4004 and 1012), so the clients stay attached
+  to a discarded service; the code skips the close on purpose, so that a
+  reconnect does not load the conversation again before the sandbox freezes.
+  Idle eviction avoids this by never evicting a conversation with an
+  external subscriber; the pause has no such guard.
   Both captures are saved before the assertions, so the evidence holds both.
 - **Unsupported secret names (`F12.binding-unsupported-secret`).** Only
   `CODEX_AUTH_JSON` is a file credential.
@@ -787,6 +788,9 @@ control-agent-server api GET "/api/conversations/$R" --check execution_status eq
   control-agent-server api DELETE "/api/conversations/$Z/runtime" --run "$DK" --expect 404 --check detail eq 'Conversation not found' --save F12.docker-runtime-contract/release-unknown
   control-agent-server api POST "/api/conversations/$Z/runtime/credentials" --run "$DK" --expect 404 --check detail eq 'Conversation not found' \
     --save F12.docker-runtime-contract/credentials-unknown
+  control-agent-server api POST "/api/conversations/$Z/archive" --run "$DK" --expect 404 --check detail eq 'Conversation not found' \
+    --save F12.docker-runtime-contract/archive-unknown
+  control-agent-server api POST "/api/conversations/$Z/unarchive" --run "$DK" --expect 404 --check detail eq 'Conversation not found'
   control-agent-server api DELETE "/api/conversations/$Z/runtime" --run "$DK" --auth none --expect 401 --check detail eq Unauthorized
   control-agent-server api POST "/api/conversations/$Z/runtime/credentials" --run "$DK" --auth none --expect 401 --check detail eq Unauthorized
   control-agent-server ws listen "/sockets/events/$Z" --run "$DK" --expect-close 1008 --duration 10
@@ -802,6 +806,7 @@ control-agent-server api GET "/api/conversations/$R" --check execution_status eq
     --expect 502 --check exception eq '502: Could not create conversation container' --save F12.docker-runtime-contract/create
   control-agent-server state ls --run "$DK" "home/.openhands/runtime-control/${U//-/}.json" --expect-count 1
   control-agent-server api GET "/api/conversations/$U/runtime" --run "$DK" --expect 404 --check detail eq 'Conversation not found'
+  control-agent-server api POST "/api/conversations/$U/archive" --run "$DK" --expect 404 --check detail eq 'Conversation not found'
   control-agent-server api POST "/api/conversations/$U/runtime/reprovision" --run "$DK" --expect 502 \
     --check exception eq '502: Could not start conversation container'
   control-agent-server ws listen "/sockets/events/$U" --run "$DK" --expect-close 1011 --duration 10
@@ -817,8 +822,8 @@ control-agent-server api GET "/api/conversations/$R" --check execution_status eq
   routes say `Not Found`) and the sockets close with 1008. Malformed creates
   are refused before anything is written. A well-formed create writes the
   runtime manifest, fails to start the container (502) and leaves the
-  manifest: the conversation has no `meta.json` yet, so runtime info is 404,
-  while reprovision and the socket try to start the container (502, close
+  manifest: the conversation has no `meta.json` yet, so runtime info and
+  archive (and unarchive) are 404, while reprovision and the socket try to start the container (502, close
   1011). Deleting the conversation removes the manifest.
 - **Docker runtime with a daemon (`F12.docker-runtime`).**
   Needs: `docker`
@@ -892,12 +897,12 @@ control-agent-server api GET "/api/conversations/$R" --check execution_status eq
   control-agent-server restart --run "$DK" --config-json '{"conversation_storage_retention_days":0.00001}'
   control-agent-server doctor --run "$DK"
   control-agent-server api GET "/api/conversations/$CID/runtime" --run "$DK" --expect 200 --check can_resume eq false \
-    --until-ok 330 --timeout 20 --save F12.docker-runtime/archive-runtime
-  control-agent-server api GET "/api/conversations/$CID" --run "$DK" --expect 200 --quiet --save F12.docker-runtime/archive-catalog
+    --until-ok 330 --timeout 20 --check runtime_error.code eq runtime_expired --save F12.docker-runtime/expired-runtime
+  control-agent-server api GET "/api/conversations/$CID" --run "$DK" --expect 200 --quiet --check archived_at eq null --save F12.docker-runtime/expired-catalog
   control-agent-server api GET "/api/conversations/$CID/events/search" --run "$DK" --expect 200 \
-    --check items.1.llm_message.content.0.text eq QA_DOCKER_RETAINED_EVENT --save F12.docker-runtime/archive-history
+    --check items.1.llm_message.content.0.text eq QA_DOCKER_RETAINED_EVENT --save F12.docker-runtime/expired-history
   control-agent-server api POST "/api/conversations/$CID/runtime/reprovision" --run "$DK" --expect 410 \
-    --check detail eq 'Conversation runtime was archived; its history is read-only' --save F12.docker-runtime/archive-refuses-resume
+    --check detail eq 'Conversation runtime expired; unarchiving cannot restore its workspace; history is read-only' --save F12.docker-runtime/expired-refuses-resume
   control-agent-server api DELETE "/api/conversations/$CID" --run "$DK" --expect 200 --save F12.docker-runtime/delete
   control-agent-server api GET "/api/conversations/$CID" --run "$DK" --expect 404 --save F12.docker-runtime/deleted
   control-agent-server stop --run "$DK"
@@ -905,8 +910,9 @@ control-agent-server api GET "/api/conversations/$R" --check execution_status eq
   Runtime release preserves the workspace, profile provenance and readable
   history; reprovision restores the file bytes. The runtime's five-minute
   maintenance timer is intentionally exercised by the final poll. Retention
-  then makes the runtime non-resumable while preserving history, and deletion
-  still succeeds. Credentials are captured directly into a variable and used
+  then expires the runtime (`runtime_expired`, not resumable) while
+  preserving history and leaving `archived_at` unset, and deletion still
+  succeeds. Credentials are captured directly into a variable and used
   for authenticated child access; do not save or print the raw credential
   exchange. Container inspection is scoped to this run's owner label.
 

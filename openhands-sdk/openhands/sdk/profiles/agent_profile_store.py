@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from filelock import FileLock, Timeout
 
+from openhands.sdk.errors import Invalid, LockTimeout
 from openhands.sdk.logger import get_logger
 from openhands.sdk.profiles.agent_profile import validate_agent_profile
 from openhands.sdk.utils.path import get_user_persistence_dir
@@ -88,8 +89,11 @@ class AgentProfileStore:
                 yield
         except Timeout:
             logger.error(f"[AgentProfile Store] Failed to acquire lock in {timeout}s")
-            raise TimeoutError(
-                f"Agent profile store lock acquisition timed out after {timeout}s"
+            raise LockTimeout(
+                "Profile store is busy. Please retry.",
+                message=(
+                    f"Agent profile store lock acquisition timed out after {timeout}s"
+                ),
             )
 
     def lock(
@@ -118,7 +122,7 @@ class AgentProfileStore:
         """
         clean_name = canonical_profile_name(name)
         if not PROFILE_NAME_REGEX.match(clean_name):
-            raise ValueError(
+            raise Invalid(
                 f"Invalid profile name: {name!r}. "
                 "Profile names must be 1-64 characters, start with a letter "
                 "or digit, and contain only letters, digits, '.', '_', or '-'."
@@ -158,6 +162,8 @@ class AgentProfileStore:
         Raises:
             ValueError: If ``profile.name`` is not a valid profile name.
             ProfileLimitExceeded: If ``max_profiles`` would be exceeded.
+            FileExistsError: If the file is stored under a name that differs
+                only in case (case-insensitive filesystem).
             TimeoutError: If the lock cannot be acquired.
         """
         profile_path = self._get_profile_path(profile.name)
@@ -167,6 +173,14 @@ class AgentProfileStore:
         payload["name"] = profile_path.stem
 
         with self._acquire_lock():
+            # On a case-insensitive filesystem ``Foo`` opens ``foo.json``.
+            if profile_path.exists() and profile_path.name not in {
+                p.name for p in self.base_dir.iterdir()
+            }:
+                raise FileExistsError(
+                    f"Profile `{profile.name}` collides with an existing profile "
+                    "whose name differs only in case"
+                )
             if max_profiles is not None and not profile_path.exists():
                 count = sum(
                     1
@@ -216,7 +230,7 @@ class AgentProfileStore:
                 data = json.loads(profile_path.read_text())
                 profile = validate_agent_profile(data)
             except Exception as e:
-                raise ValueError(f"Failed to load profile `{name}`: {e}") from e
+                raise Invalid(f"Failed to load profile `{name}`: {e}") from e
 
             logger.info(
                 f"[AgentProfile Store] Loaded profile `{name}` from {profile_path}"
@@ -260,20 +274,32 @@ class AgentProfileStore:
                 raise FileNotFoundError(f"Profile `{old_name}` not found")
             if old_path == new_path:
                 return
-            if new_path.exists():
+            # On a case-insensitive filesystem a case-only rename finds the
+            # source file itself under the new name.
+            case_only = new_path.exists() and new_path.samefile(old_path)
+            if new_path.exists() and not case_only:
                 raise FileExistsError(f"Profile `{new_name}` already exists")
 
-            data = json.loads(old_path.read_text())
+            try:
+                data = json.loads(old_path.read_text())
+            except json.JSONDecodeError as e:
+                raise Invalid(str(e)) from e
             if isinstance(data, dict):
                 data["name"] = new_stem
             self._atomic_write(new_path, json.dumps(data, indent=2))
-            old_path.unlink()
+            if case_only:
+                # Replacing the file kept the old spelling; renaming fixes it.
+                old_path.rename(new_path)
+            else:
+                old_path.unlink()
             logger.info(
                 f"[AgentProfile Store] Renamed profile `{old_name}` to `{new_name}`"
             )
 
-    def set_llm_profile_ref(self, name: str, new_ref: str) -> None:
-        """Surgically repoint one OpenHands profile's ``llm_profile_ref``.
+    def set_llm_profile_ref(
+        self, name: str, new_ref: str, old_ref: str | None = None
+    ) -> None:
+        """Surgically repoint one OpenHands profile's LLM profile refs.
 
         The single-profile write primitive behind ``profile_refs.cascade_rename``.
         Self-locks (re-entrant), so the read-modify-write is atomic whether called
@@ -288,21 +314,40 @@ class AgentProfileStore:
                 return
             try:
                 data = json.loads(path.read_text())
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 return
             if not isinstance(data, dict):
                 return
             if data.get("agent_kind", "openhands") != "openhands":
                 return
-            data["llm_profile_ref"] = new_ref
+            default_ref = data.get("llm_profile_ref")
+            old_key = canonical_profile_name(old_ref or default_ref or "")
+            rewrote_default = (
+                isinstance(default_ref, str)
+                and canonical_profile_name(default_ref) == old_key
+            )
+            if rewrote_default:
+                data["llm_profile_ref"] = new_ref
+            refs = data.get("available_llm_profile_refs")
+            if isinstance(refs, list):
+                rewritten = [
+                    new_ref
+                    if isinstance(ref, str) and canonical_profile_name(ref) == old_key
+                    else ref
+                    for ref in refs
+                ]
+                if rewrote_default and new_ref not in rewritten:
+                    rewritten.insert(0, new_ref)
+                data["available_llm_profile_refs"] = list(dict.fromkeys(rewritten))
             self._atomic_write(path, json.dumps(data, indent=2))
 
     def list_summaries(self) -> list[dict[str, Any]]:
         """Project profile metadata without instantiating secrets.
 
         Reads JSON directly and returns
-        ``{id, name, agent_kind, revision, llm_profile_ref, mcp_server_refs}``
-        per profile (``llm_profile_ref`` is ``None`` for ACP profiles). Files
+        ``{id, name, agent_kind, revision, llm_profile_ref,
+        available_llm_profile_refs, mcp_server_refs}`` per profile (LLM refs
+        are ``None`` for ACP profiles). Files
         with invalid names, corrupt JSON, or non-dict top-level values are
         skipped with a warning.
         """
@@ -317,7 +362,7 @@ class AgentProfileStore:
                     continue
                 try:
                     data = json.loads(path.read_text())
-                except (OSError, json.JSONDecodeError) as e:
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
                     logger.warning(
                         f"[AgentProfile Store] Skipping corrupted profile {name!r}: {e}"
                     )
@@ -336,6 +381,11 @@ class AgentProfileStore:
                         "revision": data.get("revision"),
                         "llm_profile_ref": (
                             data.get("llm_profile_ref")
+                            if agent_kind == "openhands"
+                            else None
+                        ),
+                        "available_llm_profile_refs": (
+                            data.get("available_llm_profile_refs")
                             if agent_kind == "openhands"
                             else None
                         ),
@@ -388,7 +438,9 @@ class AgentProfileStoreProtocol(Protocol):
 
     def rename(self, old_name: str, new_name: str) -> None: ...
 
-    def set_llm_profile_ref(self, name: str, new_ref: str) -> None: ...
+    def set_llm_profile_ref(
+        self, name: str, new_ref: str, old_ref: str | None = ...
+    ) -> None: ...
 
     def name_for_id(self, profile_id: str | UUID) -> str | None: ...
 

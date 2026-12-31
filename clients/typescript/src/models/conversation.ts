@@ -14,6 +14,7 @@ import {
   Message,
 } from '../types/base';
 import type { HookConfig } from '../hooks';
+import type { ACPEffortOption } from './acp-model-discovery';
 import type { LaunchedAgentProfile, LaunchedProfile } from './agent-profile';
 
 export enum ConversationSortOrder {
@@ -46,6 +47,10 @@ export interface ConversationInfo {
    * Note: This field was renamed from agent_status to execution_status in the API.
    */
   execution_status: ConversationExecutionStatus;
+  /** Whether a run is being started or is still active, when known. */
+  run_active?: boolean | null;
+  current_effort?: string | null;
+  available_efforts?: ACPEffortOption[];
   /**
    * @deprecated Use execution_status instead. This field is kept for backward compatibility.
    */
@@ -69,6 +74,7 @@ export interface ConversationInfo {
   title?: string;
   created_at?: string;
   updated_at?: string;
+  archived_at?: string | null;
   tags?: Record<string, string>;
   /**
    * HEAD of the conversation tree: the parent of the next appended event.
@@ -142,6 +148,7 @@ export interface CreateACPConversationRequest {
 
 export interface UpdateConversationRequest {
   title?: string;
+  /** Replaces all tags. To edit some keys, use `ConversationClient.updateConversationTags`. */
   tags?: Record<string, string>;
   /** New positive USD limit; omit to keep it, null to remove the limit. */
   max_budget_per_run?: number | null;
@@ -151,6 +158,8 @@ export interface StaticSecret {
   kind: 'StaticSecret';
   value?: string | null;
   description?: string | null;
+  scope?: string | null;
+  scope_description?: string | null;
 }
 
 export interface LookupSecret {
@@ -158,6 +167,8 @@ export interface LookupSecret {
   url: string;
   headers?: Record<string, string>;
   description?: string | null;
+  scope?: string | null;
+  scope_description?: string | null;
   /**
    * @deprecated v1.23.0 agent servers use `url` and optional `headers`.
    */
@@ -179,6 +190,7 @@ export interface ConversationSearchRequest {
   limit?: number;
   status?: ConversationExecutionStatus;
   sort_order?: ConversationSortOrder;
+  archived?: boolean;
   tag?: string[];
 }
 
@@ -231,14 +243,25 @@ export type ConversationEventCountOptions = Omit<
   'page_id' | 'limit' | 'sort_order'
 >;
 
+export interface BrokenConversationInfo {
+  id: ConversationID;
+  title?: string | null;
+  created_at: string;
+  updated_at: string;
+  tags?: Record<string, string>;
+  reason: 'metadata' | 'state';
+}
+
 export interface ConversationSearchResponse {
   items: ConversationInfo[];
+  broken_items?: BrokenConversationInfo[];
   next_page_id?: string;
   total_count?: number;
 }
 
 export interface ACPConversationSearchResponse {
   items: ACPConversationInfo[];
+  broken_items?: BrokenConversationInfo[];
   next_page_id?: string;
   total_count?: number;
 }

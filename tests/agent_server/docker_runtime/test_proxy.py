@@ -4,7 +4,12 @@ from uuid import uuid4
 import pytest
 from starlette.websockets import WebSocket
 
-from openhands.agent_server.docker_runtime.proxy import _bridge_websocket_loop
+from openhands.agent_server.docker_runtime.proxy import (
+    _bridge_websocket_loop,
+    bridge_websocket,
+)
+from openhands.agent_server.docker_runtime.registry import ConversationContainer
+from openhands.agent_server.persistence import ServerStores
 
 
 class Upstream:
@@ -89,9 +94,9 @@ async def test_http_setup_failure_closes_client_and_preserves_cancellation(
     monkeypatch, failure
 ):
     import httpx
-    from fastapi import HTTPException
 
     from openhands.agent_server.docker_runtime import proxy
+    from openhands.sdk.errors import UpstreamFailed
 
     errors = {
         "ReadTimeout": httpx.ReadTimeout,
@@ -105,11 +110,9 @@ async def test_http_setup_failure_closes_client_and_preserves_cancellation(
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(proxy.httpx, "AsyncClient", lambda **kwargs: client)
-    expected = asyncio.CancelledError if failure == "cancel" else HTTPException
-    with pytest.raises(expected) as raised:
+    expected = asyncio.CancelledError if failure == "cancel" else UpstreamFailed
+    with pytest.raises(expected):
         await proxy.proxy_http(*request_and_target(), upstream_path="/api/test")
-    if isinstance(raised.value, HTTPException):
-        assert raised.value.status_code == 502
     assert client.is_closed
 
 
@@ -197,12 +200,11 @@ async def test_long_lived_proxied_stream_holds_a_session_until_consumed(
     )
     monkeypatch.setattr(proxy.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistence"))
-    registry = DockerConversationRegistry(
-        Config(
-            conversations_path=tmp_path / "conversations",
-            secret_key=SecretStr("outer-key"),
-        )
+    config = Config(
+        conversations_path=tmp_path / "conversations",
+        secret_key=SecretStr("outer-key"),
     )
+    registry = DockerConversationRegistry(config, ServerStores.from_config(config))
     request, target = request_and_target()
     conversation_id = uuid4()
 
@@ -280,3 +282,52 @@ async def test_http_request_keeps_the_client_body_framing(
     )
     assert [chunk async for chunk in response.body_iterator] == [b"ok"]
     assert seen == {"headers": expected_headers, "body": expected_body}
+
+
+@pytest.mark.asyncio
+async def test_bridge_authenticates_upstream_with_the_inner_key_only(monkeypatch):
+    connections = []
+
+    class Connect:
+        def __init__(self, url, *, additional_headers, subprotocols):
+            connections.append((url, additional_headers))
+
+        async def __aenter__(self):
+            return Upstream()
+
+        async def __aexit__(self, *_exc):
+            return None
+
+    monkeypatch.setattr(
+        "openhands.agent_server.docker_runtime.proxy.websockets.connect", Connect
+    )
+    incoming = asyncio.Queue()
+    await incoming.put({"type": "websocket.connect"})
+    await incoming.put({"type": "websocket.disconnect"})
+
+    async def send(_message):
+        return None
+
+    client = WebSocket(
+        {
+            "type": "websocket",
+            "headers": [(b"authorization", b"Bearer outer-jwt")],
+            "query_string": b"session_api_key=outer-key",
+        },
+        incoming.get,
+        send,
+    )
+    await client.accept()
+    target = ConversationContainer(
+        host="http://inner", api_key="inner-key", container_id="container"
+    )
+
+    await bridge_websocket(
+        client,
+        target,
+        upstream_path="/sockets/events/1?session_api_key=outer-key&after_seq=3",
+    )
+
+    [(url, headers)] = connections
+    assert headers == {"X-Session-API-Key": "inner-key"}
+    assert "outer-key" not in url

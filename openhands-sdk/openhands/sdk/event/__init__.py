@@ -5,6 +5,10 @@ from openhands.sdk.event.condenser import (
     CondensationRequest,
     CondensationSummaryEvent,
 )
+from openhands.sdk.event.confirmation import (
+    ConfirmationDecision,
+    ConfirmationDecisionEvent,
+)
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.hook_execution import HookExecutionEvent
 from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
@@ -17,6 +21,12 @@ from openhands.sdk.event.llm_convertible import (
     RejectionSource,
     SystemPromptEvent,
     UserRejectObservation,
+)
+from openhands.sdk.event.message_edit import MessageEditEvent
+from openhands.sdk.event.reaction import (
+    REACTION_EMOJI,
+    ReactionEmoji,
+    ReactionEvent,
 )
 from openhands.sdk.event.resume_transcript import (
     RESUME_CONTEXT_MARKER,
@@ -44,11 +54,17 @@ __all__ = [
     "RejectionSource",
     "InterruptEvent",
     "PauseEvent",
+    "MessageEditEvent",
+    "ReactionEvent",
+    "ReactionEmoji",
+    "REACTION_EMOJI",
     "StreamingDeltaEvent",
     "Condensation",
     "CondensationRequest",
     "SecurityAnalysisEvent",
     "CondensationSummaryEvent",
+    "ConfirmationDecision",
+    "ConfirmationDecisionEvent",
     "ConversationStateUpdateEvent",
     "HookExecutionEvent",
     "LLMCompletionLogEvent",

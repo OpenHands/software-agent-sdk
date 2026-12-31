@@ -1,6 +1,5 @@
 import uuid
 from abc import ABC, abstractmethod
-from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, ClassVar
 
 from pydantic import ConfigDict, Field, field_validator
@@ -8,6 +7,7 @@ from rich.text import Text
 
 from openhands.sdk.event.types import ROOT_PARENT_ID, EventID, SourceType
 from openhands.sdk.llm import ImageContent, Message, TextContent
+from openhands.sdk.utils.datetime import utc_now
 from openhands.sdk.utils.masking import SkipSecretMasking
 from openhands.sdk.utils.models import DiscriminatedUnionMixin
 
@@ -27,7 +27,7 @@ class Event(DiscriminatedUnionMixin, ABC):
         description="Unique event id (ULID/UUID)",
     )
     timestamp: Annotated[str, SkipSecretMasking()] = Field(
-        default_factory=lambda: datetime.now().isoformat(),
+        default_factory=lambda: utc_now().isoformat(),
         description="Event timestamp",
     )  # consistent with V1
     source: SourceType = Field(..., description="The source of this event")
@@ -113,8 +113,9 @@ class LLMConvertibleEvent(Event, ABC):
         immutable once created and appended, so merges build new content
         lists rather than mutating the events' own messages.
         """
-        from openhands.sdk.event.llm_convertible import ActionEvent
+        from openhands.sdk.event.llm_convertible import ActionEvent, AgentErrorEvent
 
+        events = _defer_batch_input(events)
         messages = []
         i = 0
 
@@ -125,16 +126,33 @@ class LLMConvertibleEvent(Event, ABC):
                 # Collect all ActionEvents from same LLM response
                 # This happens when function calling happens
                 batch_events: list[ActionEvent] = [event]
-                response_id = event.llm_response_id
+                batch_errors: list[AgentErrorEvent] = []
+                response_id = event.llm_batch_id
 
-                # Look ahead for related events
+                # Look ahead for related events. A call that failed validation is
+                # persisted as ActionEvent(action=None) immediately followed by its
+                # AgentErrorEvent, between sibling actions of the same response.
                 j = i + 1
-                while j < len(events) and isinstance(events[j], ActionEvent):
+                while j < len(events):
                     event = events[j]
-                    assert isinstance(event, ActionEvent)  # for type checker
-                    if event.llm_response_id != response_id:
+                    previous = batch_events[-1]
+                    if isinstance(event, ActionEvent):
+                        if event.llm_batch_id != response_id:
+                            break
+                        batch_events.append(event)
+                    elif (
+                        isinstance(event, AgentErrorEvent)
+                        and events[j - 1] is previous
+                        and previous.action is None
+                        and (
+                            event.action_id == previous.id
+                            if event.action_id is not None
+                            else event.tool_call_id == previous.tool_call_id
+                        )
+                    ):
+                        batch_errors.append(event)
+                    else:
                         break
-                    batch_events.append(event)
                     j += 1
 
                 # Create combined message for the response
@@ -145,6 +163,7 @@ class LLMConvertibleEvent(Event, ABC):
                     )
                 else:
                     messages.append(msg)
+                messages.extend(error.to_llm_message() for error in batch_errors)
                 i = j
             else:
                 # Regular event - direct conversion
@@ -158,6 +177,53 @@ class LLMConvertibleEvent(Event, ABC):
                 i += 1
 
         return messages
+
+
+def _defer_batch_input(
+    events: list["LLMConvertibleEvent"],
+) -> list["LLMConvertibleEvent"]:
+    """Move user input logged inside a tool batch to after the batch's results.
+
+    A callback can send a message between the actions of one response or
+    between their results. Providers require the assistant turn to be followed
+    directly by all its tool results. The log keeps its order; this is only the
+    message projection. An incomplete batch is left as logged.
+    """
+    from openhands.sdk.event.llm_convertible import (
+        ActionEvent,
+        MessageEvent,
+        ObservationBaseEvent,
+    )
+
+    ordered = events
+    pending: set[str] = set()
+    batch: str | None = None
+    first_user: int | None = None
+    for index, event in enumerate(events):
+        if isinstance(event, ActionEvent):
+            if event.llm_response_id != batch:
+                batch = event.llm_response_id
+                pending.clear()
+                first_user = None
+            pending.add(event.tool_call_id)
+        elif pending and isinstance(event, MessageEvent) and event.source == "user":
+            if first_user is None:
+                first_user = index
+        elif isinstance(event, ObservationBaseEvent) and event.tool_call_id in pending:
+            pending.remove(event.tool_call_id)
+            if not pending and first_user is not None:
+                if ordered is events:
+                    ordered = list(events)
+                span = events[first_user : index + 1]
+                ordered[first_user : index + 1] = [
+                    e for e in span if not isinstance(e, MessageEvent)
+                ] + [e for e in span if isinstance(e, MessageEvent)]
+                first_user = None
+        else:
+            batch = None
+            pending.clear()
+            first_user = None
+    return ordered
 
 
 def _is_plain_user_message(message: Message) -> bool:
@@ -194,6 +260,7 @@ def _combine_action_events(events: list["ActionEvent"]) -> Message:
         content=events[0].thought,  # Shared thought content only in the first event
         tool_calls=[event.tool_call for event in events],
         reasoning_content=events[0].reasoning_content,  # Shared reasoning content
+        chat_replay=events[0].chat_replay,
         thinking_blocks=events[0].thinking_blocks,  # Shared thinking blocks
         # Shared responses reasoning item
         responses_reasoning_item=events[0].responses_reasoning_item,

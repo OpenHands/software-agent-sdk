@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import subprocess
 import time
@@ -20,12 +21,17 @@ from openhands.agent_server.config import V1_SESSION_API_KEY_ENV, Config
 from openhands.agent_server.conversation_registry import ConversationRegistry
 from openhands.agent_server.docker_runtime.provisioning import RuntimeProvisioningStore
 from openhands.agent_server.docker_runtime.storage import DockerRuntimeStorage
+from openhands.agent_server.experimental_features import (
+    RUNTIME_EXPERIMENTAL_FEATURES_ENV,
+)
 from openhands.agent_server.launch import container_browser_enabled
+from openhands.agent_server.local_storage import remove_conversation_worktree
 from openhands.agent_server.models import (
+    ConversationRuntimeError,
     ConversationRuntimeInfo,
     ConversationRuntimeStatus,
 )
-from openhands.agent_server.persistence.store import _get_persistence_dir
+from openhands.agent_server.persistence import ServerStores
 from openhands.agent_server.storage import Reclaimer
 from openhands.sdk.conversation.request import ConversationContainerOptions
 from openhands.sdk.logger import get_logger
@@ -74,7 +80,7 @@ _OBSERVABILITY_ENV_VARS: Final[tuple[str, ...]] = (
 )
 
 
-class RuntimeArchivedError(RuntimeError):
+class RuntimeExpiredError(RuntimeError):
     """Retention deleted the runtime; the conversation is read-only."""
 
 
@@ -122,11 +128,10 @@ class ContainerLease:
 
 
 class DockerConversationRegistry(ConversationRegistry):
-    def __init__(self, config: Config) -> None:
-        super().__init__(config)
+    def __init__(self, config: Config, stores: ServerStores) -> None:
+        super().__init__(config, stores)
         paths = (
-            f"{config.conversations_path.resolve()}\0"
-            f"{_get_persistence_dir(config).resolve()}"
+            f"{config.conversations_path.resolve()}\0{stores.workspace_dir.resolve()}"
         )
         self.owner = hashlib.sha256(paths.encode()).hexdigest()[:24]
         self.provisioning = RuntimeProvisioningStore(config)
@@ -166,17 +171,30 @@ class DockerConversationRegistry(ConversationRegistry):
         identity = self.provisioning.load_optional(conversation_id)
         return identity.cipher if identity is not None else self.provisioning.cipher
 
-    def archived_marker(self, conversation_id: UUID) -> Path:
-        # Beside the manifest, not in it: the manifest must stay loadable by
-        # older builds, and it holds the key to the conversation's history.
+    def expired_marker(self, conversation_id: UUID) -> Path:
+        # Keep the legacy filename so older builds also refuse to revive
+        # an expired runtime with an empty workspace.
         return self.provisioning.control_root / f"{conversation_id.hex}.archived.json"
 
-    def is_archived(self, conversation_id: UUID) -> bool:
-        return self.archived_marker(conversation_id).exists()
+    def is_expired(self, conversation_id: UUID) -> bool:
+        return self.expired_marker(conversation_id).exists()
 
     def runtime_info(self, conversation_id: UUID) -> ConversationRuntimeInfo:
         identity = self.provisioning.load_optional(conversation_id)
-        if identity is None or self.is_archived(conversation_id):
+        if self.is_expired(conversation_id):
+            return ConversationRuntimeInfo(
+                runtime_status=ConversationRuntimeStatus.MISSING,
+                can_resume=False,
+                runtime_error=ConversationRuntimeError(
+                    code="runtime_expired",
+                    message=(
+                        "Runtime retention expired; this runtime cannot be resumed. "
+                        "Unarchiving does not restore deleted workspace files; "
+                        "conversation history remains readable."
+                    ),
+                ),
+            )
+        if identity is None:
             return ConversationRuntimeInfo(
                 runtime_status=ConversationRuntimeStatus.MISSING,
                 can_resume=False,
@@ -364,8 +382,8 @@ class DockerConversationRegistry(ConversationRegistry):
             async with self._lock:
                 if conversation_id in self._deleting:
                     raise RuntimeError("Conversation is being deleted")
-                if self.is_archived(conversation_id):
-                    raise RuntimeArchivedError("Conversation runtime was archived")
+                if self.is_expired(conversation_id):
+                    raise RuntimeExpiredError("Conversation runtime expired")
                 stop_event = self._stopping.get(conversation_id)
                 if stop_event is None:
                     container = self._containers.get(conversation_id)
@@ -520,6 +538,15 @@ class DockerConversationRegistry(ConversationRegistry):
                 self._stopping.pop(conversation_id, None)
                 stop_event.set()
 
+    def cleanup_worktree(self, conversation_id: UUID) -> None:
+        """Unregister the conversation's worktrees (and its children's) from
+        their host repositories. Branches stay, as for a local conversation."""
+        worktrees_dir = self.provisioning.runtime_dir(conversation_id) / "worktrees"
+        if worktrees_dir.is_symlink() or not worktrees_dir.is_dir():
+            return
+        for conversation_dir in worktrees_dir.iterdir():
+            remove_conversation_worktree(conversation_dir)
+
     async def shutdown(self) -> None:
         if self._eviction_task is not None:
             self._eviction_task.cancel()
@@ -604,14 +631,35 @@ class DockerConversationRegistry(ConversationRegistry):
             )
             await service.refresh_persisted_conversation(conversation_id)
 
+    def _experimental_features(self) -> dict[str, bool]:
+        """The user's experimental-feature switches, for a new container."""
+        try:
+            settings = self.stores.settings.load()
+        except (PermissionError, OSError):
+            logger.warning(
+                "Cannot read settings; the runtime starts with features off",
+                exc_info=True,
+            )
+            return {}
+        return dict(settings.experimental_features) if settings else {}
+
     def _build_container(self, conversation_id: UUID) -> ConversationContainer:
         identity = self.provisioning.load(conversation_id)
         options = identity.container or ConversationContainerOptions()
         runtime_dir = self.provisioning.runtime_dir(conversation_id)
         persistence_dir = self.provisioning.direct_child(runtime_dir, "persistence")
+        # Git records absolute links in both directions, so the repository and
+        # conversation worktrees need identical host/container paths. Keep the
+        # /workspace alias for compatibility with non-worktree conversations.
+        worktrees_dir = self.provisioning.direct_child(runtime_dir, "worktrees")
         conversation_dir = self.conversation_dir(conversation_id)
         workspace_dir = self.workspace_dir(conversation_id)
-        for directory in (persistence_dir, conversation_dir, workspace_dir):
+        for directory in (
+            persistence_dir,
+            worktrees_dir,
+            conversation_dir,
+            workspace_dir,
+        ):
             directory.mkdir(parents=True, mode=0o700, exist_ok=True)
 
         env = sanitized_env()
@@ -621,6 +669,7 @@ class DockerConversationRegistry(ConversationRegistry):
                 "OH_CONVERSATIONS_PATH": _CONVERSATIONS_DIR,
                 "OH_PERSISTENCE_DIR": _PERSISTENCE_DIR,
                 "OH_CONVERSATION_RUNTIME": "local",
+                "OH_CONVERSATION_WORKTREE_ROOT": str(worktrees_dir),
                 "OH_ENABLE_BROWSER": (
                     "1"
                     if container_browser_enabled(self.config) and options.browser
@@ -632,6 +681,9 @@ class DockerConversationRegistry(ConversationRegistry):
                     identity.launched_agent_profile.model_dump_json()
                     if identity.launched_agent_profile
                     else ""
+                ),
+                RUNTIME_EXPERIMENTAL_FEATURES_ENV: json.dumps(
+                    self._experimental_features()
                 ),
             }
         )
@@ -653,10 +705,12 @@ class DockerConversationRegistry(ConversationRegistry):
             "OH_CONVERSATIONS_PATH",
             "OH_PERSISTENCE_DIR",
             "OH_CONVERSATION_RUNTIME",
+            "OH_CONVERSATION_WORKTREE_ROOT",
             "OH_ENABLE_BROWSER",
             "OH_SECRET_KEY",
             V1_SESSION_API_KEY_ENV,
             "OH_RUNTIME_LAUNCHED_PROFILE",
+            RUNTIME_EXPERIMENTAL_FEATURES_ENV,
             "DEBUG",
         ]
         forwarded_env_names.extend(
@@ -665,11 +719,21 @@ class DockerConversationRegistry(ConversationRegistry):
         for name in forwarded_env_names:
             if name in env:
                 flags.extend(("-e", name))
-        for host, target in (
+        mounts = [
             (conversation_dir, f"{_CONVERSATIONS_DIR}/{conversation_id.hex}"),
             (persistence_dir, _PERSISTENCE_DIR),
             (workspace_dir, _WORKSPACE_DIR),
+            (worktrees_dir, str(worktrees_dir)),
+        ]
+        repo_mount = identity.worktree_repository_path
+        if repo_mount is not None and str(repo_mount) != _WORKSPACE_DIR:
+            mounts.append((repo_mount, str(repo_mount)))
+        git_common_dir_mount = identity.worktree_git_common_dir_path
+        if git_common_dir_mount is not None and (
+            repo_mount is None or not git_common_dir_mount.is_relative_to(repo_mount)
         ):
+            mounts.append((git_common_dir_mount, str(git_common_dir_mount)))
+        for host, target in mounts:
             flags.extend(("-v", f"{host}:{target}"))
         memory = options.memory or self.config.conversation_container_memory
         if memory:

@@ -4,15 +4,24 @@ Tests the complete authentication flow through the FastAPI application.
 """
 
 import json
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from openhands.agent_server.api import _find_http_exception, create_app
+from openhands.agent_server.bash_service import BashEventService
 from openhands.agent_server.config import Config
-from openhands.agent_server.dependencies import get_conversation_service
+from openhands.agent_server.dependencies import (
+    get_conversation_service,
+    get_server_bash_event_service,
+)
+from openhands.agent_server.errors import status_for
 from openhands.agent_server.openai.router import _parse_observability_overrides
+from openhands.sdk.errors import DomainError
+from openhands.sdk.utils.internal_credential import internal_credential_headers
 
 
 @pytest.fixture
@@ -89,6 +98,13 @@ def test_api_auth_invalid_key(client_with_auth):
     assert response.status_code == 401
 
 
+def test_api_auth_accepts_internal_credential(client_with_auth):
+    response = client_with_auth.get(
+        "/api/conversations", headers=internal_credential_headers()
+    )
+    assert response.status_code != 401
+
+
 def test_api_auth_valid_key(client_with_auth):
     """Integration test: valid X-Session-API-Key should allow access."""
     response = client_with_auth.get(
@@ -122,15 +138,7 @@ def test_api_server_details_no_auth_required(client_with_auth):
     assert response.status_code != 401
 
 
-def test_openai_routes_accept_bearer_session_key(client_with_auth, monkeypatch):
-    class EmptyProfileStore:
-        def list_summaries(self) -> list[dict[str, object]]:
-            return []
-
-    monkeypatch.setattr(
-        "openhands.agent_server.openai.service.get_llm_profile_store", EmptyProfileStore
-    )
-
+def test_openai_routes_accept_bearer_session_key(client_with_auth):
     response = client_with_auth.get("/v1/models")
     assert response.status_code == 401
 
@@ -163,14 +171,14 @@ def test_openai_observability_headers_parse_to_conversation_overrides():
 
 
 def test_openai_observability_headers_reject_invalid_span_name():
-    with pytest.raises(HTTPException) as exc_info:
+    with pytest.raises(DomainError) as exc_info:
         _parse_observability_overrides(
             span_name="bad span name",
             tags=None,
             metadata=None,
         )
 
-    assert exc_info.value.status_code == 422
+    assert status_for(exc_info.value) == 422
     json.dumps(exc_info.value.detail)
 
 
@@ -292,6 +300,10 @@ def test_api_websocket_authentication():
     """Test that WebSocket connections also respect authentication."""
     config = Config(session_api_keys=["test-key"])
     app = create_app(config)
+    bash_service = MagicMock(spec=BashEventService)
+    bash_service.subscribe_to_events = AsyncMock(return_value=uuid4())
+    bash_service.unsubscribe_from_events = AsyncMock(return_value=True)
+    app.dependency_overrides[get_server_bash_event_service] = lambda: bash_service
     client = TestClient(app)
 
     # Without authentication -> should fail
@@ -339,6 +351,10 @@ def test_api_websocket_no_auth_required():
     """Test that WebSocket connections work when auth is disabled."""
     config = Config(session_api_keys=[])
     app = create_app(config)
+    bash_service = MagicMock(spec=BashEventService)
+    bash_service.subscribe_to_events = AsyncMock(return_value=uuid4())
+    bash_service.unsubscribe_from_events = AsyncMock(return_value=True)
+    app.dependency_overrides[get_server_bash_event_service] = lambda: bash_service
     client = TestClient(app)
 
     with client.websocket_connect("/sockets/bash-events"):

@@ -5,7 +5,7 @@
  * agent server. It mirrors the Python SDK's RemoteConversation class.
  */
 
-import { HttpClient } from '../client/http-client';
+import { HttpClient, type CallOptions } from '../client/http-client';
 import { WebSocketCallbackClient, ErrorCallbackType } from '../events/websocket-client';
 import { RemoteState } from './remote-state';
 import { RemoteWorkspace } from '../workspace/remote-workspace';
@@ -18,6 +18,8 @@ import {
   AgentBase,
   SecretValue,
   LLM,
+  ModelRouterSelection,
+  ModelRouterStatus,
 } from '../types/base';
 import {
   ConversationInfo,
@@ -121,6 +123,9 @@ export class RemoteConversation implements IConversation {
     this.client = new HttpClient({
       baseUrl: workspace.host,
       apiKey: workspace.apiKey,
+      apiKeyProvider: workspace.apiKeyProvider,
+      authScheme: workspace.authScheme,
+      fetch: workspace.fetch,
       timeout: 60000,
     });
   }
@@ -156,12 +161,14 @@ export class RemoteConversation implements IConversation {
       stuckDetection?: boolean;
       hookConfig?: HookConfig;
       userId?: string;
-    } = {}
+    } = {},
+    callOptions?: CallOptions
   ): Promise<void> {
     if (this._conversationId) {
       // Existing conversation - verify it exists and use its actual workspace.
       const { data } = await this.client.get<ConversationInfo>(
-        `/api/conversations/${this._conversationId}`
+        `/api/conversations/${this._conversationId}`,
+        callOptions
       );
       this.bindConversationWorkspace(data);
       return;
@@ -192,7 +199,11 @@ export class RemoteConversation implements IConversation {
       user_id: userId ?? null,
     };
 
-    const response = await this.client.post<ConversationInfo>('/api/conversations', request);
+    const response = await this.client.post<ConversationInfo>(
+      '/api/conversations',
+      request,
+      callOptions
+    );
     const conversationInfo = response.data;
     this._conversationId = conversationInfo.id;
     this.bindConversationWorkspace(conversationInfo);
@@ -213,6 +224,9 @@ export class RemoteConversation implements IConversation {
       host: this.workspace.host,
       workingDir: this.getConversationWorkingDir(conversationInfo),
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
+      fetch: this.workspace.fetch,
       conversationId: conversationInfo.id,
     });
   }
@@ -226,18 +240,25 @@ export class RemoteConversation implements IConversation {
    * @param projectDir - Optional project directory path. Defaults to the workspace working dir.
    * @returns The hook configuration, or null if no hooks were loaded.
    */
-  async loadHooks(projectDir?: string): Promise<HookConfig | null> {
-    return (await this.loadHooksWithErrors(projectDir)).hook_config ?? null;
+  async loadHooks(projectDir?: string, callOptions?: CallOptions): Promise<HookConfig | null> {
+    return (await this.loadHooksWithErrors(projectDir, callOptions)).hook_config ?? null;
   }
 
   /**
    * Load the available project and user hooks together with any source errors.
    * Older agent servers may omit the errors field.
    */
-  async loadHooksWithErrors(projectDir?: string): Promise<HooksResponse> {
-    const response = await this.client.post<HooksResponse>('/api/hooks', {
-      project_dir: projectDir ?? this.workspace.workingDir,
-    });
+  async loadHooksWithErrors(
+    projectDir?: string,
+    callOptions?: CallOptions
+  ): Promise<HooksResponse> {
+    const response = await this.client.post<HooksResponse>(
+      '/api/hooks',
+      {
+        project_dir: projectDir ?? this.workspace.workingDir,
+      },
+      callOptions
+    );
     return response.data;
   }
 
@@ -248,13 +269,19 @@ export class RemoteConversation implements IConversation {
    *
    * @returns The hook configuration, or null if no hooks are configured.
    */
-  async getHookConfig(): Promise<HookConfig | null> {
-    const response = await this.client.get<ConversationInfo>(`/api/conversations/${this.id}`);
+  async getHookConfig(callOptions?: CallOptions): Promise<HookConfig | null> {
+    const response = await this.client.get<ConversationInfo>(
+      `/api/conversations/${this.id}`,
+      callOptions
+    );
     return response.data.hook_config ?? null;
   }
 
-  async conversationStats(): Promise<ConversationStats> {
-    const response = await this.client.get<ConversationInfo>(`/api/conversations/${this.id}`);
+  async conversationStats(callOptions?: CallOptions): Promise<ConversationStats> {
+    const response = await this.client.get<ConversationInfo>(
+      `/api/conversations/${this.id}`,
+      callOptions
+    );
     const stats = response.data.stats ?? response.data.conversation_stats;
     if (!stats) {
       throw new Error('No conversation stats available');
@@ -262,7 +289,7 @@ export class RemoteConversation implements IConversation {
     return stats;
   }
 
-  async sendMessage(message: string | Message): Promise<void> {
+  async sendMessage(message: string | Message, callOptions?: CallOptions): Promise<void> {
     let messageContent: SendMessageRequest;
 
     if (typeof message === 'string') {
@@ -279,40 +306,56 @@ export class RemoteConversation implements IConversation {
       };
     }
 
-    await this.client.post(`/api/conversations/${this.id}/events`, messageContent);
+    await this.client.post(`/api/conversations/${this.id}/events`, messageContent, callOptions);
   }
 
-  async run(): Promise<void> {
-    await this.client.post(`/api/conversations/${this.id}/run`);
+  async run(callOptions?: CallOptions): Promise<void> {
+    await this.client.post(`/api/conversations/${this.id}/run`, undefined, callOptions);
   }
 
-  async pause(): Promise<void> {
-    await this.client.post(`/api/conversations/${this.id}/pause`);
+  async pause(callOptions?: CallOptions): Promise<void> {
+    await this.client.post(`/api/conversations/${this.id}/pause`, undefined, callOptions);
   }
 
-  async setConfirmationPolicy(policy: ConfirmationPolicyBase): Promise<void> {
-    await this.client.post(`/api/conversations/${this.id}/confirmation_policy`, { policy });
+  async setConfirmationPolicy(
+    policy: ConfirmationPolicyBase,
+    callOptions?: CallOptions
+  ): Promise<void> {
+    await this.client.post(
+      `/api/conversations/${this.id}/confirmation_policy`,
+      { policy },
+      callOptions
+    );
   }
 
-  async sendConfirmationResponse(accept: boolean, reason?: string): Promise<void> {
+  async sendConfirmationResponse(
+    accept: boolean,
+    reason?: string,
+    callOptions?: CallOptions
+  ): Promise<void> {
     const request: ConfirmationResponseRequest = { accept, reason };
-    await this.client.post(`/api/conversations/${this.id}/events/respond_to_confirmation`, request);
+    await this.client.post(
+      `/api/conversations/${this.id}/events/respond_to_confirmation`,
+      request,
+      callOptions
+    );
   }
 
-  async setTitle(title: string): Promise<void> {
+  async setTitle(title: string, callOptions?: CallOptions): Promise<void> {
     const request: UpdateConversationRequest = { title };
-    await this.client.patch(`/api/conversations/${this.id}`, request);
+    await this.client.patch(`/api/conversations/${this.id}`, request, callOptions);
   }
 
   /**
    * Ask the agent a simple question without affecting conversation state.
    * This is useful for getting quick answers or clarifications.
    */
-  async askAgent(question: string): Promise<string> {
+  async askAgent(question: string, callOptions?: CallOptions): Promise<string> {
     const request: AskAgentRequest = { question };
     const response = await this.client.post<AskAgentResponse>(
       `/api/conversations/${this.id}/ask_agent`,
-      request
+      request,
+      callOptions
     );
     return response.data.response;
   }
@@ -320,9 +363,10 @@ export class RemoteConversation implements IConversation {
   /**
    * Get the agent's final response text for this conversation.
    */
-  async getAgentFinalResponse(): Promise<string> {
+  async getAgentFinalResponse(callOptions?: CallOptions): Promise<string> {
     const response = await this.client.get<AgentResponseResult>(
-      `/api/conversations/${this.id}/agent_final_response`
+      `/api/conversations/${this.id}/agent_final_response`,
+      callOptions
     );
     return response.data.response;
   }
@@ -330,10 +374,14 @@ export class RemoteConversation implements IConversation {
   /**
    * Switch the conversation to a named LLM profile.
    */
-  async switchProfile(profileName: string): Promise<void> {
-    await this.client.post(`/api/conversations/${this.id}/switch_profile`, {
-      profile_name: profileName,
-    });
+  async switchProfile(profileName: string, callOptions?: CallOptions): Promise<void> {
+    await this.client.post(
+      `/api/conversations/${this.id}/switch_profile`,
+      {
+        profile_name: profileName,
+      },
+      callOptions
+    );
   }
 
   /**
@@ -341,8 +389,86 @@ export class RemoteConversation implements IConversation {
    * that own the LLM directly and don't push profiles to the agent-server's
    * filesystem.
    */
-  async switchLlm(llm: LLM): Promise<void> {
-    await this.client.post(`/api/conversations/${this.id}/switch_llm`, { llm });
+  async switchLlm(llm: LLM, callOptions?: CallOptions): Promise<void> {
+    await this.client.post(`/api/conversations/${this.id}/switch_llm`, { llm }, callOptions);
+  }
+
+  /**
+   * Return model-router state for this conversation.
+   */
+  async getModelRouter(callOptions?: CallOptions): Promise<ModelRouterStatus> {
+    const response = await this.client.get<ModelRouterStatus>(
+      `/api/conversations/${this.id}/model_router`,
+      callOptions
+    );
+    return response.data;
+  }
+
+  /**
+   * Add a saved LLM profile as a route to this conversation's model router.
+   */
+  async addModelRouterRoute(
+    profileName: string,
+    routeName?: string,
+    baseRouteName = 'default',
+    callOptions?: CallOptions
+  ): Promise<ModelRouterStatus> {
+    const response = await this.client.post<ModelRouterStatus>(
+      `/api/conversations/${this.id}/model_router/routes`,
+      { profile_name: profileName, route_name: routeName, base_route_name: baseRouteName },
+      callOptions
+    );
+    return response.data;
+  }
+
+  /**
+   * Update route selection for this RouterLLM-backed conversation.
+   */
+  async updateModelRouter(
+    selection: ModelRouterSelection,
+    callOptions?: CallOptions
+  ): Promise<ModelRouterStatus> {
+    const response = await this.client.patch<ModelRouterStatus>(
+      `/api/conversations/${this.id}/model_router`,
+      { selection },
+      callOptions
+    );
+    return response.data;
+  }
+
+  /**
+   * Switch a RouterLLM-backed conversation to a manual route.
+   */
+  async switchModelRouter(
+    routeName: string,
+    callOptions?: CallOptions
+  ): Promise<ModelRouterStatus> {
+    return this.updateModelRouter(
+      {
+        mode: 'manual',
+        manual_route_name: routeName,
+      },
+      callOptions
+    );
+  }
+
+  /**
+   * Return a RouterLLM-backed conversation to automatic routing.
+   */
+  async resumeAutoModelRouting(callOptions?: CallOptions): Promise<ModelRouterStatus> {
+    return this.updateModelRouter({ mode: 'auto' }, callOptions);
+  }
+
+  /**
+   * Switch this conversation's reasoning effort. Pass null to clear a native
+   * override; ACP requires a non-empty effort value.
+   */
+  async switchReasoningEffort(effort: string | null, callOptions?: CallOptions): Promise<void> {
+    await this.client.post(
+      `/api/conversations/${this.id}/switch_reasoning_effort`,
+      { effort },
+      callOptions
+    );
   }
 
   /**
@@ -352,8 +478,24 @@ export class RemoteConversation implements IConversation {
    * there is no session yet, so the server answers 200 and stores the model for
    * the first session. Non-ACP conversations get 400.
    */
-  async switchAcpModel(model: string): Promise<void> {
-    await this.client.post(`/api/conversations/${this.id}/switch_acp_model`, { model });
+  async switchAcpModel(model: string, callOptions?: CallOptions): Promise<void> {
+    await this.client.post(
+      `/api/conversations/${this.id}/switch_acp_model`,
+      { model },
+      callOptions
+    );
+  }
+
+  /**
+   * Switch this ACP conversation's effort through the legacy endpoint.
+   * @deprecated Use {@link switchReasoningEffort} on Agent Server v1.69.0 or newer.
+   */
+  async switchAcpEffort(effort: string, callOptions?: CallOptions): Promise<void> {
+    await this.client.post(
+      `/api/conversations/${this.id}/switch_acp_effort`,
+      { effort },
+      callOptions
+    );
   }
 
   /**
@@ -363,12 +505,16 @@ export class RemoteConversation implements IConversation {
    * event stream — it does not fork. Throws on 409 if a run or goal loop is
    * already active, and on 400 for an invalid objective (e.g. empty).
    */
-  async startGoal(objective: string, maxIterations?: number): Promise<void> {
+  async startGoal(
+    objective: string,
+    maxIterations?: number,
+    callOptions?: CallOptions
+  ): Promise<void> {
     const request: StartGoalRequest = { objective };
     if (maxIterations !== undefined) {
       request.max_iterations = maxIterations;
     }
-    await this.client.post(`/api/conversations/${this.id}/goal`, request);
+    await this.client.post(`/api/conversations/${this.id}/goal`, request, callOptions);
   }
 
   /**
@@ -377,8 +523,8 @@ export class RemoteConversation implements IConversation {
    * status so {@link resumeGoal} can continue it. Succeeds even when no loop is
    * currently running.
    */
-  async stopGoal(): Promise<void> {
-    await this.client.post(`/api/conversations/${this.id}/goal/stop`, {});
+  async stopGoal(callOptions?: CallOptions): Promise<void> {
+    await this.client.post(`/api/conversations/${this.id}/goal/stop`, {}, callOptions);
   }
 
   /**
@@ -386,8 +532,8 @@ export class RemoteConversation implements IConversation {
    * from the iteration it had reached. Throws on 409 if a run or goal loop is
    * already active, and on 400 when there is no resumable goal.
    */
-  async resumeGoal(): Promise<void> {
-    await this.client.post(`/api/conversations/${this.id}/goal/resume`, {});
+  async resumeGoal(callOptions?: CallOptions): Promise<void> {
+    await this.client.post(`/api/conversations/${this.id}/goal/resume`, {}, callOptions);
   }
 
   /**
@@ -395,7 +541,8 @@ export class RemoteConversation implements IConversation {
    */
   async fork(
     request: ForkConversationRequest = {},
-    options: { includeSkills?: boolean } = {}
+    options: { includeSkills?: boolean } = {},
+    callOptions?: CallOptions
   ): Promise<RemoteConversation> {
     const response = await this.client.post<ConversationInfo>(
       `/api/conversations/${this.id}/fork`,
@@ -405,6 +552,7 @@ export class RemoteConversation implements IConversation {
           options.includeSkills === undefined
             ? undefined
             : { include_skills: options.includeSkills },
+        ...callOptions,
       }
     );
 
@@ -412,6 +560,9 @@ export class RemoteConversation implements IConversation {
       host: this.workspace.host,
       workingDir: this.getConversationWorkingDir(response.data),
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
+      fetch: this.workspace.fetch,
       conversationId: response.data.id,
     });
 
@@ -433,18 +584,19 @@ export class RemoteConversation implements IConversation {
    * reflects the new HEAD — `leaf_event_id` is not broadcast over the
    * WebSocket. Throws on 404 if the server rejects the event id.
    */
-  async navigateTo(eventId: string | null): Promise<void> {
+  async navigateTo(eventId: string | null, callOptions?: CallOptions): Promise<void> {
     const request: NavigateConversationRequest = { event_id: eventId };
-    await this.client.post(`/api/conversations/${this.id}/navigate`, request);
-    await this.state.refresh();
+    await this.client.post(`/api/conversations/${this.id}/navigate`, request, callOptions);
+    await this.state.refresh(callOptions);
   }
 
   /**
    * Download the persisted conversation trajectory as a ZIP blob.
    */
-  async downloadTrajectory(): Promise<Blob> {
+  async downloadTrajectory(callOptions?: CallOptions): Promise<Blob> {
     const response = await this.client.get<Blob>(`/api/file/download-trajectory/${this.id}`, {
       responseType: 'blob',
+      ...callOptions,
     });
     return response.data;
   }
@@ -453,20 +605,30 @@ export class RemoteConversation implements IConversation {
    * Force condensation of the conversation history.
    * This can help reduce memory usage for long conversations.
    */
-  async condense(): Promise<void> {
-    await this.client.post<Success>(`/api/conversations/${this.id}/condense`);
+  async condense(callOptions?: CallOptions): Promise<void> {
+    await this.client.post<Success>(
+      `/api/conversations/${this.id}/condense`,
+      undefined,
+      callOptions
+    );
   }
 
   /**
    * Set the security analyzer for the conversation.
    * The security analyzer evaluates action risks.
    */
-  async setSecurityAnalyzer(securityAnalyzer: unknown | null): Promise<void> {
+  async setSecurityAnalyzer(
+    securityAnalyzer: unknown | null,
+    callOptions?: CallOptions
+  ): Promise<void> {
     const request: SetSecurityAnalyzerRequest = { security_analyzer: securityAnalyzer };
-    await this.client.post(`/api/conversations/${this.id}/security_analyzer`, request);
+    await this.client.post(`/api/conversations/${this.id}/security_analyzer`, request, callOptions);
   }
 
-  async updateSecrets(secrets: Record<string, SecretValue>): Promise<void> {
+  async updateSecrets(
+    secrets: Record<string, SecretValue>,
+    callOptions?: CallOptions
+  ): Promise<void> {
     // Convert SecretValue functions to StaticSecret objects
     const secretObjects: Record<string, { kind: 'StaticSecret'; value: string }> = {};
     for (const [key, value] of Object.entries(secrets)) {
@@ -477,7 +639,7 @@ export class RemoteConversation implements IConversation {
     }
 
     const request: UpdateSecretsRequest = { secrets: secretObjects };
-    await this.client.post(`/api/conversations/${this.id}/secrets`, request);
+    await this.client.post(`/api/conversations/${this.id}/secrets`, request, callOptions);
   }
 
   async startWebSocketClient(): Promise<void> {
@@ -515,6 +677,8 @@ export class RemoteConversation implements IConversation {
       conversationId: this.id,
       callback: combinedCallback,
       apiKey: this.workspace.apiKey,
+      apiKeyProvider: this.workspace.apiKeyProvider,
+      authScheme: this.workspace.authScheme,
       onError: this.onError,
     });
 

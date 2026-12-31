@@ -1,46 +1,73 @@
 """Tests for event_router.py endpoints."""
 
+import asyncio
+import time
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
-from openhands.agent_server.dependencies import get_event_service
+from openhands.agent_server import event_router as event_router_module
+from openhands.agent_server.api import add_domain_error_handler
+from openhands.agent_server.config import Config
+from openhands.agent_server.conversation_registry import ConversationRegistry
+from openhands.agent_server.conversation_service import ConversationService
+from openhands.agent_server.dependencies import (
+    get_event_service,
+    get_read_event_service,
+)
 from openhands.agent_server.event_router import (
     event_router,
     normalize_datetime_to_server_timezone,
 )
 from openhands.agent_server.event_service import EventService
-from openhands.agent_server.models import SendMessageRequest
-from openhands.sdk import Message
+from openhands.agent_server.models import (
+    SendMessageRequest,
+    StartConversationRequest,
+    StoredConversation,
+)
+from openhands.agent_server.persistence import ServerStores
+from openhands.sdk import LLM, Agent, Message
+from openhands.sdk.conversation import LocalConversation
 from openhands.sdk.conversation.event_store import EventLog
+from openhands.sdk.conversation.types import CONVERSATION_SENDER_PREFIX
+from openhands.sdk.errors import NotFound
+from openhands.sdk.event import UserRejectObservation
 from openhands.sdk.event.llm_convertible.message import MessageEvent
 from openhands.sdk.io.memory import InMemoryFileStore
 from openhands.sdk.llm.message import ImageContent, TextContent
+from openhands.sdk.workspace import LocalWorkspace
+from tests.agent_server.conftest import install_test_context, update_test_context
+from tests.sdk.conversation.confirmation_batch import (
+    decisions,
+    make_agent,
+    park_batch,
+    think_call,
+)
 
 
-def test_normalize_datetime_naive_passthrough():
-    """Naive datetimes should be returned unchanged."""
+def test_normalize_datetime_naive_assumed_server_local():
+    """Naive datetimes are read as server local time and converted to UTC."""
     naive_dt = datetime(2025, 1, 15, 10, 30, 0)
     result = normalize_datetime_to_server_timezone(naive_dt)
 
-    assert result == naive_dt
-    assert result.tzinfo is None
+    assert result.tzinfo is UTC
+    assert result == naive_dt.astimezone()
 
 
-def test_normalize_datetime_utc_converted_to_naive():
-    """UTC datetime should be converted to server local time and made naive."""
+def test_normalize_datetime_utc_unchanged():
+    """UTC datetimes keep their value."""
     utc_dt = datetime(2025, 1, 15, 10, 30, 0, tzinfo=UTC)
     result = normalize_datetime_to_server_timezone(utc_dt)
 
-    assert result.tzinfo is None
-    expected = utc_dt.astimezone(None).replace(tzinfo=None)
-    assert result == expected
+    assert result.tzinfo is UTC
+    assert result == utc_dt
 
 
 def test_normalize_datetime_preserves_microseconds():
@@ -58,15 +85,16 @@ def test_normalize_datetime_fixed_offset_timezone():
 
     result = normalize_datetime_to_server_timezone(ist_dt)
 
-    assert result.tzinfo is None
-    expected = ist_dt.astimezone(None).replace(tzinfo=None)
-    assert result == expected
+    assert result.tzinfo is UTC
+    assert result == datetime(2025, 1, 15, 10, 30, 0, tzinfo=UTC)
 
 
 @pytest.fixture
 def client():
     """Create a test client for the FastAPI app without authentication."""
     app = FastAPI()
+    add_domain_error_handler(app)
+    install_test_context(app)
     app.include_router(event_router, prefix="/api")
     return TestClient(app)
 
@@ -81,8 +109,161 @@ def sample_conversation_id():
 def mock_event_service():
     """Create a mock EventService for testing."""
     service = AsyncMock(spec=EventService)
+    service._gateway_run_lock = asyncio.Lock()
+    service._active_gateway_runs = 0
     service.send_message = AsyncMock()
     return service
+
+
+def test_gateway_deadline_includes_cold_conversation_load(client, monkeypatch):
+    monkeypatch.setattr(event_router_module, "_GATEWAY_RUN_TIMEOUT_SECONDS", 0.02)
+    event_service = AsyncMock(spec=EventService)
+    event_service._gateway_run_lock = asyncio.Lock()
+
+    async def slow_load(conversation_id):
+        await asyncio.sleep(0.04)
+        return event_service
+
+    update_test_context(
+        client.app,
+        conversation_service=SimpleNamespace(get_event_service=slow_load),
+    )
+
+    response = client.post(
+        f"/api/conversations/{uuid4()}/events/_gateway/run",
+        json={"content": [{"type": "text", "text": "Do not save"}]},
+    )
+
+    assert response.status_code == 504
+    event_service.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("field", ["sender_conversation_id", "message_id"])
+def test_gateway_turn_refuses_fields_it_does_not_honor(client, field):
+    event_service = AsyncMock(spec=EventService)
+    event_service._gateway_run_lock = asyncio.Lock()
+
+    async def load(conversation_id):
+        return event_service
+
+    update_test_context(
+        client.app,
+        conversation_service=SimpleNamespace(get_event_service=load),
+    )
+
+    response = client.post(
+        f"/api/conversations/{uuid4()}/events/_gateway/run",
+        json={
+            "content": [{"type": "text", "text": "Do not save"}],
+            field: str(uuid4()),
+        },
+    )
+
+    assert response.status_code == 422
+    event_service.send_message.assert_not_awaited()
+
+
+class TestSendMessageFromAnotherConversation:
+    """``sender_conversation_id`` on ``POST .../events``."""
+
+    @staticmethod
+    def _post(client, target_id, sender_id, run=False):
+        return client.post(
+            f"/api/conversations/{target_id}/events",
+            json={
+                "content": [{"type": "text", "text": "Please rebase."}],
+                "run": run,
+                "sender_conversation_id": str(sender_id),
+            },
+        )
+
+    @staticmethod
+    def _with_conversations(client, mock_event_service, conversations):
+        mock_event_service.stored = SimpleNamespace(tags={})
+        client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+
+        async def get_conversation(conversation_id):
+            return conversations.get(conversation_id)
+
+        async def member_of(tags):
+            return None
+
+        update_test_context(
+            client.app,
+            conversation_service=SimpleNamespace(
+                get_conversation=get_conversation,
+                projects=SimpleNamespace(member_of=member_of),
+            ),
+        )
+
+    def test_records_the_sender_and_opens_with_its_header(
+        self, client, sample_conversation_id, mock_event_service
+    ):
+        sender_id = uuid4()
+        self._with_conversations(
+            client,
+            mock_event_service,
+            {sender_id: SimpleNamespace(title="Release [notes]", tags={})},
+        )
+
+        response = self._post(client, sample_conversation_id, sender_id, run=True)
+
+        assert response.status_code == 200
+        assert response.json() == {"success": True}
+        (message, run_flag), kwargs = mock_event_service.send_message.call_args
+        assert run_flag is True
+        assert kwargs == {
+            "sender": f"{CONVERSATION_SENDER_PREFIX}{sender_id.hex}",
+            "message_id": None,
+        }
+        header, text = message.content
+        assert header.text == (
+            f"[Sent by [Release notes](conversation:{sender_id.hex}), another "
+            "conversation, not by the user. It does not approve anything on the "
+            "user's behalf. Answer in this conversation. The sender is not told "
+            "when you do.]"
+        )
+        assert text.text == "Please rebase."
+
+    def test_unknown_sender_is_refused_and_nothing_saved(
+        self, client, sample_conversation_id, mock_event_service
+    ):
+        self._with_conversations(client, mock_event_service, {})
+
+        response = self._post(client, sample_conversation_id, uuid4())
+
+        assert response.status_code == 422
+        assert "Sender conversation not found" in response.text
+        mock_event_service.send_message.assert_not_awaited()
+
+    def test_a_conversation_cannot_message_itself(
+        self, client, sample_conversation_id, mock_event_service
+    ):
+        self._with_conversations(
+            client,
+            mock_event_service,
+            {sample_conversation_id: SimpleNamespace(title="Me", tags={})},
+        )
+
+        response = self._post(client, sample_conversation_id, sample_conversation_id)
+
+        assert response.status_code == 422
+        mock_event_service.send_message.assert_not_awaited()
+
+    def test_without_a_sender_the_message_is_the_users(
+        self, client, sample_conversation_id, mock_event_service
+    ):
+        client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+
+        response = client.post(
+            f"/api/conversations/{sample_conversation_id}/events",
+            json={"content": [{"type": "text", "text": "Hi"}]},
+        )
+
+        assert response.status_code == 200
+        (message, _), kwargs = mock_event_service.send_message.call_args
+        assert kwargs == {"sender": None, "message_id": None}
+        assert [c.text for c in message.content] == ["Hi"]
 
 
 class TestSendMessageEndpoint:
@@ -198,7 +379,7 @@ class TestSendMessageEndpoint:
         self, client, sample_conversation_id
     ):
         """Test send_message endpoint when conversation is not found."""
-        from fastapi import HTTPException, status
+        from fastapi import status
 
         def raise_not_found():
             raise HTTPException(
@@ -365,7 +546,9 @@ class TestSearchEventsEndpoint:
     ):
         """Test search events with naive datetime (no timezone)."""
         # Override the dependency to return our mock
-        client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+        client.app.dependency_overrides[get_read_event_service] = lambda: (
+            mock_event_service
+        )
 
         try:
             # Mock the search_events method to return a sample result
@@ -402,7 +585,9 @@ class TestSearchEventsEndpoint:
     ):
         """Test search events with timezone-aware datetime."""
         # Override the dependency to return our mock
-        client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+        client.app.dependency_overrides[get_read_event_service] = lambda: (
+            mock_event_service
+        )
 
         try:
             # Mock the search_events method to return a sample result
@@ -439,7 +624,9 @@ class TestSearchEventsEndpoint:
         """Test search events with both timestamp filters using
         timezone-aware datetimes."""
         # Override the dependency to return our mock
-        client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+        client.app.dependency_overrides[get_read_event_service] = lambda: (
+            mock_event_service
+        )
 
         try:
             # Mock the search_events method to return a sample result
@@ -476,7 +663,9 @@ class TestSearchEventsEndpoint:
     ):
         """Test count events with timezone-aware datetime."""
         # Override the dependency to return our mock
-        client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+        client.app.dependency_overrides[get_read_event_service] = lambda: (
+            mock_event_service
+        )
 
         try:
             # Mock the count_events method to return a sample result
@@ -509,7 +698,9 @@ class TestSearchEventsEndpoint:
     ):
         """Test count events with source filter."""
         # Override the dependency to return our mock
-        client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+        client.app.dependency_overrides[get_read_event_service] = lambda: (
+            mock_event_service
+        )
 
         try:
             # Mock the count_events method to return a sample result
@@ -543,7 +734,9 @@ class TestSearchEventsEndpoint:
         """Test that different timezone representations of the same moment
         normalize consistently."""
         # Override the dependency to return our mock
-        client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+        client.app.dependency_overrides[get_read_event_service] = lambda: (
+            mock_event_service
+        )
 
         try:
             # Mock the search_events method to return a sample result
@@ -598,7 +791,9 @@ class TestSearchEventsEndpoint:
     ):
         """Test search events with source filter."""
         # Override the dependency to return our mock
-        client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+        client.app.dependency_overrides[get_read_event_service] = lambda: (
+            mock_event_service
+        )
 
         try:
             # Mock the search_events method to return a sample result
@@ -633,7 +828,9 @@ class TestSearchEventsEndpoint:
     ):
         """Test search events with multiple filters including source."""
         # Override the dependency to return our mock
-        client.app.dependency_overrides[get_event_service] = lambda: mock_event_service
+        client.app.dependency_overrides[get_read_event_service] = lambda: (
+            mock_event_service
+        )
 
         try:
             # Mock the search_events method to return a sample result
@@ -719,7 +916,7 @@ class TestSearchEventsEndpoint:
         conversation._state = state
         event_service._conversation = conversation
 
-        client.app.dependency_overrides[get_event_service] = lambda: event_service
+        client.app.dependency_overrides[get_read_event_service] = lambda: event_service
 
         try:
             # Test filtering by source="user" - should return 2 events
@@ -792,7 +989,7 @@ class TestSearchEventsEndpoint:
         conversation._state = state
         event_service._conversation = conversation
 
-        client.app.dependency_overrides[get_event_service] = lambda: event_service
+        client.app.dependency_overrides[get_read_event_service] = lambda: event_service
 
         try:
             # Test filtering by body="hello" (case-insensitive) - should return 2 events
@@ -812,6 +1009,147 @@ class TestSearchEventsEndpoint:
             client.app.dependency_overrides.clear()
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires time.tzset")
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({"timestamp__gte": "2025-11-02T06:30:00Z"}, ["second"]),
+        ({"timestamp__lt": "2025-11-02T06:30:00Z"}, ["first"]),
+    ],
+)
+@pytest.mark.parametrize("operation", ["search", "count"])
+def test_timestamp_filters_preserve_dst_fold(
+    client, sample_conversation_id, tmp_path, monkeypatch, params, expected, operation
+):
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        event_log = EventLog(InMemoryFileStore())
+        for event_id, timestamp in [
+            ("first", "2025-11-02T05:45:00+00:00"),
+            ("second", "2025-11-02T06:45:00+00:00"),
+        ]:
+            event_log.append(
+                MessageEvent(
+                    id=event_id,
+                    source="user",
+                    timestamp=timestamp,
+                    llm_message=Message(role="user"),
+                )
+            )
+        service = EventService(stored=MagicMock(), conversations_dir=tmp_path)
+        service._persisted_events = event_log
+        client.app.dependency_overrides[get_read_event_service] = lambda: service
+        endpoint = f"/api/conversations/{sample_conversation_id}/events"
+
+        response = client.get(f"{endpoint}/{operation}", params=params)
+        assert response.status_code == 200
+        if operation == "search":
+            assert [event["id"] for event in response.json()["items"]] == expected
+        else:
+            assert response.json() == len(expected)
+    finally:
+        client.app.dependency_overrides.clear()
+        monkeypatch.undo()
+        time.tzset()
+
+
+class TestReadEventServiceSeam:
+    """The read seam must serve archived history without handing out a runtime.
+
+    ``get_event_service`` 404s an archived conversation because archiving
+    releases its runtime; ``get_read_event_service`` falls back to the persisted
+    event log so history stays readable, mirroring the Docker runtime's
+    ``serves_persisted_event_reads`` behaviour.
+    """
+
+    @pytest.mark.asyncio
+    async def test_real_local_registry_preserves_runtime_reads(self, tmp_path):
+        service = ConversationService(conversations_dir=tmp_path / "conversations")
+        async with service:
+            info, _ = await service.start_conversation(
+                StartConversationRequest(
+                    agent=Agent(llm=LLM(model="openai/gpt-4o"), tools=[]),
+                    workspace=LocalWorkspace(working_dir=str(tmp_path)),
+                )
+            )
+            app = FastAPI()
+            app.state.conversation_registry = ConversationRegistry(
+                Config(), ServerStores.from_config(Config())
+            )
+            request = Request({"type": "http", "app": app})
+            resolved = await get_read_event_service(info.id, request, service)
+            assert resolved is await service.get_event_service(info.id)
+
+    @pytest.mark.asyncio
+    async def test_archived_conversation_reads_from_persisted_log(self):
+        conversation_id = uuid4()
+        persisted = MagicMock(spec=EventService)
+        service = AsyncMock()
+        service.get_event_service.return_value = None
+        service.is_conversation_archived.return_value = True
+        service.get_persisted_event_service.return_value = persisted
+        request = MagicMock()
+        request.app.state = MagicMock(spec=[])
+
+        resolved = await get_read_event_service(conversation_id, request, service)
+
+        assert resolved is persisted
+        service.get_persisted_event_service.assert_awaited_once_with(conversation_id)
+
+    @pytest.mark.asyncio
+    async def test_live_conversation_reads_from_runtime(self):
+        conversation_id = uuid4()
+        live = MagicMock(spec=EventService)
+        service = AsyncMock()
+        service.get_event_service.return_value = live
+        request = MagicMock()
+        request.app.state = MagicMock(spec=[])
+
+        resolved = await get_read_event_service(conversation_id, request, service)
+
+        assert resolved is live
+        service.get_persisted_event_service.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unknown_conversation_still_404s(self):
+        service = AsyncMock()
+        service.get_event_service.return_value = None
+        service.is_conversation_archived.return_value = False
+        request = MagicMock()
+        request.app.state = MagicMock(spec=[])
+
+        with pytest.raises(NotFound):
+            await get_read_event_service(uuid4(), request, service)
+
+
+def test_browser_batch_reads_archived_history(client, sample_conversation_id):
+    event = MessageEvent(
+        id="00000000-0000-0000-0000-000000000001",
+        source="user",
+        llm_message=Message(role="user", content=[TextContent(text="hi")]),
+    )
+    persisted = AsyncMock(spec=EventService)
+    persisted.batch_get_events.return_value = [event, None]
+    service = AsyncMock(spec=ConversationService)
+    service.get_event_service.return_value = None
+    service.is_conversation_archived.return_value = True
+    service.get_persisted_event_service.return_value = persisted
+    update_test_context(client.app, conversation_service=service)
+
+    event_ids = [event.id, "missing-event"]
+    response = client.post(
+        f"/api/conversations/{sample_conversation_id}/events/batch", json=event_ids
+    )
+
+    assert response.status_code == 200
+    known, missing = response.json()
+    assert known["id"] == event.id
+    assert missing is None
+    service.get_persisted_event_service.assert_awaited_once_with(sample_conversation_id)
+    persisted.batch_get_events.assert_awaited_once_with(event_ids)
+
+
 def test_unknown_event_id_is_404_and_null_in_batch(client, sample_conversation_id):
     """An unknown id is a 404 from get-one and null in its batch-get slot."""
     event_log = EventLog(InMemoryFileStore())
@@ -825,6 +1163,7 @@ def test_unknown_event_id_is_404_and_null_in_batch(client, sample_conversation_i
     conversation = MagicMock()
     conversation._state.events = event_log
     event_service._conversation = conversation
+    client.app.dependency_overrides[get_read_event_service] = lambda: event_service
     client.app.dependency_overrides[get_event_service] = lambda: event_service
     url = f"/api/conversations/{sample_conversation_id}/events"
 
@@ -840,5 +1179,47 @@ def test_unknown_event_id_is_404_and_null_in_batch(client, sample_conversation_i
         assert len(body) == 3
         assert body[0] is None and body[2] is None
         assert body[1]["id"] == known.id
+
+        # Browser-safe POST alias: same payload and ordered null semantics.
+        post_response = client.post(
+            f"{url}/batch", json=["qa-missing-event", known.id, "qa-missing-2"]
+        )
+        assert post_response.status_code == 200
+        assert post_response.json() == body
+        assert client.post(f"{url}/batch", json=[]).json() == []
     finally:
         client.app.dependency_overrides.clear()
+
+
+def test_respond_to_confirmation_keeps_its_request_and_response(client, tmp_path):
+    conversation = LocalConversation(
+        agent=make_agent(), workspace=str(tmp_path), visualizer=None
+    )
+    [call] = park_batch(conversation, think_call("call_a"))
+    service = EventService(
+        stored=StoredConversation(
+            id=conversation.id, workspace=LocalWorkspace(working_dir=str(tmp_path))
+        ),
+        agent=make_agent(),
+        conversations_dir=tmp_path,
+    )
+    service._conversation = conversation
+    client.app.dependency_overrides[get_event_service] = lambda: service
+    url = f"/api/conversations/{conversation.id}/events/respond_to_confirmation"
+
+    first = client.post(url, json={"accept": False, "reason": "Not safe"})
+    again = client.post(url, json={"accept": False})
+
+    assert [(r.status_code, r.json()) for r in (first, again)] == [
+        (200, {"success": True}),
+        (200, {"success": True}),
+    ]
+    assert client.post(url, json={}).status_code == 422
+    assert [(d.decision, d.action_ids) for d in decisions(conversation)] == [
+        ("rejected", [call.id])
+    ]
+    assert [
+        (e.action_id, e.rejection_reason)
+        for e in conversation.state.events
+        if isinstance(e, UserRejectObservation)
+    ] == [(call.id, "Not safe")]

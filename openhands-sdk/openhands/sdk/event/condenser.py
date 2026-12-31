@@ -28,6 +28,7 @@ class Condensation(Event):
         " forgotten events have been removed) indicating where the summary should be"
         " inserted. If not provided, the summary will not be inserted into the view.",
     )
+    llm_attempt_id: EventID | None = Field(default=None, exclude=True)
     llm_response_id: EventID = Field(
         description=(
             "Completion or Response ID of the LLM response that generated this event"

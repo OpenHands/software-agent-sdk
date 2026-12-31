@@ -1,10 +1,13 @@
 """Comprehensive tests for event serialization and deserialization."""
 
 import json
+from datetime import datetime
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
+from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -15,16 +18,25 @@ from openhands.sdk.event import (
     ObservationEvent,
     SystemPromptEvent,
 )
+from openhands.sdk.event.error_classification import FailureKind
+from openhands.sdk.io.local import LocalFileStore
 from openhands.sdk.llm import (
     Message,
     MessageToolCall,
     TextContent,
 )
 from openhands.sdk.tool import Action, Observation
+from openhands.sdk.tool.builtins import FinishTool, ThinkTool
 
 
 class EventSerializationMockEvent(Event):
     test_field: str = "test_value"
+
+
+def test_event_default_timestamp_is_timezone_aware() -> None:
+    event = EventSerializationMockEvent(source="agent")
+
+    assert datetime.fromisoformat(event.timestamp).tzinfo is not None
 
 
 class EventsSerializationMockAction(Action):
@@ -60,6 +72,45 @@ def test_system_prompt_event_serialization() -> None:
     json_data = event.model_dump_json()
     deserialized = SystemPromptEvent.model_validate_json(json_data)
     assert deserialized == event
+
+
+def _stored_system_prompt() -> dict:
+    event = SystemPromptEvent(
+        system_prompt=TextContent(text="You are a helpful assistant."),
+        tools=[*FinishTool.create(), *ThinkTool.create()],
+    )
+    return json.loads(event.model_dump_json())
+
+
+@pytest.mark.parametrize(
+    "lost_field, lost_kind",
+    [("kind", "QaGoneTool"), ("action_type", "QaGoneAction")],
+    ids=["tool-class", "action-class"],
+)
+def test_system_prompt_event_loads_without_stored_tools_it_cannot_load(
+    caplog, lost_field: str, lost_kind: str
+) -> None:
+    """A tool whose class this process does not define (its custom module
+    is gone) must not make the stored system prompt unreadable."""
+    stored = _stored_system_prompt()
+    assert [t["title"] for t in stored["tools"]] == ["finish", "think"]
+    stored["tools"][1][lost_field] = lost_kind
+
+    with caplog.at_level("WARNING"):
+        loaded = Event.model_validate_json(json.dumps(stored))
+
+    assert isinstance(loaded, SystemPromptEvent)
+    assert loaded.id == stored["id"]
+    assert loaded.system_prompt.text == "You are a helpful assistant."
+    assert [t.name for t in loaded.tools] == ["finish"]
+    assert "'think'" in caplog.text
+
+
+def test_system_prompt_event_still_rejects_invalid_tools_field() -> None:
+    stored = _stored_system_prompt()
+    stored["tools"] = "not a list"
+    with pytest.raises(ValidationError):
+        Event.model_validate_json(json.dumps(stored))
 
 
 def test_action_event_serialization() -> None:
@@ -142,8 +193,95 @@ def test_agent_error_event_serialization() -> None:
     )
 
     json_data = event.model_dump_json()
+    assert {"action_id", "cancelled"}.isdisjoint(json.loads(json_data))
     deserialized = AgentErrorEvent.model_validate_json(json_data)
     assert deserialized == event
+
+
+@pytest.mark.parametrize("recovery_reason", [None, "server_restart"])
+@pytest.mark.parametrize("action_id", [None, "native_action"])
+def test_agent_error_provenance_survives_event_log_round_trip(
+    tmp_path: Path, recovery_reason: str | None, action_id: str | None
+) -> None:
+    payload = {
+        "kind": "AgentErrorEvent",
+        "source": "agent",
+        "error": "Interrupted execution",
+        "tool_call_id": "call_001",
+        "tool_name": "test_tool",
+        "classification": {"kind": "internal", "retryable": False},
+    }
+    if recovery_reason is not None:
+        payload["recovery_reason"] = recovery_reason
+    if action_id is not None:
+        payload["action_id"] = action_id
+    event = Event.model_validate_json(json.dumps(payload))
+    assert isinstance(event, AgentErrorEvent)
+    assert event.recovery_reason == recovery_reason
+    assert event.action_id == action_id
+    assert ("action_id" in event.model_dump()) == (action_id is not None)
+
+    store = LocalFileStore(str(tmp_path))
+    log = EventLog(store)
+    log.append(event)
+    del log
+    restored = EventLog(store)[0]
+
+    assert isinstance(restored, AgentErrorEvent)
+    assert restored == event
+    assert restored.recovery_reason == recovery_reason
+    assert restored.action_id == action_id
+    assert restored.classification is not None
+    assert restored.classification.kind == FailureKind.INTERNAL
+    assert restored.classification.retryable is False
+
+
+@pytest.mark.parametrize("action_id", [None, "owned_action"])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_read_optional_tool_error_fields(
+    action_id: str | None, cancelled: bool
+) -> None:
+    payload = {
+        "kind": "AgentErrorEvent",
+        "tool_name": "tool",
+        "tool_call_id": "call",
+        "error": "failed",
+        "action_id": action_id,
+        "cancelled": cancelled,
+    }
+    event = Event.model_validate_json(json.dumps(payload))
+    assert isinstance(event, AgentErrorEvent)
+    assert event.action_id == action_id
+    assert event.cancelled is cancelled
+    dumped = event.model_dump(mode="json")
+    assert dumped.get("action_id") == action_id
+    assert ("action_id" in dumped) == (action_id is not None)
+    assert ("cancelled" in dumped) == cancelled
+
+
+@pytest.mark.parametrize(
+    "invalid_fields",
+    [
+        {"action_id": 1},
+        {"action_id": True},
+        {"action_id": b"owned_action"},
+        {"cancelled": 1},
+        {"cancelled": "true"},
+        {"cancelled": None},
+        {"unknown_field": True},
+    ],
+)
+def test_reject_invalid_optional_tool_error_fields(invalid_fields: dict) -> None:
+    with pytest.raises(ValidationError):
+        Event.model_validate(
+            {
+                "kind": "AgentErrorEvent",
+                "tool_name": "tool",
+                "tool_call_id": "call",
+                "error": "failed",
+                **invalid_fields,
+            }
+        )
 
 
 def test_condensation_serialization() -> None:

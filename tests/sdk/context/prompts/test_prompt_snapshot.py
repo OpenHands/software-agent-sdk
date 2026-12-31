@@ -39,7 +39,7 @@ REGEN: Final[bool] = os.environ.get("REGEN_PROMPT_SNAPSHOTS") == "1"
 # Strings chosen so get_model_prompt_spec resolves each family (and the gpt-5
 # variant); an unmatched string is the "other" branch (no model_specific section).
 FAMILY_MODELS: Final[dict[str, str]] = {
-    "anthropic": "claude-sonnet-4-5",
+    "anthropic": "claude-sonnet-5-5",
     "openai": "gpt-5",
     "gemini": "gemini-2.5-pro",
     "other": "custom-made-model",

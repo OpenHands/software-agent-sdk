@@ -11,7 +11,9 @@ and run the parametrized tests for each one.
 
 import logging
 import os
+import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -63,6 +65,24 @@ def test_session_initialization(terminal_type):
     )
     session.initialize()
     session.close()
+
+
+def test_tmux_waits_for_slow_shell_initialization(tmp_path):
+    (tmp_path / ".bashrc").write_text("sleep 0.4\n")
+    session = create_terminal_session(
+        work_dir=str(tmp_path),
+        no_change_timeout_seconds=1,
+        terminal_type="tmux",
+        env={"HOME": str(tmp_path)},
+    )
+    session.initialize()
+    try:
+        obs = session.execute(TerminalAction(command="sleep 2"))
+
+        assert obs.metadata.exit_code == -1
+        assert session.prev_status == TerminalCommandStatus.NO_CHANGE_TIMEOUT
+    finally:
+        session.close()
 
 
 @parametrize_terminal_types
@@ -257,7 +277,9 @@ def test_polling_starts_fast_and_backs_off_to_poll_interval(monkeypatch, termina
         )
         session.initialize()
         sleeps.clear()
-        obs = session.execute(TerminalAction(command="sleep 2.5"))
+        # Backoff reaches POLL_INTERVAL at 2s elapsed; leave several capped polls
+        # of headroom so slow terminal reads cannot finish the command first.
+        obs = session.execute(TerminalAction(command="sleep 4"))
         session.close()
 
     assert obs.metadata.exit_code == 0
@@ -687,6 +709,15 @@ def _run_bash_action(session, command: str, **kwargs):
     return obs
 
 
+def _http_server_command(port: int) -> str:
+    # HTTPServer reverse DNS can block for 35 seconds on macOS runners.
+    script = (
+        "import runpy, socket; socket.getfqdn = lambda name='': name; "
+        "runpy.run_module('http.server', run_name='__main__')"
+    )
+    return f"{shlex.quote(sys.executable)} -u -c {shlex.quote(script)} {port}"
+
+
 @parametrize_terminal_types
 def test_bash_server(terminal_type):
     """Test running a server with timeout and interrupt."""
@@ -698,9 +729,7 @@ def test_bash_server(terminal_type):
         try:
             # Use python -u for unbuffered output, potentially helping
             # capture initial output on Windows
-            obs = _run_bash_action(
-                session, "python -u -m http.server 8081", timeout=1.0
-            )
+            obs = _run_bash_action(session, _http_server_command(8081), timeout=1.0)
             assert obs.metadata.exit_code == -1
             assert "Serving HTTP on" in obs.text
 
@@ -714,9 +743,7 @@ def test_bash_server(terminal_type):
             assert obs.metadata.exit_code == 0
 
             # Run server again to verify it works
-            obs = _run_bash_action(
-                session, "python -u -m http.server 8081", timeout=1.0
-            )
+            obs = _run_bash_action(session, _http_server_command(8081), timeout=1.0)
             assert obs.metadata.exit_code == -1
             assert "Serving HTTP on" in obs.text
 
@@ -735,7 +762,7 @@ def test_bash_background_server(terminal_type):
         server_port = 8081
         try:
             # Start the server in background
-            obs = _run_bash_action(session, f"python3 -m http.server {server_port} &")
+            obs = _run_bash_action(session, f"{_http_server_command(server_port)} &")
             assert obs.metadata.exit_code == 0
 
             # Give the server a moment to be ready
@@ -935,8 +962,10 @@ def test_parser_fallback_heredocs_wait_for_trailing_command(terminal_type, comma
 
 
 @parametrize_terminal_types
+@pytest.mark.parametrize("prompt_delay", [0, 0.2])
 def test_heredoc_completion_preserves_aliases_and_ignores_stdout_redirect(
     terminal_type,
+    prompt_delay,
 ):
     with tempfile.TemporaryDirectory() as temp_dir:
         session = create_terminal_session(
@@ -944,12 +973,21 @@ def test_heredoc_completion_preserves_aliases_and_ignores_stdout_redirect(
         )
         session.initialize()
         try:
+            # Force completion-marker reads to precede the final prompt as well
+            # as exercising the usual prompt timing.
+            setup = session.execute(
+                TerminalAction(
+                    command=f'PROMPT_COMMAND="$PROMPT_COMMAND; sleep {prompt_delay}"'
+                )
+            )
+            assert setup.metadata.exit_code == 0
             obs = _run_bash_action(
                 session,
                 "alias oh_test='echo alias-expanded'; cat <<EOF\nbody\nEOF\noh_test",
             )
             assert obs.metadata.exit_code == 0
             assert "alias-expanded" in obs.text
+            assert "__OH_COMMAND_FINISHED_" not in obs.text
 
             obs = _run_bash_action(
                 session,
@@ -962,6 +1000,34 @@ def test_heredoc_completion_preserves_aliases_and_ignores_stdout_redirect(
                 "__OH_COMMAND_FINISHED_"
                 not in Path(temp_dir, "redirected.txt").read_text()
             )
+        finally:
+            session.close()
+
+
+@parametrize_terminal_types
+def test_slow_prompt_command_keeps_each_command_output(terminal_type):
+    """A slow prompt hook must not make a command complete before it runs.
+
+    Clearing the screen between commands redraws the prompt only after
+    PROMPT_COMMAND returns. If the next command starts before that prompt is
+    back, the late prompt looks like the new command's completion and its
+    output is lost.
+    """
+    with tempfile.TemporaryDirectory() as temp_dir:
+        session = create_terminal_session(
+            work_dir=temp_dir, terminal_type=terminal_type
+        )
+        session.initialize()
+        try:
+            setup = _run_bash_action(
+                session, 'PROMPT_COMMAND="$PROMPT_COMMAND; sleep 0.3"'
+            )
+            assert setup.metadata.exit_code == 0
+            for i in range(3):
+                obs = _run_bash_action(session, f"echo slow-prompt-{i}")
+                assert obs.metadata.exit_code == 0
+                assert f"slow-prompt-{i}" in obs.text
+                assert "Previous command outputs are truncated" not in obs.text
         finally:
             session.close()
 
@@ -1174,7 +1240,7 @@ def test_long_output_from_nested_directories(terminal_type):
         try:
             # Create nested directories with many files
             setup_cmd = (
-                "mkdir -p /tmp/test_dir && cd /tmp/test_dir && "
+                "mkdir -p test_dir && cd test_dir && "
                 'for i in $(seq 1 100); do mkdir -p "folder_$i"; '
                 'for j in $(seq 1 100); do touch "folder_$i/file_$j.txt"; done; done'
             )
@@ -1182,7 +1248,7 @@ def test_long_output_from_nested_directories(terminal_type):
             assert obs.metadata.exit_code == 0
 
             # List the directory structure recursively
-            obs = _run_bash_action(session, "ls -R /tmp/test_dir", timeout=60)
+            obs = _run_bash_action(session, "ls -R .", timeout=60)
             assert obs.metadata.exit_code == 0
 
             # Verify output contains expected files
@@ -1205,8 +1271,7 @@ def test_command_backslash(terminal_type):
         try:
             # Create a file with the content "implemented_function"
             cmd = (
-                "mkdir -p /tmp/test_dir && "
-                'echo "implemented_function" > /tmp/test_dir/file_1.txt'
+                'mkdir -p test_dir && echo "implemented_function" > test_dir/file_1.txt'
             )
             obs = _run_bash_action(session, cmd)
             assert obs.metadata.exit_code == 0
@@ -1218,12 +1283,12 @@ def test_command_backslash(terminal_type):
                 semicolon = "\\;"  # Escape for tmux
 
             cmd = (
-                "find /tmp/test_dir -type f -exec grep"
+                "find test_dir -type f -exec grep"
                 + f' -l "implemented_function" {{}} {semicolon}'
             )
             obs = _run_bash_action(session, cmd)
             assert obs.metadata.exit_code == 0
-            assert "/tmp/test_dir/file_1.txt" in obs.text
+            assert "test_dir/file_1.txt" in obs.text
         finally:
             session.close()
 

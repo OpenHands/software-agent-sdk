@@ -29,14 +29,16 @@ import socket
 import subprocess
 import sys
 import tarfile
+import threading
 import time
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, NoReturn
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 import psutil
@@ -242,6 +244,21 @@ class Run:
             path = self.private / name
             if path.exists():
                 REDACT.add(path.read_text().strip(), name.replace("_", "-"))
+        register_jwt_secrets(self.private)
+        # A recipe drives child runs (`launch --new`) with --run while the
+        # parent stays exported: the parent's JWT keys and tokens, and the
+        # children's session keys (seen by the parent's sinks), are secrets
+        # in either process.
+        parent = os.environ.get(RUN_ENV)
+        if parent and Path(parent) != self.dir:
+            register_jwt_secrets(Path(parent) / "private")
+        for child in self.data.get("children", []):
+            for name in ("session_api_key", "secret_key"):
+                path = Path(child) / "private" / name
+                with contextlib.suppress(OSError):
+                    REDACT.add(
+                        path.read_text().strip(), "child-" + name.replace("_", "-")
+                    )
 
     def alive(self) -> bool:
         if self.mode == "attach":
@@ -257,6 +274,28 @@ class Run:
 
     def processes(self) -> list[dict[str, Any]]:
         return list(self.data.setdefault("processes", []))
+
+
+def require_jwt_value(token: str) -> None:
+    """An empty --jwt (a failed `$(jwt token ...)`) must not fall back to the key."""
+    if not token.strip():
+        usage_error(
+            "--jwt is empty: the command that should have minted the token failed",
+            example=f'TOK=$({CLI} jwt token NAME --print) && {CLI} api GET /api/conversations/count --jwt "$TOK"',
+        )
+
+
+def register_jwt_secrets(private: Path) -> None:
+    """Minted tokens and private key material made by `jwt` under PRIVATE."""
+    folder = private / "jwt"
+    with contextlib.suppress(OSError):
+        for token in (folder / "minted.txt").read_text().split():
+            REDACT.add(token, "jwt")
+    for key_file in folder.glob("*.json"):
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            REDACT.add(
+                json.loads(key_file.read_text())["private_jwk"]["d"], "jwt-private-key"
+            )
 
 
 def load_run(path: Path) -> Run:
@@ -700,7 +739,10 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
         "checkout": str(checkout),
         "checkout_sha": git("rev-parse", "HEAD", cwd=checkout),
         "checkout_ref": git("rev-parse", "--abbrev-ref", "HEAD", cwd=checkout),
-        "extra_env": parse_kv(args.env, "--env"),
+        "extra_env": {
+            **jwt_server_env(args.jwt_key or [], [parent_run()]),
+            **parse_kv(args.env, "--env"),
+        },
         "pass_env": list(args.pass_env or []),
         "created_at": now_iso(),
         "processes": [],
@@ -710,6 +752,11 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
     if not args.no_secret_key:
         (run.private / "secret_key").write_text(secrets.token_urlsafe(32))
     run.register_secrets()
+    parent = parent_run()
+    if parent is not None and parent.dir != run.dir:
+        # The parent's sinks see this run's key; its output must redact it.
+        parent.data.setdefault("children", []).append(str(run.dir))
+        parent.save()
     write_git_identity(run.dir / "home")
     overrides = json.loads(args.config_json) if args.config_json else {}
     if args.share_conversations_from:
@@ -899,9 +946,24 @@ def cmd_restart(args: argparse.Namespace) -> dict[str, Any]:
         usage_error("--keep-previous-secret-key needs an earlier --rotate-secret-key")
     # Per restart: a later restart without the flag drops the previous key.
     run.data["keep_previous_secret_key"] = bool(args.keep_previous_secret_key)
+    if args.checkout:
+        # Upgrade or downgrade: another version of the server on the same state.
+        checkout = Path(args.checkout).resolve()
+        if not (checkout / "openhands-agent-server").is_dir():
+            usage_error(f"{checkout} is not an agent-sdk checkout")
+        run.data["checkout"] = str(checkout)
+        run.data["checkout_sha"] = git("rev-parse", "HEAD", cwd=checkout)
+        run.data["checkout_ref"] = git(
+            "rev-parse", "--abbrev-ref", "HEAD", cwd=checkout
+        )
     if args.reset_config:
         run.data["config_overrides"] = {}
         run.data["extra_env"] = {}
+    if args.jwt_key:
+        extra = run.data.setdefault("extra_env", {})
+        for name in [k for k in extra if k.startswith("OH_AUTH_PUBLIC_KEYS_")]:
+            del extra[name]
+        extra.update(jwt_server_env(args.jwt_key, [run, parent_run()]))
     if args.env:
         run.data.setdefault("extra_env", {}).update(parse_kv(args.env, "--env"))
     if args.config_json:
@@ -1313,6 +1375,15 @@ def cmd_api(args: argparse.Namespace) -> dict[str, Any]:
             usage_error("--header must look like 'Name: value'")
         key, value = item.split(":", 1)
         headers[key.strip()] = value.strip()
+    if args.jwt is not None:
+        require_jwt_value(args.jwt)
+        if args.auth != "header":
+            usage_error("--jwt replaces --auth; drop one of them")
+        if "Authorization" in headers:
+            usage_error("--jwt sets Authorization; drop the --header")
+        REDACT.add(args.jwt, "jwt")
+        headers["Authorization"] = f"Bearer {args.jwt}"
+        args.auth = "none"
     jar = CookieJar(run, args.jar) if args.jar else None
     if jar:
         jar_cookie = jar.header_for(args.path)
@@ -1374,6 +1445,7 @@ def cmd_api(args: argparse.Namespace) -> dict[str, Any]:
                     "content-length",
                     "cache-control",
                     "etag",
+                    "x-content-type-options",
                     "access-control-allow-origin",
                     "access-control-allow-credentials",
                     "access-control-expose-headers",
@@ -1535,10 +1607,21 @@ def ws_session(
     sink: Callable[[dict[str, Any]], None],
     extra_headers: dict[str, str] | None = None,
     explicit_key: str | None = None,
+    jwt_token: str | None = None,
 ) -> dict[str, Any]:
     params = dict(query)
     headers: dict[str, str] = dict(extra_headers or {})
     key = run.session_key
+    if jwt_token is not None:
+        require_jwt_value(jwt_token)
+        if auth not in ("first-frame", "header"):
+            usage_error(
+                "--jwt works with --auth first-frame (default) or --auth header"
+            )
+        REDACT.add(jwt_token, "jwt")
+        if auth == "header":
+            headers["Authorization"] = f"Bearer {jwt_token}"
+        auth = "jwt-first-frame" if auth == "first-frame" else "none"
     if auth == "previous":
         key = auth_headers(run, "previous")[SESSION_HEADER]
         auth = "first-frame"
@@ -1570,7 +1653,9 @@ def ws_session(
         ) as ws:
             opened = True
             sink({"direction": "opened", "at": now_iso()})
-            if auth == "first-frame" and (key or explicit_key is not None):
+            if auth == "jwt-first-frame":
+                ws.send(json.dumps({"type": "auth", "token": jwt_token}))
+            elif auth == "first-frame" and (key or explicit_key is not None):
                 ws.send(json.dumps({"type": "auth", "session_api_key": key}))
             elif auth == "bad":
                 ws.send(json.dumps({"type": "auth", "session_api_key": "qa-wrong-key"}))
@@ -1659,6 +1744,7 @@ def cmd_ws_listen(args: argparse.Namespace) -> dict[str, Any]:
             sink=sink,
             extra_headers=parse_headers(args.header),
             explicit_key=args.key,
+            jwt_token=args.jwt,
         )
         sink(
             {
@@ -1754,6 +1840,9 @@ def cmd_ws_start(args: argparse.Namespace) -> dict[str, Any]:
         command += ["--header", header]
     if args.key is not None:
         command += ["--key", args.key]
+    if args.jwt is not None:
+        require_jwt_value(args.jwt)
+        command += ["--jwt", args.jwt]
     log = (run.dir / "captures" / f"{name}.log").open("ab")
     process = subprocess.Popen(
         command,
@@ -1917,8 +2006,36 @@ PRESETS: dict[str, dict[str, Any]] = {
                 "activate": False,
             },
         ],
+        # With $LLM_BASE_URL and $LLM_API_KEY set, the preset goes through
+        # that LiteLLM proxy instead, with the flash model it serves.
+        "proxy": {
+            "env": "LLM_API_KEY",
+            "base_url_env": "LLM_BASE_URL",
+            "profiles": [
+                {
+                    "name": "deepseek-flash",
+                    "model": "litellm_proxy/deepseek-v4.1-flash",
+                    "activate": True,
+                },
+            ],
+        },
     }
 }
+
+
+def preset_route(preset: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    """The proxy variant when its base URL and key are set and no key was
+    named on the command line; otherwise the provider's own."""
+    proxy = preset.get("proxy")
+    if (
+        proxy
+        and not args.api_key_env
+        and not args.api_key_file
+        and os.environ.get(proxy["base_url_env"])
+        and os.environ.get(proxy["env"])
+    ):
+        return {**proxy, "base_url": os.environ[proxy["base_url_env"]]}
+    return {**preset, "base_url": None}
 
 
 def read_api_key(args: argparse.Namespace, default_env: str) -> str:
@@ -1989,21 +2106,33 @@ def cmd_llm_preset(args: argparse.Namespace) -> dict[str, Any]:
     preset = PRESETS.get(args.preset)
     if not preset:
         usage_error(f"Unknown preset {args.preset!r}; known: {', '.join(PRESETS)}")
-    key = read_api_key(args, str(preset["env"]))
+    route = preset_route(preset, args)
+    key = read_api_key(args, str(route["env"]))
     rows = [
         save_llm_profile(
             run,
             p["name"],
             p["model"],
             key,
-            None,
+            route["base_url"],
             p["activate"],
             not args.no_validate and p["activate"],
         )
-        for p in preset["profiles"]
+        for p in route["profiles"]
     ]
     ok = all("error" not in r and r.get("activated", 200) < 400 for r in rows)
-    return {"ok": ok, "profiles": rows}
+    result = {
+        "ok": ok,
+        "via": "proxy" if route["base_url"] else "provider",
+        "profiles": rows,
+    }
+    if args.print_model:
+        if not ok:
+            emit(result)
+            raise SystemExit(1)
+        print(next(p["model"] for p in route["profiles"] if p["activate"]))
+        raise SystemExit(0)
+    return result
 
 
 def cmd_llm_set(args: argparse.Namespace) -> dict[str, Any]:
@@ -2035,7 +2164,16 @@ def cmd_llm_show(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def conversation_status(run: Run, conversation_id: str) -> str:
+    if not conversation_id.strip():
+        raise CliError(
+            "conversation id is empty",
+            hint="the variable holding it is set by a step that failed or did not run",
+        )
     info = api_json(run, "GET", f"/api/conversations/{conversation_id}")
+    if not isinstance(info, dict):
+        raise CliError(
+            f"GET /api/conversations/{conversation_id} did not return a conversation"
+        )
     return str(info.get("execution_status", "unknown")).lower()
 
 
@@ -2561,7 +2699,7 @@ def fixture_mcp_server(run: Run, name: str) -> dict[str, Any]:
     folder.mkdir(parents=True, exist_ok=True)
     script = folder / f"{name}.py"
     script.write_text(
-        "from mcp.server.fastmcp import FastMCP\n\n"
+        "from fastmcp import FastMCP\n\n"
         f"mcp = FastMCP({name!r})\n\n\n"
         "@mcp.tool()\n"
         "def qa_echo(text: str) -> str:\n"
@@ -2581,7 +2719,36 @@ def fixture_mcp_server(run: Run, name: str) -> dict[str, Any]:
 
 
 def serve_http_sink(port: int, out: Path) -> None:
-    """Hidden helper process: record every request as one JSONL line."""
+    """Hidden helper process: record every request as one JSONL line.
+
+    With QA_SINK_TRAJECTORY set it answers as a trajectory receiver (protocol
+    v1: GET gives the stored head, POST ?first=N stores the rows that follow
+    it); with QA_SINK_REFUSE set, a request whose body contains that text gets
+    a 403 HTML page, as an edge WAF in front of Cloud answers.
+    """
+    trajectory = bool(os.environ.get("QA_SINK_TRAJECTORY"))
+    refuse = os.environ.get("QA_SINK_REFUSE", "").encode()
+    heads: dict[str, int] = {}
+    heads_lock = threading.Lock()
+
+    def receive(method: str, path: str, raw: bytes) -> tuple[int, bytes, str]:
+        if refuse and refuse in raw:
+            return 403, b"<html>Forbidden</html>", "text/html"
+        if not trajectory:
+            status = int(os.environ.get("QA_SINK_STATUS", "200"))
+            reply = os.environ.get("QA_SINK_BODY", '{"ok": true}').encode()
+            return status, reply, "application/json"
+        url = urlparse(path)
+        with heads_lock:
+            head = heads.get(url.path, 0)
+            if method == "POST":
+                first = int(parse_qs(url.query).get("first", ["0"])[0])
+                rows = raw.count(b"\n")
+                if first != head + 1:
+                    reply = json.dumps({"acked_through": head}).encode()
+                    return 409, reply, "application/json"
+                head = heads[url.path] = head + rows
+        return 200, json.dumps({"acked_through": head}).encode(), "application/json"
 
     class Handler(BaseHTTPRequestHandler):
         def _record(self) -> None:
@@ -2591,6 +2758,7 @@ def serve_http_sink(port: int, out: Path) -> None:
                 body: Any = json.loads(raw) if raw else None
             except ValueError:
                 body = raw.decode(errors="replace")
+            status, reply, content_type = receive(self.command, self.path, raw)
             entry = {
                 "at": now_iso(),
                 "method": self.command,
@@ -2598,12 +2766,12 @@ def serve_http_sink(port: int, out: Path) -> None:
                 "headers": dict(self.headers.items()),
                 "body": body,
             }
+            if trajectory or refuse:
+                entry["status"] = status
             with out.open("a") as handle:
                 handle.write(json.dumps(entry, default=str) + "\n")
-            status = int(os.environ.get("QA_SINK_STATUS", "200"))
-            reply = os.environ.get("QA_SINK_BODY", '{"ok": true}').encode()
             self.send_response(status)
-            self.send_header("content-type", "application/json")
+            self.send_header("content-type", content_type)
             self.send_header("content-length", str(len(reply)))
             self.end_headers()
             self.wfile.write(reply)
@@ -2617,7 +2785,13 @@ def serve_http_sink(port: int, out: Path) -> None:
 
 
 def start_http_sink(
-    run: Run, name: str, status: int = 200, body: str | None = None
+    run: Run,
+    name: str,
+    status: int = 200,
+    body: str | None = None,
+    *,
+    trajectory: bool = False,
+    refuse: str | None = None,
 ) -> dict[str, Any]:
     for proc in run.processes():
         if proc.get("name") == name and not proc.get("stopped_at"):
@@ -2642,6 +2816,8 @@ def start_http_sink(
             **os.environ,
             "QA_SINK_STATUS": str(status),
             "QA_SINK_BODY": body or '{"ok": true}',
+            "QA_SINK_TRAJECTORY": "1" if trajectory else "",
+            "QA_SINK_REFUSE": refuse or "",
         },
     )
     deadline = time.monotonic() + 10
@@ -2672,17 +2848,21 @@ def stub_completion(step: dict[str, Any], model: str) -> dict[str, Any]:
     usage = step.get("usage") or [10, 5]
     message: dict[str, Any] = {"role": "assistant", "content": step.get("reply")}
     finish = "stop"
-    if "tool" in step:
-        message["content"] = step.get("reply")
+    calls = [step] if "tool" in step else step.get("tools") or []
+    if calls:
+        # One response may carry several tool calls (a parallel batch); their
+        # ids share a prefix and end in the call's index, in order.
+        prefix = f"call_qa_{secrets.token_hex(4)}"
         message["tool_calls"] = [
             {
-                "id": f"call_qa_{secrets.token_hex(4)}",
+                "id": prefix if len(calls) == 1 else f"{prefix}_{i}",
                 "type": "function",
                 "function": {
-                    "name": step["tool"],
-                    "arguments": json.dumps(step.get("args", {})),
+                    "name": call["tool"],
+                    "arguments": json.dumps(call.get("args", {})),
                 },
             }
+            for i, call in enumerate(calls)
         ]
         finish = "tool_calls"
     return {
@@ -2726,6 +2906,10 @@ def stub_stream(completion: dict[str, Any]) -> bytes:
     return body.encode()
 
 
+# Credentials a client sends to the stub stay out of its request log.
+STUB_UNLOGGED_HEADERS = {"authorization", "api-key", "x-api-key"}
+
+
 def serve_llm_stub(port: int, script: Path, out: Path) -> None:
     """Hidden helper process: an OpenAI-compatible provider that replays a script."""
     calls = {"n": 0}
@@ -2761,6 +2945,11 @@ def serve_llm_stub(port: int, script: Path, out: Path) -> None:
                             "call": index,
                             "step": step,
                             "body": request,
+                            "headers": {
+                                name.lower(): value
+                                for name, value in self.headers.items()
+                                if name.lower() not in STUB_UNLOGGED_HEADERS
+                            },
                         }
                     )
                     + "\n"
@@ -2791,7 +2980,10 @@ def serve_llm_stub(port: int, script: Path, out: Path) -> None:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
 
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    # A Docker-network fixture can bind its container interface. The default
+    # remains loopback for fixtures launched on the host.
+    bind_host = os.environ.get("QA_LLM_STUB_BIND", "127.0.0.1")
+    ThreadingHTTPServer((bind_host, port), Handler).serve_forever()
 
 
 def parse_stub_step(text: str) -> dict[str, Any]:
@@ -2806,6 +2998,27 @@ def parse_stub_step(text: str) -> dict[str, Any]:
     if kind == "tool":
         name, _, args = rest.partition(":")
         return {"tool": name, "args": json.loads(args) if args else {}}
+    if kind == "tools":
+        try:
+            calls = json.loads(rest) if rest else None
+        except ValueError:
+            calls = None
+        if (
+            not isinstance(calls, list)
+            or not calls
+            or not all(
+                isinstance(c, dict) and isinstance(c.get("tool"), str) for c in calls
+            )
+        ):
+            usage_error(
+                f"Bad stub step {text!r}: tools: takes a JSON list of"
+                ' {"tool": NAME, "args": {...}} objects',
+                example='--step \'tools:[{"tool":"terminal","args":{"command":"true"}},'
+                '{"tool":"terminal","args":{"command":"sleep 300"}}]\'',
+            )
+        return {
+            "tools": [{"tool": c["tool"], "args": c.get("args", {})} for c in calls]
+        }
     if kind == "status":
         code, _, body = rest.partition(":")
         step = {"status": int(code)}
@@ -2813,10 +3026,14 @@ def parse_stub_step(text: str) -> dict[str, Any]:
             step["body"] = json.loads(body)
         return step
     if kind == "hang":
-        return {"hang": float(rest)}
+        seconds, sep, reply = rest.partition(":")
+        step = {"hang": float(seconds)}
+        if sep:
+            step["reply"] = reply
+        return step
     usage_error(
         f"Unknown stub step {text!r}",
-        example='--step reply:hello --step \'tool:finish:{"message":"done"}\' --step status:500 --step hang:60',
+        example='--step reply:hello --step \'tool:finish:{"message":"done"}\' --step \'tools:[{"tool":"terminal","args":{"command":"ls"}},{"tool":"terminal","args":{"command":"pwd"}}]\' --step status:500 --step hang:60',
     )
 
 
@@ -3222,7 +3439,14 @@ def cmd_fixture(args: argparse.Namespace) -> dict[str, Any]:
             raise SystemExit(0)
         return {"ok": True, "kind": args.kind, **info}
     if args.kind == "http-sink":
-        info = start_http_sink(run, args.name or "sink", args.status, args.body)
+        info = start_http_sink(
+            run,
+            args.name or "sink",
+            args.status,
+            args.body,
+            trajectory=args.trajectory,
+            refuse=args.refuse,
+        )
         if args.print_path:
             print(info["url"])
             raise SystemExit(0)
@@ -3243,6 +3467,234 @@ def cmd_fixture(args: argparse.Namespace) -> dict[str, Any]:
         print(info["path"])
         raise SystemExit(0)
     return {"ok": True, "kind": args.kind, **info}
+
+
+# --------------------------------------------------------------------------
+# jwt (signing keys and tokens for the server's public-key bearer auth)
+# --------------------------------------------------------------------------
+
+JWT_ALGS = {
+    "ES384": ("EC", "P-384"),
+    "ES256": ("EC", "P-256"),
+    "EdDSA": ("OKP", "Ed25519"),
+}
+JWT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def jwt_key_dir(run: Run) -> Path:
+    return run.private / "jwt"
+
+
+def find_jwt_key(name: str, *runs: Run | None) -> dict[str, Any]:
+    """A key made by `jwt key NAME` in one of these runs (first match)."""
+    if not JWT_NAME.match(name):
+        usage_error(f"bad key name {name!r}", example=f"{CLI} jwt key qa-ec")
+    for run in runs:
+        if run is None:
+            continue
+        path = jwt_key_dir(run) / f"{name}.json"
+        if path.exists():
+            key = json.loads(path.read_text())
+            REDACT.add(key["private_jwk"]["d"], "jwt-private-key")
+            return key
+    searched = ", ".join(str(r.dir) for r in runs if r is not None) or "no run"
+    usage_error(
+        f"no JWT key named {name!r} (searched {searched})",
+        example=f"{CLI} jwt key {name}",
+    )
+
+
+def parent_run() -> Run | None:
+    """The run exported in $AGENT_SERVER_VERIFY_RUN, if any (keys live there)."""
+    chosen = os.environ.get(RUN_ENV)
+    if not chosen:
+        return None
+    with contextlib.suppress(CliError, OSError, ValueError):
+        return resolve_run(chosen, require_alive=False)
+    return None
+
+
+def jwt_public_key(key: dict[str, Any]) -> str:
+    """The value a server is configured with: PEM for EC keys, JWK for OKP."""
+    if key["kty"] == "OKP":
+        return json.dumps(key["public_jwk"])
+    return key["public_pem"]
+
+
+def jwt_server_env(names: Sequence[str], runs: Sequence[Run | None]) -> dict[str, str]:
+    """OH_AUTH_PUBLIC_KEYS_<i>_* for each named key, in order from index 0."""
+    env: dict[str, str] = {}
+    for index, name in enumerate(names):
+        key = find_jwt_key(name, *runs)
+        prefix = f"OH_AUTH_PUBLIC_KEYS_{index}_"
+        env[prefix + "KID"] = key["kid"]
+        env[prefix + "PUBLIC_KEY"] = jwt_public_key(key)
+        env[prefix + "ISSUER"] = key["issuer"]
+        env[prefix + "AUDIENCE"] = key["audience"]
+        for i, scope in enumerate(key["scopes"]):
+            env[f"{prefix}SCOPES_{i}"] = scope
+    return env
+
+
+def cmd_jwt_key(args: argparse.Namespace) -> dict[str, Any]:
+    from joserfc import jwk
+
+    run = resolve_run(args.run, require_alive=False)
+    if not JWT_NAME.match(args.name):
+        usage_error(f"bad key name {args.name!r}: letters, digits, '.', '_', '-'")
+    kty, curve = JWT_ALGS[args.alg]
+    folder = jwt_key_dir(run)
+    folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    path = folder / f"{args.name}.json"
+    wanted = {
+        "kid": args.kid or args.name,
+        "alg": args.alg,
+        "issuer": args.issuer,
+        "audience": args.audience,
+        "scopes": args.scope or ["api"],
+    }
+    if path.exists():
+        key = json.loads(path.read_text())
+        if {k: key[k] for k in wanted} != wanted and not args.replace:
+            usage_error(
+                f"JWT key {args.name!r} exists with other settings",
+                example=f"{CLI} jwt key {args.name} --replace ...",
+            )
+        if not args.replace:
+            return {"ok": True, "already": True, **jwt_key_summary(key, path)}
+    material = (
+        jwk.ECKey.generate_key(curve) if kty == "EC" else jwk.OKPKey.generate_key(curve)
+    )
+    key = {
+        "name": args.name,
+        **wanted,
+        "kty": kty,
+        "private_jwk": material.as_dict(private=True),
+        "public_jwk": material.as_dict(private=False),
+        "public_pem": material.as_pem(private=False).decode(),
+        "created_at": now_iso(),
+    }
+    path.write_text(json.dumps(key, indent=2) + "\n")
+    path.chmod(0o600)
+    REDACT.add(key["private_jwk"]["d"], "jwt-private-key")
+    return {"ok": True, **jwt_key_summary(key, path)}
+
+
+def jwt_key_summary(key: dict[str, Any], path: Path) -> dict[str, Any]:
+    return {
+        "name": key["name"],
+        "kid": key["kid"],
+        "alg": key["alg"],
+        "issuer": key["issuer"],
+        "audience": key["audience"],
+        "scopes": key["scopes"],
+        "path": str(path),
+        "server_env": jwt_server_env_preview(key),
+    }
+
+
+def jwt_server_env_preview(key: dict[str, Any]) -> dict[str, str]:
+    return {
+        "OH_AUTH_PUBLIC_KEYS_0_KID": key["kid"],
+        "OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY": "<public key>",
+        "OH_AUTH_PUBLIC_KEYS_0_ISSUER": key["issuer"],
+        "OH_AUTH_PUBLIC_KEYS_0_AUDIENCE": key["audience"],
+        **{f"OH_AUTH_PUBLIC_KEYS_0_SCOPES_{i}": s for i, s in enumerate(key["scopes"])},
+    }
+
+
+def b64url(data: bytes) -> str:
+    import base64
+
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def cmd_jwt_token(args: argparse.Namespace) -> dict[str, Any]:
+    from joserfc import jwk, jwt
+
+    run = resolve_run(args.run, require_alive=False)
+    key = find_jwt_key(args.name, run, parent_run())
+    signer = find_jwt_key(args.sign_with, run, parent_run()) if args.sign_with else key
+    now = int(time.time())
+    claims: dict[str, Any] = {
+        "iss": args.issuer or key["issuer"],
+        "aud": args.audience or key["audience"],
+        "sub": args.subject,
+        "scope": " ".join(args.scope) if args.scope else key["scopes"][0],
+        "nbf": now - 5,
+        "exp": now + args.ttl,
+    }
+    if args.expired:
+        claims.update(nbf=now - 600, exp=now - 300)
+    if args.not_yet:
+        claims.update(nbf=now + 600, exp=now + 900)
+    if args.no_scope:
+        del claims["scope"]
+    if args.no_exp:
+        del claims["exp"]
+    for item in args.claim or []:
+        name, _, value = item.partition("=")
+        claims[name] = maybe_json(value)
+    kid = args.kid or key["kid"]
+    if args.forge == "none":
+        header = {"alg": "none", "kid": kid}
+        token = f"{b64url(json.dumps(header).encode())}.{b64url(json.dumps(claims).encode())}."
+    elif args.forge == "hs256-public-key":
+        import hmac
+
+        header = {"alg": "HS256", "kid": kid, "typ": "JWT"}
+        signing = f"{b64url(json.dumps(header).encode())}.{b64url(json.dumps(claims).encode())}"
+        secret = jwt_public_key(key).encode()
+        mac = hmac.new(secret, signing.encode(), hashlib.sha256).digest()
+        token = f"{signing}.{b64url(mac)}"
+    else:
+        header = {"alg": signer["alg"], "kid": kid}
+        material = jwk.import_key(signer["private_jwk"])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # joserfc flags EdDSA (RFC 9864)
+            token = jwt.encode(header, claims, material, algorithms=[signer["alg"]])
+    minted = jwt_key_dir(run) / "minted.txt"
+    minted.parent.mkdir(parents=True, exist_ok=True)
+    with minted.open("a") as handle:
+        handle.write(token + "\n")
+    if args.print:
+        print(token)
+        raise SystemExit(0)
+    REDACT.add(token, "jwt")
+    return {
+        "ok": True,
+        "key": key["name"],
+        "header": header,
+        "claims": claims,
+        "token": token,
+    }
+
+
+def cmd_jwt_public(args: argparse.Namespace) -> dict[str, Any]:
+    run = resolve_run(args.run, require_alive=False)
+    key = find_jwt_key(args.name, run, parent_run())
+    if args.format == "pem":
+        value: Any = key["public_pem"] if key["kty"] == "EC" else jwt_public_key(key)
+    elif args.format == "jwk":
+        value = key["public_jwk"]
+    else:
+        public = (
+            json.dumps(key["private_jwk"])
+            if args.format == "init-key-with-private-material"
+            else jwt_public_key(key)
+        )
+        value = {
+            "kid": args.kid or key["kid"],
+            "public_key": public,
+            "issuer": key["issuer"],
+            "audience": key["audience"],
+            "scopes": key["scopes"],
+        }
+    if args.print:
+        print(value if isinstance(value, str) else json.dumps(value))
+        raise SystemExit(0)
+    return {"ok": True, "name": key["name"], "format": args.format, "value": value}
 
 
 # --------------------------------------------------------------------------
@@ -3675,7 +4127,7 @@ def route_templates(checkout: Path | None = None) -> list[dict[str, Any]]:
         "from fastapi.routing import APIRoute, APIWebSocketRoute\n"
         "from starlette.routing import Route\n"
         "from openhands.agent_server.api import create_app\n"
-        "from openhands.agent_server.config import get_default_config\n"
+        "from openhands.agent_server.config import load_config\n"
         "def table(app):\n"
         "    out = []\n"
         "    for r in app.routes:\n"
@@ -3695,7 +4147,7 @@ def route_templates(checkout: Path | None = None) -> list[dict[str, Any]]:
         "    return out\n"
         "out = table(create_app())\n"
         "seen = {(r['method'], r['path']) for r in out}\n"
-        "docker = get_default_config().model_copy(update={'conversation_runtime': 'docker'})\n"
+        "docker = load_config().model_copy(update={'conversation_runtime': 'docker'})\n"
         "for r in table(create_app(docker)):\n"
         "    if (r['method'], r['path']) not in seen:\n"
         "        out.append({**r, 'config': 'conversation_runtime=docker'})\n"
@@ -4602,9 +5054,14 @@ def machine_capabilities() -> dict[str, dict[str, Any]]:
         or shutil.which("google-chrome")
         or next((str(p) for p in browsers.glob("chromium*")), None)
     )
-    vscode = shutil.which("openvscode-server") or next(
-        (str(p) for p in Path("/openhands").glob(".openvscode-server*")), None
+    # The server starts $CODE_SERVER_ROOT/bin/code-server (vscode_service.py),
+    # with /openhands/.code-server as the image's default root.
+    code_server = (
+        Path(os.environ.get("CODE_SERVER_ROOT", "/openhands/.code-server"))
+        / "bin"
+        / "code-server"
     )
+    vscode = str(code_server) if code_server.is_file() else None
     docker = Path("/var/run/docker.sock").exists() or bool(
         os.environ.get("DOCKER_HOST")
     )
@@ -4622,7 +5079,10 @@ def machine_capabilities() -> dict[str, dict[str, Any]]:
         "uvx": (bool(shutil.which("uvx")), shutil.which("uvx")),
         "docker": (docker, "docker daemon socket" if docker else "no docker daemon"),
         "chromium": (chromium is not None, chromium),
-        "vscode": (vscode is not None, vscode or "no openvscode-server binary"),
+        "vscode": (
+            vscode is not None,
+            vscode or f"no code-server at {code_server}",
+        ),
         "network": network_reachable("https://github.com"),
     }
     return {
@@ -5427,6 +5887,13 @@ secret key all private to the run. Without --new, an already-live run
         "--env", action="append", metavar="K=V", help="extra server env (repeatable)"
     )
     p.add_argument(
+        "--jwt-key",
+        action="append",
+        metavar="NAME",
+        help="trust a key made by `jwt key NAME` (in $AGENT_SERVER_VERIFY_RUN); "
+        "repeatable, configured as OH_AUTH_PUBLIC_KEYS_0.., in order",
+    )
+    p.add_argument(
         "--pass-env",
         action="append",
         metavar="NAME",
@@ -5504,7 +5971,19 @@ secret key all private to the run. Without --new, an already-live run
         action="store_true",
         help="SIGKILL instead of a graceful stop (crash recovery)",
     )
+    p.add_argument(
+        "--checkout",
+        help="restart on another agent-sdk checkout (an upgrade or downgrade "
+        "over the same settings and conversations)",
+    )
     p.add_argument("--env", action="append", metavar="K=V")
+    p.add_argument(
+        "--jwt-key",
+        action="append",
+        metavar="NAME",
+        help="trust exactly these `jwt key` keys from now on (replaces earlier "
+        "OH_AUTH_PUBLIC_KEYS_* settings; this run's keys, then $AGENT_SERVER_VERIFY_RUN's)",
+    )
     p.add_argument("--config-json")
     p.add_argument("--timeout", type=float, default=180)
 
@@ -5591,6 +6070,12 @@ under <run>/evidence/FEATURE/NAME.json.""",
         "--auth",
         choices=["header", "none", "bad", "previous", "bearer", "bearer-bad", "init"],
         default="header",
+    )
+    p.add_argument(
+        "--jwt",
+        metavar="TOKEN",
+        help="send only `Authorization: Bearer TOKEN` (implies --auth none); "
+        f"mint one with `{CLI} jwt token NAME --print`",
     )
     p.add_argument("--expect", help="expected status: 200, 2xx, 404,422")
     p.add_argument(
@@ -5709,6 +6194,12 @@ under <run>/evidence/FEATURE/NAME.json.""",
     )
     wl.add_argument("--key", help="with --auth key: authenticate with this exact key")
     wl.add_argument(
+        "--jwt",
+        metavar="TOKEN",
+        help="authenticate with this JWT instead of the session key: "
+        '{"type":"auth","token":...} with --auth first-frame, Bearer with --auth header',
+    )
+    wl.add_argument(
         "--expect-kind",
         action="append",
         metavar="KIND",
@@ -5762,6 +6253,7 @@ under <run>/evidence/FEATURE/NAME.json.""",
     wst.add_argument("--send", action="append", metavar="JSON")
     wst.add_argument("--header", action="append", metavar="'Name: value'")
     wst.add_argument("--key", help="with --auth key: authenticate with this exact key")
+    wst.add_argument("--jwt", metavar="TOKEN", help="as for ws listen")
     wst.add_argument("--duration", type=float, default=600)
     wst.add_argument(
         "--settle", type=float, default=1.0, help="seconds to wait after connecting"
@@ -5819,13 +6311,118 @@ under <run>/evidence/FEATURE/NAME.json.""",
         wr.add_argument("--show", type=int, default=5)
         wr.add_argument("--save", metavar="FEATURE/NAME")
 
+    jw = commands.add_parser(
+        "jwt",
+        help="signing keys and tokens for public-key (JWT) bearer auth",
+        description="JWT keys and tokens: key | token | public. A key lives in the "
+        "run's private/jwt/ directory; the server is told only its public half "
+        "(`launch --jwt-key NAME`, `restart --jwt-key NAME`, or `jwt public` in an "
+        "init body). Every minted token is redacted from later output and evidence.",
+        formatter_class=Formatter,
+        epilog=f"""Examples:
+  {CLI} jwt key qa-ec --issuer https://qa-issuer.example --audience qa-agent-server
+  {CLI} jwt key qa-ed --alg EdDSA --issuer https://qa-issuer.example --audience qa-agent-server
+  {CLI} jwt key qa-pool --audience qa-pool --scope api --scope init
+  {CLI} restart --jwt-key qa-ec --jwt-key qa-ed           # trusted as OH_AUTH_PUBLIC_KEYS_0 and _1
+  POD=$({CLI} launch --new --no-auth --deferred-init --jwt-key qa-pool --print-run)
+  TOK=$({CLI} jwt token qa-ec --print)                     # api scope, 300 s
+  {CLI} api GET /api/conversations/count --jwt "$TOK" --expect 200
+  {CLI} ws listen /sockets/events/$CID --jwt "$TOK" --until-kind ConversationStateUpdateEvent
+  {CLI} jwt token qa-ec --expired --print                  # also: --not-yet --no-exp --no-scope --ttl 8
+  {CLI} jwt token qa-ec --scope init --print               # --audience / --issuer / --kid override one claim
+  {CLI} jwt token qa-ec --sign-with qa-other --print       # valid signature from a key the server lacks
+  {CLI} jwt token qa-ec --forge none --print               # also: --forge hs256-public-key
+  {CLI} jwt public qa-srv --format init-key --print        # one auth_public_keys entry for POST /api/init""",
+    )
+    add_run_flag(jw)
+    jw_sub = jw.add_subparsers(dest="jwt_command", metavar="<key|token|public>")
+    jk = jw_sub.add_parser(
+        "key",
+        help="generate (or reuse) a named signing key",
+        formatter_class=Formatter,
+        epilog=f"Examples:\n  {CLI} jwt key qa-ec --issuer https://qa-issuer.example --audience qa-agent-server",
+    )
+    add_run_flag(jk)
+    jk.set_defaults(func=cmd_jwt_key)
+    jk.add_argument("name")
+    jk.add_argument("--alg", choices=sorted(JWT_ALGS), default="ES384")
+    jk.add_argument("--kid", help="key id (default: NAME)")
+    jk.add_argument("--issuer", default="https://qa-issuer.example")
+    jk.add_argument("--audience", default="qa-agent-server")
+    jk.add_argument(
+        "--scope",
+        action="append",
+        metavar="SCOPE",
+        help="scopes the server allows this key (repeatable; default api)",
+    )
+    jk.add_argument(
+        "--replace", action="store_true", help="regenerate a key that already exists"
+    )
+    jt = jw_sub.add_parser(
+        "token",
+        help="mint a token signed by a named key",
+        formatter_class=Formatter,
+        epilog=f"Examples:\n  TOK=$({CLI} jwt token qa-ec --print)\n  {CLI} jwt token qa-ec --expired --print",
+    )
+    add_run_flag(jt)
+    jt.set_defaults(func=cmd_jwt_token)
+    jt.add_argument("name")
+    jt.add_argument(
+        "--scope",
+        action="append",
+        metavar="SCOPE",
+        help="scope claim (repeat for a space-separated list; default: the key's first scope)",
+    )
+    jt.add_argument("--audience")
+    jt.add_argument("--issuer")
+    jt.add_argument("--kid", help="header kid (default: the key's)")
+    jt.add_argument("--subject", default="qa-user")
+    jt.add_argument("--ttl", type=int, default=300, help="seconds until exp")
+    jt.add_argument("--expired", action="store_true", help="nbf and exp in the past")
+    jt.add_argument("--not-yet", action="store_true", help="nbf and exp in the future")
+    jt.add_argument("--no-exp", action="store_true")
+    jt.add_argument("--no-scope", action="store_true")
+    jt.add_argument(
+        "--claim", action="append", metavar="NAME=JSON", help="set any other claim"
+    )
+    jt.add_argument(
+        "--sign-with",
+        metavar="NAME",
+        help="sign with another key (header kid unchanged)",
+    )
+    jt.add_argument(
+        "--forge",
+        choices=["none", "hs256-public-key"],
+        help="an unsigned token, or HS256 keyed with the server's own public key",
+    )
+    jt.add_argument("--print", action="store_true", help="print only the token")
+    jp = jw_sub.add_parser(
+        "public",
+        help="a key's public half, as the server or an init body takes it",
+        formatter_class=Formatter,
+        epilog=f"Examples:\n  {CLI} jwt public qa-ec --format pem --print\n  {CLI} jwt public qa-srv --format init-key --print",
+    )
+    add_run_flag(jp)
+    jp.set_defaults(func=cmd_jwt_public)
+    jp.add_argument("name")
+    jp.add_argument(
+        "--format",
+        choices=["pem", "jwk", "init-key", "init-key-with-private-material"],
+        default="init-key",
+        help="init-key: {kid, public_key, issuer, audience, scopes} for POST /api/init; "
+        "init-key-with-private-material puts the private JWK in public_key (a rejection test)",
+    )
+    jp.add_argument("--kid", help="init-key: override the kid")
+    jp.add_argument("--print", action="store_true", help="print only the value")
+
     llm = commands.add_parser(
         "llm",
         help="LLM profiles from an env key",
         description="LLM profiles: preset | set | show",
         formatter_class=Formatter,
         epilog=f"""Examples:
-  {CLI} llm preset deepseek                 # deepseek-flash (active) + deepseek-pro from $DEEPSEEK_API_KEY
+  {CLI} llm preset deepseek                 # deepseek-flash (active) + deepseek-pro from $DEEPSEEK_API_KEY;
+                                            # with $LLM_BASE_URL and $LLM_API_KEY: deepseek-flash through that proxy
   {CLI} llm set --profile alt --model deepseek/deepseek-v4-pro --api-key-env DEEPSEEK_API_KEY --no-activate
   {CLI} llm show""",
     )
@@ -5835,7 +6432,11 @@ under <run>/evidence/FEATURE/NAME.json.""",
         "preset",
         help="save a known set of profiles",
         formatter_class=Formatter,
-        epilog=f"Examples:\n  {CLI} llm preset deepseek\n  {CLI} llm preset deepseek --api-key-file ~/.deepseek",
+        epilog=(
+            f"Examples:\n  {CLI} llm preset deepseek\n"
+            f"  {CLI} llm preset deepseek --api-key-file ~/.deepseek\n"
+            f"  MODEL=$({CLI} llm preset deepseek --print-model)"
+        ),
     )
     add_run_flag(lp)
     lp.set_defaults(func=cmd_llm_preset)
@@ -5844,6 +6445,11 @@ under <run>/evidence/FEATURE/NAME.json.""",
     lp.add_argument("--api-key-file")
     lp.add_argument(
         "--no-validate", action="store_true", help="skip the one-call validation"
+    )
+    lp.add_argument(
+        "--print-model",
+        action="store_true",
+        help="print only the active profile's model (it differs through the proxy)",
     )
     ls = llm_sub.add_parser(
         "set",
@@ -6029,16 +6635,29 @@ Without --body-json agent fields, the agent comes from GET /api/settings
   {CLI} fixture canvas-app --name qa-backend --backend ok   # plus backend/linux.tar.gz with its sha256 in the manifest
   {CLI} fixture http-sink --name telemetry          # records every request; `sink read --name telemetry`
   {CLI} fixture http-sink --name creds --body '{{"token": "qa"}}' --status 200
+  {CLI} fixture http-sink --name cloud --trajectory --refuse QA_WAF   # trajectory receiver behind a WAF
   {CLI} fixture llm-stub --name qa-stub --step 'tool:finish:{{"message":"done"}}'
   {CLI} fixture llm-stub --name qa-stub --step status:500      # rewrites the script of a running stub
+  {CLI} fixture llm-stub --name qa-slow --step 'hang:20:Slow title'   # replies 'Slow title' after 20 s
+  {CLI} fixture llm-stub --name qa-batch --step 'tools:[{{"tool":"terminal","args":{{"command":"true"}}}},{{"tool":"terminal","args":{{"command":"sleep 300"}}}}]'   # two parallel calls in one response
   {CLI} fixture llm-stub --name qa-quota --step 'status:429:{{"error":{{"message":"Quota exceeded","type":"insufficient_quota","code":"insufficient_quota"}}}}'
   {CLI} fixture list
 
 llm-stub is an OpenAI-compatible provider on 127.0.0.1 that answers each
-chat completion with the next scripted step (the last step repeats). Use it
+chat completion with the next scripted step (the last step repeats); a
+`tools:` step answers with several tool calls in one response (a parallel
+batch, ids `call_qa_<hex>_<index>`). Use it
 only for provider behavior a real model cannot produce on demand (errors,
 hangs, an exact tool call); happy paths use a real model. Its requests are
-readable with `sink read --name <stub>`.""",
+readable with `sink read --name <stub>`; each record holds the request's
+path, body and headers (`Authorization` and API-key headers left out).
+
+http-sink --trajectory answers as a trajectory receiver (protocol v1 in
+openhands-sdk/openhands/sdk/trajectory/README.md): per URL path, GET answers
+200 {{"acked_through": M}}, and POST ?first=N stores its rows and answers 200
+with the new M when N is M+1, else 409 with M. --refuse TEXT answers 403 with
+an HTML page to any request whose body contains TEXT, as an edge WAF does.
+With either, each record also holds the reply's `status`.""",
         cmd_fixture,
     )
     p.add_argument(
@@ -6055,10 +6674,20 @@ readable with `sink read --name <stub>`.""",
     p.add_argument("--status", type=int, default=200, help="http-sink reply status")
     p.add_argument("--body", help="http-sink reply body (JSON text)")
     p.add_argument(
+        "--trajectory",
+        action="store_true",
+        help="http-sink: answer as a trajectory receiver (acked_through per path)",
+    )
+    p.add_argument(
+        "--refuse",
+        metavar="TEXT",
+        help="http-sink: answer 403 (HTML) to a request whose body contains TEXT",
+    )
+    p.add_argument(
         "--step",
         action="append",
         metavar="STEP",
-        help="llm-stub script step: reply:TEXT[@usage=P,C] | tool:NAME:JSON | status:CODE[:JSON] | hang:SECONDS",
+        help="llm-stub script step: reply:TEXT[@usage=P,C] | tool:NAME:JSON | tools:JSON_LIST (parallel calls) | status:CODE[:JSON] | hang:SECONDS[:TEXT] (then reply TEXT)",
     )
 
     hp = commands.add_parser(

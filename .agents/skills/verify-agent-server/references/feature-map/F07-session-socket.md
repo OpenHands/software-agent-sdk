@@ -24,7 +24,10 @@ Routes: `WS /sockets/session/{conversation_id}`
 ## Sub-features
 
 - `F07.sync-first`: the first server frame is `{"type": "sync"}`; `from_seq` echoes `after_seq` (absent when live-only) and `through_seq` is the last on-disk `seq` (absent for an empty log).
+- `F07.sync-first-during-run`: while a run holds the conversation's state lock, `sync` is still the first frame; an `error` reply to an invalid frame sent right after connecting comes after it.
 - `F07.snapshot-transient`: every connection gets one `transient` frame with a `full_state` `ConversationStateUpdateEvent` and no `seq`, after `sync` (and after the replay when one ran); it is never persisted.
+- `F07.snapshot-compact-stats`: the `full_state` snapshot carries each LLM's aggregate stats (`accumulated_cost`, `accumulated_token_usage`) but not the per-call `costs`, `response_latencies` and `token_usages` lists, so it stays small however long the conversation runs; `GET /api/conversations/{id}` returns the same aggregates with empty per-call lists.
+- `F07.snapshot-no-skill-bodies`: the `full_state` snapshot and live `agent` state updates carry the agent with `agent_context.skills` emptied, so skill bodies never ride the socket live, while `GET /api/conversations/{id}?include_skills=true` and the stored event keep them.
 - `F07.full-replay`: `after_seq=-1` (or any value below it) replays every persisted event as `durable` frames with `seq` 0..`through_seq`, in order, once each, with the same ids REST returns.
 - `F07.seq-on-disk`: a durable frame's `seq` is the event's on-disk index, the `NNNNN` in `events/event-NNNNN-<event id>.json`.
 - `F07.resume-cursor`: `after_seq=k` replays exactly the events with `seq > k`; `after_seq=through_seq` replays nothing.
@@ -181,15 +184,21 @@ Preconditions:
     --duration 5 --expect-frames 4 --expect-open --save "F07.error-frame/invalid-$CID"
   control-agent-server state cat "evidence/F07.error-frame/invalid-$CID.json" \
     --check frames.1.direction eq sent --check frames.2.direction eq sent \
-    --check frames.5.frame.type eq error --check frames.5.frame.code eq ValidationError --check frames.5.frame.detail contains role \
-    --check frames.6.frame.type eq error --check frames.6.frame.code eq ValidationError
+    --check frames.3.kind eq sync --check frames.4.kind eq transient:ConversationStateUpdateEvent \
+    --check frames.5.kind eq error --check frames.6.kind eq error --check summary.kinds.error eq 2
+  python3 -c 'import json, sys; print(json.dumps([f["frame"] for f in json.load(open(sys.argv[1]))["frames"] if f.get("kind") == "error"]))' \
+    "$AGENT_SERVER_VERIFY_RUN/evidence/F07.error-frame/invalid-$CID.json" \
+    | control-agent-server assert --check . len-eq 2 --check 0.code eq ValidationError --check 0.detail contains role --check 1.code eq ValidationError
   control-agent-server api GET "/api/conversations/$CID/events/count" --check . eq 5
   ```
-  Exactly four frames in five seconds: after `sync` and the snapshot come two
-  `error` frames (`ValidationError`, the first naming the missing `role`),
-  and nothing else; the second `error` shows the socket survived the first,
+  Exactly four frames in five seconds: `sync`, the snapshot and two `error`
+  frames (`ValidationError`, the first naming the missing `role`), and
+  nothing else; the second `error` shows the socket survived the first,
   it is still open at the end, and nothing was persisted. The saved capture
-  lists the two sent frames first, right after the `opened` entry (`frames.1` and `frames.2`).
+  lists the two sent frames first, right after the `opened` entry (`frames.1` and `frames.2`),
+  then the replies in arrival order: `sync`, the snapshot, then both `error`
+  frames. The server holds error replies until `sync` (and any replay and the
+  snapshot) has been sent, so an `error` never precedes `sync`.
 - **Non-JSON and binary frames (`F07.error-non-json`).** The CLI's `--send`
   only takes JSON, so a short `websockets` program sends the raw frames.
   ```sh
@@ -208,6 +217,7 @@ Preconditions:
   types = [f["type"] for f in frames]
   codes = [f.get("code") for f in frames if f["type"] == "error"]
   print("types", types, "codes", codes)
+  # Arrival order: sync and the snapshot always come before any error reply.
   assert types == ["sync", "transient", "error", "error", "error"], types
   assert codes[0] == "JSONDecodeError" and codes[2] == "ValidationError", codes
   print("QA_OK")
@@ -215,20 +225,23 @@ Preconditions:
   control-agent-server exec --expect-output QA_OK --save "F07.error-non-json/raw-$CID" -- .venv/bin/python "$AGENT_SERVER_VERIFY_RUN/fixtures/qa-f07-raw-frames.py" "$CID"
   control-agent-server api GET "/api/conversations/$CID/events/count" --check . eq 5
   ```
-  Three `error` frames in order: `JSONDecodeError` for the text, one for the
-  binary frame (today `KeyError` `'text'`), and `ValidationError` for `{}`,
-  which also proves the socket survived the first two.
+  Exactly `sync`, the snapshot and three `error` frames, in that order:
+  `JSONDecodeError` for the text, one for the binary frame (today `KeyError`
+  `'text'`), and `ValidationError` for `{}`, which also proves the socket
+  survived the first two. The errors were all sent before `sync` was ready,
+  and still arrive after it.
 - **Non-user role (`F07.reject-non-user`).** Send an `assistant` message.
   ```sh
   control-agent-server ws listen "/sockets/session/$CID" --send '{"role":"assistant","content":[{"type":"text","text":"QA_F07_ROLE"}]}' \
     --duration 5 --expect-frames 3 --expect-open --save "F07.reject-non-user/assistant-$CID"
   control-agent-server state cat "evidence/F07.reject-non-user/assistant-$CID.json" \
+    --check frames.1.direction eq sent --check frames.2.kind eq sync --check frames.3.kind eq transient:ConversationStateUpdateEvent \
     --check frames.4.frame.type eq error --check frames.4.frame.detail contains 'Only user messages are allowed'
   control-agent-server api GET "/api/conversations/$CID/events/count" --check . eq 5
   control-agent-server api GET "/api/conversations/$CID" --check execution_status eq idle
   ```
   `sync`, the snapshot and one `error` frame (code `AssertionError` today),
-  nothing more; no new event, and the agent does not run (the conversation
+  in that order, nothing more; no new event, and the agent does not run (the conversation
   is still `idle`).
 - **Redundant auth frame (`F07.auth-frame-ignored`).** Authenticate with the
   header, then also send an auth frame, as a client that does both would,
@@ -239,13 +252,16 @@ Preconditions:
     --send '{"content":"QA_F07_AFTER_AUTH"}' --duration 5 --expect-frames 3 --expect-kind error --expect-open \
     --save "F07.auth-frame-ignored/redundant-$CID"
   control-agent-server state cat "evidence/F07.auth-frame-ignored/redundant-$CID.json" \
-    --check frames.3.frame.type eq sync --check frames.4.frame.type eq transient \
-    --check frames.5.frame.type eq error --check frames.5.frame.code eq ValidationError \
-    --check frames.5.frame.detail contains QA_F07_AFTER_AUTH --check frames.6.direction ne received
+    --check frames.1.direction eq sent --check frames.2.direction eq sent \
+    --check frames.3.kind eq sync --check frames.4.kind eq transient:ConversationStateUpdateEvent \
+    --check frames.5.kind eq error --check summary.kinds.error eq 1
+  python3 -c 'import json, sys; print(json.dumps([f["frame"] for f in json.load(open(sys.argv[1]))["frames"] if f.get("kind") == "error"]))' \
+    "$AGENT_SERVER_VERIFY_RUN/evidence/F07.auth-frame-ignored/redundant-$CID.json" \
+    | control-agent-server assert --check . len-eq 1 --check 0.code eq ValidationError --check 0.detail contains QA_F07_AFTER_AUTH
   control-agent-server api GET "/api/conversations/$CID/events/count" --check . eq 5
   ```
   `sync`, the snapshot and exactly one `error` frame (`ValidationError`,
-  quoting `QA_F07_AFTER_AUTH`) arrive: the reply to the invalid frame, which
+  quoting `QA_F07_AFTER_AUTH`) arrive, in that order: the reply to the invalid frame, which
   the server reads after the auth frame. The auth frame itself got no reply
   (the same frame is a `ValidationError` if it reaches `Message`
   validation, as in `F07.error-frame`, which would make two `error`
@@ -446,6 +462,72 @@ Preconditions:
   ```
   The replay carries the durable reply (its id is `ITEM`) and no progress
   frame of any kind.
+- **Compact snapshot stats (`F07.snapshot-compact-stats`).**
+  Reconnect live-only to the streamed conversation, which has made one
+  model call, and read its snapshot's stats for the agent's LLM (usage id
+  `default`), then the same conversation's REST `ConversationInfo`.
+
+  Requires: `F07.progress-frames`
+  ```sh
+  control-agent-server ws listen "/sockets/session/$SID" --count 2 --save "F07.snapshot-compact-stats/live-$SID"
+  control-agent-server state cat "evidence/F07.snapshot-compact-stats/live-$SID.json" \
+    --check frames.2.frame.event.key eq full_state \
+    --check frames.2.frame.event.value.stats.usage_to_metrics.default.accumulated_token_usage.prompt_tokens gt 0
+  control-agent-server state cat "evidence/F07.snapshot-compact-stats/live-$SID.json" \
+    --check frames.2.frame.event.value.stats.usage_to_metrics.default.accumulated_cost exists \
+    --check frames.2.frame.event.value.stats.usage_to_metrics.default.response_latencies missing \
+    --check frames.2.frame.event.value.stats.usage_to_metrics.default.token_usages missing \
+    --check frames.2.frame.event.value.stats.usage_to_metrics.default.costs missing
+  control-agent-server api GET "/api/conversations/$SID" --expect 200 --save "F07.snapshot-compact-stats/info-$SID" \
+    --check stats.usage_to_metrics.default.accumulated_token_usage.prompt_tokens gt 0 \
+    --check stats.usage_to_metrics.default.costs len-eq 0 \
+    --check stats.usage_to_metrics.default.response_latencies len-eq 0 \
+    --check stats.usage_to_metrics.default.token_usages len-eq 0
+  ```
+  Expected: the snapshot keeps the aggregates (prompt tokens above 0, an
+  `accumulated_cost`) and drops the per-call lists, as the incremental
+  `stats` updates do (`use_snapshot`), so its size does not grow with the
+  number of model calls and a long conversation's snapshot stays under the
+  4 MiB frame cap. `GET /api/conversations/{id}` (and search) keeps the same
+  `stats` schema with the aggregates and empty per-call lists. The
+  conversation's `base_state.json` still keeps every per-call entry; only
+  the wire payloads are compact. The legacy events socket's snapshot (F06)
+  is built the same way.
+- **Snapshot without skill bodies (`F07.snapshot-no-skill-bodies`).** A
+  conversation whose agent carries an inline skill (a placeholder model, never
+  run): read its live-only snapshot, then switch its LLM (F09's route) while a
+  capture is open, and compare with the stored state.
+  ```sh
+  KLLM='"llm": {"model": "openai/qa-placeholder", "api_key": "qa-placeholder", "base_url": "http://127.0.0.1:9/v1", "num_retries": 0}'
+  KID=$(control-agent-server conversation start --no-autotitle --print-id --body-json \
+    '{"agent_settings": {"agent_kind": "openhands", '"$KLLM"', "tools": [], "agent_context": {"skills": [{"name": "qa-f07-skill", "content": "QA_F07_SKILL_BODY", "trigger": null}]}}}')
+  control-agent-server api GET "/api/conversations/$KID" --query include_skills=true --expect 200 \
+    --check agent.agent_context.skills.0.name eq qa-f07-skill --check agent.agent_context.skills.0.content eq QA_F07_SKILL_BODY
+  control-agent-server ws listen "/sockets/session/$KID" --count 2 --save "F07.snapshot-no-skill-bodies/live-$KID"
+  control-agent-server state cat "evidence/F07.snapshot-no-skill-bodies/live-$KID.json" --not-contains QA_F07_SKILL_BODY \
+    --check frames.2.frame.event.key eq full_state --check frames.2.frame.event.value.agent.agent_context exists \
+    --check frames.2.frame.event.value.agent.agent_context.skills len-eq 0
+  control-agent-server ws start "/sockets/session/$KID" --name "qa-f07-skills-$KID"
+  control-agent-server ws read "qa-f07-skills-$KID" --wait 10 --contains '"key": "full_state"' --expect-min 1
+  control-agent-server api POST "/api/conversations/$KID/switch_llm" --expect 200 --check success eq true \
+    --json '{"llm": {"model": "openai/qa-placeholder-2", "api_key": "qa-placeholder", "base_url": "http://127.0.0.1:9/v1", "num_retries": 0, "usage_id": "qa-f07-switched"}}'
+  control-agent-server ws stop "qa-f07-skills-$KID" --wait 10 --kinds durable:ConversationStateUpdateEvent --contains '"key": "agent"' \
+    --expect-min 1 --save "F07.snapshot-no-skill-bodies/agent-$KID"
+  control-agent-server state cat "evidence/F07.snapshot-no-skill-bodies/agent-$KID.json" --not-contains QA_F07_SKILL_BODY \
+    --check frames.3.frame.type eq durable --check frames.3.frame.event.key eq agent \
+    --check frames.3.frame.event.value.llm.model eq openai/qa-placeholder-2 --check frames.3.frame.event.value.agent_context.skills len-eq 0
+  control-agent-server api GET "/api/conversations/$KID" --query include_skills=true --expect 200 \
+    --check agent.llm.model eq openai/qa-placeholder-2 --check agent.agent_context.skills.0.content eq QA_F07_SKILL_BODY \
+    --save "F07.snapshot-no-skill-bodies/info-$KID"
+  control-agent-server api GET "/api/conversations/$KID/events/search" --expect 200 --check items len-eq 1 \
+    --check items.0.key eq agent --check items.0.value.agent_context.skills.0.content eq QA_F07_SKILL_BODY
+  ```
+  The conversation holds the skill (REST with `include_skills=true`), yet
+  the snapshot's agent has `agent_context.skills: []` and no frame of either
+  capture contains the body. The `switch_llm` publishes the new agent as a
+  durable `agent` update (seq 0, the conversation's only event), whose live
+  frame also has an empty skill list next to the new model. Nothing is lost:
+  the conversation and the stored event keep the skill with its body.
 - **Interrupted stream (`F07.item-aborted`).** Start a streamed
   deepseek-flash answer that takes tens of seconds (counting to 3000), wait
   until its `delta` frames flow on a background capture, then interrupt the
@@ -628,7 +710,7 @@ Preconditions:
   holds one subscription of its own), every other one closes with 1013
   `Too many connections for this conversation`, and once they close a new
   socket is admitted.
-- **Deleting closes the socket (`F07.deleted-close`), known bug.**
+- **Deleting closes the socket (`F07.deleted-close`).**
   A client attached to a conversation that gets deleted should be told.
   A background capture is subscribed (its `full_state` snapshot arrived and
   it is open) before the DELETE; the DELETE, a 404 on REST and a 4004 for a
@@ -640,20 +722,42 @@ Preconditions:
   control-agent-server api DELETE "/api/conversations/$DEL" --expect 200 --save "F07.deleted-close/delete-$DEL"
   control-agent-server api GET "/api/conversations/$DEL" --expect 404
   control-agent-server ws listen "/sockets/session/$DEL" --duration 5 --expect-close 4004 --expect-frames 0
-  control-agent-server ws stop "del-$DEL" --save "F07.deleted-close/socket-$DEL" | control-agent-server assert --check close.code exists  # bug: value.opened eq true && value.stopped eq stopped && value.close missing
+  control-agent-server ws stop "del-$DEL" --save "F07.deleted-close/socket-$DEL" | control-agent-server assert --check close.code eq 4004
   ```
-  Correct behavior: the server closes the open socket (with any close code)
-  while it deletes the conversation; `EventService.close()` awaits
-  `PubSub.close()` before the DELETE answers, so the close has arrived by
-  the time the capture is stopped. Today the capture is still open with no
-  close frame (`close: null`) and nothing after the snapshot, although REST
-  answers 404 and a new socket gets 4004: `PubSub.close()` calls
-  `Subscriber.close()`, which `_SessionSubscriber` does not implement
-  (`pub_sub.py`, `session_socket.py`), so the client waits forever. The same
-  bug holds the legacy events socket open (`F06.ws-delete-close`).
+  The server closes the open socket with 4004 while it deletes the
+  conversation: `delete_conversation` calls `EventService.close_connections`,
+  which sends the frames already queued, closes the `_SessionSubscriber`'s
+  socket and stops its writer, before the DELETE answers, so the close has
+  arrived by the time the capture is stopped. The legacy events socket is
+  closed the same way (`F06.ws-delete-close`).
+
+- **Sync first while a run holds the lock (`F07.sync-first-during-run`).**
+  The loopback fixture requests a fixed seven-second terminal step. Send
+  an invalid message while that step holds the state lock and record both
+  replies before checking which arrived first.
+
+  Needs: `tmux`
+  ```sh
+  STEP=$(control-agent-server fixture llm-stub --name qa-f07-order --step 'tool:terminal:{"command":"sleep 7 && echo step-finished"}' --step 'reply:done' --print-path)
+  AGENT=$(jq -nc --arg url "$STEP/v1" '{agent:{llm:{model:"openai/qa-stub",api_key:"fixture",base_url:$url,num_retries:0},tools:[{name:"terminal"}]}}')
+  RUNC=$(control-agent-server conversation start --body-json "$AGENT" --no-autotitle --prompt 'Run the one local step.' --print-id)
+  control-agent-server conversation wait "$RUNC" --until running --timeout 40
+  control-agent-server api GET "/api/conversations/$RUNC/events/search" --query kind=ActionEvent --check items len-ge 1 --until-ok 40 --quiet
+  control-agent-server ws listen "/sockets/session/$RUNC" --send '{"role":"assistant","content":[{"type":"text","text":"fixture"}]}' --duration 12 --expect-kind error --save "F07.sync-first-during-run/order-$RUNC"
+  control-agent-server state cat "evidence/F07.sync-first-during-run/order-$RUNC.json" \
+    --check frames.1.direction eq sent --check frames.2.kind eq sync \
+    --check frames.3.kind eq transient:ConversationStateUpdateEvent --check frames.4.kind eq error
+  ```
+  The capture records opening and sending first. The first received frame
+  is `sync`, then the snapshot, then the rejection: the invalid frame is
+  read (and its `error` ready) at once, but subscribing waits for the state
+  lock until the step ends, and the server holds every error reply until
+  `sync` and the snapshot are sent. An `error` before `sync` is a defect.
 
 ## Gotchas
 
+- The 4 MiB frame cap of `F07.frame-too-large` applies to live delivery too, not only to replay: a socket open while a 5 MiB event is appended receives the events before it and then closes with 1013 `frame_too_large`, so later events never arrive on that socket; reconnecting with `after_seq` past the big event resumes. A client that does not reconnect past it loses the live stream ([#6934](https://github.com/OpenHands/software-agent-sdk/issues/6934), open).
+- The server reads a client's frames from the moment the socket is authenticated, before it has subscribed (which waits for the state lock), but it holds every `error` reply until `sync`, any replay and the snapshot have been sent. So `sync` is strictly the first frame on every connection, and `F07.error-frame`, `F07.error-non-json`, `F07.reject-non-user`, `F07.auth-frame-ignored` and `F07.sync-first-during-run` read frames at fixed positions; an `error` ahead of `sync` is a defect.
 - Neither the SDK nor the TypeScript client uses this socket yet, so a
   regression here breaks no shipped consumer's tests; only these recipes and
   `tests/agent_server/test_session_socket.py` notice.
@@ -738,3 +842,9 @@ Preconditions:
   POSTs above use `--quiet` to keep the map-run transcript small (`--expect`
   and `--check` still see the bodies); `--max-chars` only trims non-JSON
   response bodies.
+- Only frames published live are trimmed of skill bodies
+  (`F07.snapshot-no-skill-bodies`): a replay (`after_seq`) reads the stored
+  event, so the same durable `agent` update at the same `seq` carries
+  `agent_context.skills` with their bodies, as `GET .../events/search` does.
+  A client that needs the skills reads `GET /api/conversations/{id}?include_skills=true`.
+- Agent Canvas bundles Agent Server 1.62.0 by default, whose `full_state` snapshot still carries the per-call lists, so a very long conversation keeps closing with 1013 `frame_too_large` in Canvas until it pins a release that has `F07.snapshot-compact-stats` ([OpenHands/OpenHands#18935](https://github.com/OpenHands/OpenHands/issues/18935)).

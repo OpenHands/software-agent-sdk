@@ -7,13 +7,20 @@ default install dir is redirected), so nothing touches the real ~/.openhands.
 import json
 import shutil
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from openhands.agent_server.api import add_domain_error_handler
+from openhands.agent_server.config import Config, WebhookSpec
+from openhands.agent_server.dependencies import get_config
 from openhands.agent_server.plugins_router import plugins_router
 from openhands.sdk.plugin import Plugin, PluginFetchError
 
@@ -37,7 +44,9 @@ def client(tmp_path: Path, monkeypatch) -> TestClient:
         "openhands.sdk.plugin.installed.DEFAULT_INSTALLED_PLUGINS_DIR", store
     )
     app = FastAPI()
+    add_domain_error_handler(app)
     app.include_router(plugins_router)
+    app.dependency_overrides[get_config] = lambda: Config()
     return TestClient(app)
 
 
@@ -348,3 +357,85 @@ def test_fetch_endpoint_invalid_expanded_source_is_structured_and_redacted(
         "message": "Invalid plugin source.",
     }
     assert secret_value not in resp.text
+
+
+CALLBACK_KEY = "fake-callback-key"
+
+
+@pytest.fixture
+def lookup_server():
+    """A server that answers a lookup only for the callback key, like Enterprise."""
+    answers: dict[str, str] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.headers.get("X-Callback-Key") != CALLBACK_KEY:
+                self.send_response(401)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(answers["value"].encode())
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", answers
+    server.shutdown()
+
+
+def _fetch_with_lookup(client: TestClient, lookup_url: str, webhooks):
+    app = cast(FastAPI, client.app)
+    app.dependency_overrides[get_config] = lambda: Config(webhooks=webhooks)
+    return client.post(
+        "/plugins/fetch",
+        json={
+            "source": "${SRC}",
+            "repo_path": "plugins/demo",
+            "secrets": {
+                "SRC": {
+                    "kind": "LookupSecret",
+                    "url": f"{lookup_url}/api/v1/webhooks/secrets",
+                }
+            },
+        },
+    )
+
+
+def test_fetch_redeems_a_lookup_secret_with_its_webhook_headers(
+    client: TestClient, tmp_path: Path, monkeypatch, lookup_server
+):
+    repo, sha = _make_git_plugin_repo(tmp_path)
+    monkeypatch.setattr(
+        "openhands.sdk.plugin.strict_fetch.DEFAULT_CACHE_DIR", tmp_path / "cache"
+    )
+    base_url, answers = lookup_server
+    answers["value"] = f"file://{repo}"
+    webhook = WebhookSpec(
+        base_url=f"{base_url}/api/v1/webhooks",
+        headers={"X-Callback-Key": CALLBACK_KEY},
+    )
+
+    resp = _fetch_with_lookup(client, base_url, [webhook])
+
+    assert resp.status_code == 200
+    assert resp.json()["resolved_ref"] == sha
+
+
+def test_fetch_sends_no_webhook_headers_to_another_server(
+    client: TestClient, tmp_path: Path, monkeypatch, lookup_server
+):
+    repo, _ = _make_git_plugin_repo(tmp_path)
+    base_url, answers = lookup_server
+    answers["value"] = f"file://{repo}"
+    other = WebhookSpec(
+        base_url="http://other.invalid/api/v1/webhooks",
+        headers={"X-Callback-Key": CALLBACK_KEY},
+    )
+
+    with pytest.raises(httpx.HTTPStatusError) as exc:
+        _fetch_with_lookup(client, base_url, [other])
+
+    assert exc.value.response.status_code == 401

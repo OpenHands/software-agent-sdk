@@ -6,11 +6,12 @@ plugins a conversation would load on its own (user directories, the project's
 `.agents/plugins` and `.openhands/plugins`, and enabled installed plugins),
 installs plugins from a local path or a git source into the server's store,
 enables, disables, refreshes and uninstalls them, and reads the plugins-only
-catalog of the public extensions marketplace. Enabled installed plugins are
+catalog of the public extensions marketplace (empty and marked `disabled`
+when the operator sets `OH_PUBLIC_CATALOG_ENABLED=false`). Enabled installed plugins are
 merged into every new conversation on its first message: their hooks run and
 their commands activate.
 
-Source: `openhands-agent-server/openhands/agent_server/plugins_router.py`, `openhands-agent-server/openhands/agent_server/plugins_service.py`, `openhands-sdk/openhands/sdk/plugin/`, `openhands-sdk/openhands/sdk/extensions/`, `openhands-sdk/openhands/sdk/marketplace/`, `clients/typescript/src/client/plugins-client.ts`
+Source: `openhands-agent-server/openhands/agent_server/plugins_router.py`, `openhands-agent-server/openhands/agent_server/plugins_service.py`, `openhands-agent-server/openhands/agent_server/catalog.py`, `openhands-sdk/openhands/sdk/plugin/`, `openhands-sdk/openhands/sdk/extensions/`, `openhands-sdk/openhands/sdk/marketplace/`, `clients/typescript/src/client/plugins-client.ts`
 
 Needs: `llm`, `git`, `node`, `network`
 
@@ -26,7 +27,8 @@ Routes: `POST /api/plugins`, `POST /api/plugins/fetch`, `POST /api/plugins/insta
 - `F26.auth`: every plugins route answers 401 without a valid session key and installs nothing.
 - `F26.catalog-project`: `POST /api/plugins` with a `project_dir` lists the plugins under its `.agents/plugins` and `.openhands/plugins` (also from the enclosing git root) with their skills, command skills and files; `load_project: false` or no `project_dir` lists none, and a request without a JSON body is 422.
 - `F26.catalog-user-precedence`: `load_user` lists the plugins under `~/.agents/plugins` and `$OH_PERSISTENCE_DIR/plugins`; a project plugin wins over a user plugin of the same name, and a user-directory plugin wins over an enabled installed plugin of the same name.
-- `F26.fetch-source`: strict fetch pins and describes a git plugin without installing it, reuses the pinned cache, and rejects an unknown ref, escaping subpath or missing secret with a typed 422 error.
+- `F26.fetch-source`: strict fetch pins and describes a git plugin without installing it, reuses the pinned cache, rejects an unknown ref, escaping subpath or missing secret with a typed 422 error, and reports a git host that fails (answers 502) as the retryable 502 `source_unavailable`, with or without a pinned ref. Same promise: `S08.strict-fetch`.
+- `F26.fetch-lookup-webhook-headers`: a `LookupSecret` in a strict fetch whose URL is under a configured webhook's `base_url` is redeemed with that webhook's headers (a header the secret sets itself wins); a `LookupSecret` anywhere else gets none of them.
 - `F26.install-local`: installing a local Claude Code layout plugin answers 200 with its metadata, skills and files, copies it into the store, records it in `.installed.json`, and the ambient catalog lists it (never the store itself).
 - `F26.install-agent-plugins`: a root `plugin.json` with the Agent Plugins `$schema` installs with its `skills/` and `dev.openhands/commands`; an object without `$schema` falls back to the Claude Code layout and infers metadata from its directory.
 - `F26.install-git`: installing from a `file://` git source with `repo_path` records the source, `repo_path` and the resolved commit, and copies only that subdirectory.
@@ -43,11 +45,13 @@ Routes: `POST /api/plugins`, `POST /api/plugins/fetch`, `POST /api/plugins/insta
 - `F26.uninstall`: uninstall removes the directory and the record; the single view, the list and the ambient catalog no longer show it, and a second uninstall is 404.
 - `F26.conversation-ambient`: a new conversation loads an enabled installed plugin on its first message: its `UserPromptSubmit` hook runs (a `HookExecutionEvent`, also on the events socket), its command skill activates, and its skills show in the conversation.
 - `F26.conversation-disabled`: a conversation started after the plugin was disabled loads neither its hook nor its skills, while the user-directory plugins still load.
-- `F26.conversation-resume-disabled`: after a restart, an existing conversation drops a since-disabled plugin entirely, its command as well as its hook.
+- `F26.conversation-resume-disabled`: after a restart, an existing conversation drops a since-disabled plugin entirely: its command, skills and hook, and the MCP server its `.mcp.json` added.
+- `F26.conversation-mcp-secret-over-env`: a `${VAR}` in an enabled plugin's `.mcp.json` takes the conversation secret of that name over the server's environment variable; without the secret the environment applies, and `${VAR:-default}` applies its default when neither exists. Same promise: `S08.secret-expansion`.
 - `F26.restart-persist`: installed plugins, their records and their enabled flags survive a restart.
 - `F26.marketplace-local`: against a local stand-in for the extensions repository, `GET /api/plugins/marketplace` lists only `./plugins/` entries (local contents for local entries, attach coordinates for git entries) with a fresh `installed` flag; a repository without a manifest gives an empty catalog that is not cached.
 - `F26.marketplace-cache`: a non-empty catalog is served from a per-process cache (a new upstream entry appears only after a restart; the 5-minute TTL itself is not waited out), while `installed` stays fresh.
 - `F26.ts-client`: every `PluginsClient` method of the TypeScript client works against the server, and errors surface as `HttpError` with the status and detail.
+- `F26.marketplace-disabled`: with `OH_PUBLIC_CATALOG_ENABLED=false` the marketplace answers `disabled: true` and no plugins although the clone lists some (the default server answers `disabled: false` with them); installing from an explicit source still works, and an unrecognised value keeps the catalog on.
 - `F26.marketplace-public`: against the real `OpenHands/extensions` repository, the catalog lists exactly its `./plugins/` entries, with their contents.
 
 ## How to get to it (agent POV)
@@ -61,9 +65,14 @@ Routes: `POST /api/plugins`, `POST /api/plugins/fetch`, `POST /api/plugins/insta
 - REST, strict fetch: `POST /api/plugins/fetch` accepts `source`, `ref`,
   `repo_path`, `secrets` and `timeout`, and returns the pinned cache path,
   resolved ref, source, manifest, skills and commands without installing or
-  enabling the plugin (`F26.fetch-source`). Source errors include typed
-  `detail.code` values with 422, 502 or 504 statuses. This route was added
-  in #5987; the pinned TypeScript client has no fetch wrapper yet.
+  enabling the plugin (`F26.fetch-source`). A `LookupSecret` whose URL is
+  under a configured webhook's `base_url` (`OH_WEBHOOKS_0_BASE_URL` and
+  `OH_WEBHOOKS_0_HEADERS`, or the config file's `webhooks`) is redeemed
+  with that webhook's headers
+  (`F26.fetch-lookup-webhook-headers`). Source errors carry a typed
+  `code` with 422 (`detail.code`), 502 or 504 (5xx bodies are rewritten, so
+  the code is in `exception`). The pinned TypeScript client has no fetch
+  wrapper.
 - REST, installed plugins: `POST /api/plugins/install` (`source`, `ref`,
   `repo_path`, `force`), `GET /api/plugins/installed`,
   `GET|PATCH|DELETE /api/plugins/installed/{plugin_name}` (`PATCH` takes
@@ -76,7 +85,9 @@ Routes: `POST /api/plugins`, `POST /api/plugins/fetch`, `POST /api/plugins/insta
   extensions clone at `$OH_PERSISTENCE_DIR/cache/skills/public-skills`
   (shared with the skills catalog, F25) and returns the `./plugins/` entries
   with attach coordinates (`source`, `ref`, `repo_path`), `installed`, and
-  `path`/`skills`/`files` when the entry is a directory of the clone.
+  `path`/`skills`/`files` when the entry is a directory of the clone, plus
+  `disabled` (`false` unless `OH_PUBLIC_CATALOG_ENABLED` is off, in which case
+  `plugins` is empty and nothing is fetched; `F26.marketplace-disabled`).
 - Conversations: `LocalConversation._ensure_plugins_loaded` merges enabled
   installed plugins, user-directory plugins and the workspace's project
   plugins into the agent on the first message or run. Second views:
@@ -90,13 +101,18 @@ Routes: `POST /api/plugins`, `POST /api/plugins/fetch`, `POST /api/plugins/insta
   `installPlugin`, `listInstalledPlugins`, `getInstalledPlugin`,
   `setPluginEnabled`, `uninstallPlugin`, `refreshPlugin` (also as
   `OpenHandsClient.plugins`); driven by `F26.ts-client`.
+  `PluginsClient.loadPluginForConversation(id, ref)` calls F09's
+  `load_plugin` route through a `ConversationClient` (driven by
+  `F34.load-plugin`).
 - Python SDK: no remote client for these routes; `openhands.sdk.plugin`
   (`install_plugin`, `list_installed_plugins`, `load_available_plugins`, ...)
   is the same code run in-process.
 - Configuration: `OH_PERSISTENCE_DIR` (store and caches) and `HOME`
   (`~/.agents/plugins`) are read at import, so set them before launch (the
   launcher makes both private to the run); `EXTENSIONS_REF` pins the public
-  repository ref.
+  repository ref. `OH_PUBLIC_CATALOG_ENABLED` (default on, read per request)
+  switches the marketplace off for both the plugins and the skills catalogs
+  (F25); the bullet launches a second server with `--env`.
 - Agent Canvas (context only): the plugins marketplace page installs and
   attaches plugins from the catalog.
 
@@ -284,6 +300,14 @@ Preconditions:
   control-agent-server api POST /api/plugins/fetch \
     --json "$(jq -cn --arg source "file://$FETCH_SOURCE" '{source:$source,ref:"qa-no-such-ref",repo_path:"plugins/qa-f26-fetch-plugin"}')" \
     --expect 422 --check detail.code eq ref_not_found --save F26.fetch-source/unknown-ref
+  DOWN=$(control-agent-server fixture http-sink --name qa-f26-git-502 --status 502 --print-path)
+  control-agent-server api POST /api/plugins/fetch --json "$(jq -cn --arg source "$DOWN/qa-f26.git" '{source:$source}')" \
+    --expect 502 --check exception contains "'code': 'source_unavailable'" --check exception contains 'returned error: 502' \
+    --save F26.fetch-source/host-502-unpinned
+  control-agent-server api POST /api/plugins/fetch --json "$(jq -cn --arg source "$DOWN/qa-f26.git" '{source:$source,ref:"v1"}')" \
+    --expect 502 --check exception contains "'code': 'source_unavailable'" --check exception contains 'returned error: 502' \
+    --save F26.fetch-source/host-502-pinned
+  control-agent-server sink read --name qa-f26-git-502 --expect-min 2
   control-agent-server api POST /api/plugins/fetch \
     --json "$(jq -cn --arg source "file://$FETCH_SOURCE" --arg ref "$FETCH_SHA" '{source:$source,ref:$ref,repo_path:"../outside"}')" \
     --expect 422 --check detail.code eq repo_path_not_found --save F26.fetch-source/outside
@@ -294,7 +318,54 @@ Preconditions:
   Fetch returns a pinned cache path, manifest, skill names and command names;
   repeating the same SHA reuses that path. An unknown ref and an escaping
   subpath fail with typed errors, and a missing source secret is rejected
-  before git runs. None of these calls installs or enables the plugin.
+  before git runs. A git host that answers 502 (an `http-sink` stand-in that
+  answers every request with 502, so git does reach it) is
+  `source_unavailable` with status 502 whether or not a ref is pinned: the
+  ref was never looked at, so a client may retry. None of these calls installs or enables the plugin.
+- **Fetch secrets redeemed with the webhook's headers (`F26.fetch-lookup-webhook-headers`).**
+  A second server is launched with one webhook (an `http-sink` stand-in for
+  the Cloud server that issued the sandbox) whose headers carry a callback
+  key. The caller fetches a git plugin whose `ref` is `${QA_F26_REF}`, a
+  `LookupSecret` served by that webhook's server, without sending the key;
+  then once with a header of its own, and once with the same secret served
+  by another host.
+  ```sh
+  LK_SRC=$(control-agent-server fixture git-source --name qa-f26-lookup --print-path)
+  LK_SHA=$(git -C "$LK_SRC" rev-parse HEAD)
+  LK_HOOK=$(control-agent-server fixture http-sink --name qa-f26-lookup-hook --body "$LK_SHA" --print-path)
+  LK_OTHER=$(control-agent-server fixture http-sink --name qa-f26-lookup-other --body "$LK_SHA" --print-path)
+  LKRUN=$(control-agent-server launch --new --name f26-lookup --print-run \
+    --config-json "$(jq -cn --arg u "$LK_HOOK" '{webhooks:[{base_url:$u,headers:{"X-QA-Callback-Key":"qa-f26-callback","X-QA-Owner":"webhook"}}]}')")
+  trap 'control-agent-server stop --run "$LKRUN" >/dev/null' EXIT
+  lk_body() { jq -cn --arg s "file://$LK_SRC" --arg u "$1" --argjson h "$2" \
+    '{source:$s,ref:"${QA_F26_REF}",repo_path:"plugins/qa-f26-lookup-plugin",secrets:{QA_F26_REF:{kind:"LookupSecret",url:$u,headers:$h}}}'; }
+  control-agent-server api POST /api/plugins/fetch --run "$LKRUN" --json "$(lk_body "$LK_HOOK/secrets/qa-ref" '{}')" --expect 200 \
+    --check resolved_ref eq "$LK_SHA" --check manifest.name eq qa-f26-lookup-plugin --save F26.fetch-lookup-webhook-headers/webhook-secret
+  control-agent-server sink read --name qa-f26-lookup-hook --path /secrets/qa-ref --contains '"X-QA-Callback-Key": "qa-f26-callback"' \
+    --expect-min 1 --save F26.fetch-lookup-webhook-headers/lookup-with-webhook-headers
+  control-agent-server api POST /api/plugins/fetch --run "$LKRUN" --json "$(lk_body "$LK_HOOK/secrets/qa-own" '{"X-QA-Owner": "secret"}')" \
+    --expect 200 --check resolved_ref eq "$LK_SHA"
+  control-agent-server sink read --name qa-f26-lookup-hook --path /secrets/qa-own --contains '"X-QA-Owner": "secret"' --expect-min 1
+  control-agent-server sink read --name qa-f26-lookup-hook --path /secrets/qa-own --contains '"X-QA-Callback-Key": "qa-f26-callback"' --expect-min 1
+  control-agent-server sink read --name qa-f26-lookup-hook --path /secrets/qa-own --contains '"X-QA-Owner": "webhook"' --expect-max 0
+  control-agent-server api POST /api/plugins/fetch --run "$LKRUN" --json "$(lk_body "$LK_OTHER/secrets/qa-ref" '{}')" --expect 200 \
+    --check resolved_ref eq "$LK_SHA"
+  control-agent-server sink read --name qa-f26-lookup-other --path /secrets/qa-ref --expect-min 1
+  control-agent-server sink read --name qa-f26-lookup-other --contains qa-f26-callback --expect-max 0 \
+    --save F26.fetch-lookup-webhook-headers/other-host
+  control-agent-server stop --run "$LKRUN"
+  ```
+  Each fetch resolves `${QA_F26_REF}` to the commit the sink answers and
+  pins it. The lookup under the webhook's `base_url` arrives with the
+  webhook's `X-QA-Callback-Key`, which the caller never sent: the server
+  vouches for itself with its own credential. A header the secret already
+  sets (`X-QA-Owner: secret`) is kept over the webhook's, while the
+  webhook's other headers are still added. The same secret served by
+  another host arrives without the callback key, so the credential goes
+  only to the server that issued it. A URL matches when it starts with the
+  webhook's `base_url` followed by `/`. Of the plugin routes, only
+  `POST /api/plugins/fetch` adds webhook headers to its secrets
+  (`with_webhook_headers` in `plugins_service.py`).
 - **Agent Plugins layout (`F26.install-agent-plugins`).** Install a root
   `plugin.json` with the Agent Plugins `$schema`, then the same manifest
   without it.
@@ -664,7 +735,7 @@ Preconditions:
   first `full_state` frame embeds hook configuration); the same reads with
   the plugin enabled match in `F26.conversation-ambient`. The plugin stays
   disabled.
-- **Resume after disabling (`F26.conversation-resume-disabled`), known bug.**
+- **Resume after disabling (`F26.conversation-resume-disabled`).**
   Install and enable the plugin (`force`, so the bullet also runs alone with
   `map run --only`), let a conversation load it with a plain prompt, disable
   the plugin, restart the server, and send the command, for the first time,
@@ -672,9 +743,18 @@ Preconditions:
   ```sh
   control-agent-server api POST /api/plugins/install --json '{"source": "'"$PL"'", "force": true}' --expect 200
   control-agent-server api PATCH /api/plugins/installed/qa-f26-inst --json '{"enabled": true}' --expect 200
+  PMC=$(control-agent-server fixture plugin --name qa-f26-mcpplug --print-path)
+  MCPR=$(control-agent-server fixture mcp-server --name qa-f26-mcp | jq -c .mcp_server)
+  printf '{"mcpServers": {"qa-f26-mcp": %s}}\n' "$MCPR" > "$PMC/.mcp.json"
+  control-agent-server api POST /api/plugins/install --json '{"source": "'"$PMC"'", "force": true}' --expect 200 --check enabled eq true
   CIDR=$(control-agent-server conversation start --tools none --no-autotitle --prompt 'Reply with the single word: ok' --wait --timeout 240 --print-id)
   control-agent-server conversation events "$CIDR" --kinds HookExecutionEvent --contains QA_F26_INST_HOOK --expect-count 1
+  control-agent-server api GET "/api/conversations/$CIDR" --query include_skills=true --expect 200 --check agent.mcp_config.qa-f26-mcp.command exists \
+    --check agent.agent_context.skills contains '"name": "qa-f26-mcpplug-skill"' --quiet --save F26.conversation-resume-disabled/before
+  control-agent-server state cat base_state.json --conversation "$CIDR" --check ambient_plugin_mcp_servers contains qa-f26-mcp \
+    --check ambient_plugin_skills contains qa-f26-inst:qa-hello
   control-agent-server api PATCH /api/plugins/installed/qa-f26-inst --json '{"enabled": false}' --expect 200
+  control-agent-server api PATCH /api/plugins/installed/qa-f26-mcpplug --json '{"enabled": false}' --expect 200
   control-agent-server restart
   control-agent-server ws start "/sockets/events/$CIDR" --name qa-f26-resume --duration 300
   control-agent-server conversation send "$CIDR" --text '/qa-f26-inst:qa-hello' --wait --timeout 240
@@ -682,23 +762,84 @@ Preconditions:
   control-agent-server ws read qa-f26-resume --kinds MessageEvent --contains '"text": "/qa-f26-inst:qa-hello"' --expect-min 1 --wait 30
   control-agent-server ws read qa-f26-resume --kinds HookExecutionEvent --contains QA_F26_INST_HOOK --expect-none
   control-agent-server ws stop qa-f26-resume --kinds MessageEvent --contains '"activated_skills": ["qa-f26-inst:qa-hello"]' --expect-none \
-    --save F26.conversation-resume-disabled/frames  # bug: matching ge 1
+    --save F26.conversation-resume-disabled/frames
   control-agent-server api GET "/api/conversations/$CIDR" --query include_skills=true --expect 200 \
-    --check agent.agent_context.skills not-contains qa-f26-inst --save F26.conversation-resume-disabled/conversation  # bug: status eq 200 && response.body.agent.agent_context.skills contains qa-f26-inst
+    --check agent.agent_context.skills not-contains qa-f26-inst --check agent.agent_context.skills not-contains qa-f26-mcpplug \
+    --check agent.mcp_config.qa-f26-mcp missing --save F26.conversation-resume-disabled/conversation
+  control-agent-server state cat base_state.json --conversation "$CIDR" --check ambient_plugin_mcp_servers len-eq 0 \
+    --check ambient_plugin_skills not-contains qa-f26-inst
+  control-agent-server api DELETE /api/plugins/installed/qa-f26-mcpplug --expect 200
   ```
   The conversation loaded the plugin before it was disabled (its hook ran
   for the prompt). Ambient plugins are not pinned to a conversation; on
   resume they are "re-discovered from disk / current enabled state"
-  (`LocalConversation._ensure_plugins_loaded`), so the resumed turn should
-  behave like `F26.conversation-disabled`. It does run the user hook and not
-  the disabled plugin's hook, but the disabled plugin's command still
-  activates (`activated_skills: ["qa-f26-inst:qa-hello"]` on the user
-  message, the first marked check), and the agent context still lists its
-  skills (the second): they were merged into the agent and persisted in
-  `base_state.json`, so only its hooks follow the current state (by the same
-  path, read from source and not driven here, its MCP servers stay too). The command is sent here for the
+  (`LocalConversation._ensure_plugins_loaded`), so the resumed turn
+  behaves like `F26.conversation-disabled`: the user hook runs, the disabled
+  plugin's hook does not, its command does not activate (no
+  `activated_skills: ["qa-f26-inst:qa-hello"]` on the user message), and the
+  agent context lists none of its skills. Ambient contributions are merged
+  into the agent persisted in `base_state.json`, so the conversation records
+  their skill and MCP server names and drops them after successful discovery.
+  A failed scan preserves the previous contributions and ownership record.
+  A second plugin, `qa-f26-mcpplug`, adds the stdio MCP server `qa-f26-mcp`
+  through its `.mcp.json`: before the restart the conversation's
+  `agent.mcp_config` has it and `base_state.json` records it in
+  `ambient_plugin_mcp_servers` (with the skills in `ambient_plugin_skills`;
+  neither field is in the REST view); after the plugin is disabled and the
+  conversation resumes, `agent.mcp_config` no longer has it and both records
+  hold only what is still enabled. The drop happens when the conversation
+  loads its plugins on the first resumed message, which is why the recipe
+  sends one before it reads the agent. That plugin is uninstalled at the end.
+  Read from source and not driven here: explicit replacement agents start with no inherited ownership, and legacy
+  conversations without a record retain unidentifiable contributions rather
+  than deleting caller content by name. The command is sent here for the
   first time because a keyword skill activates once per conversation
   (`activated_knowledge_skills`). The plugin stays disabled.
+- **Conversation secret over the server's environment (`F26.conversation-mcp-secret-over-env`).**
+  A second server is launched with `QA_F26_TOKEN` and `QA_F26_HOSTONLY` in
+  its environment. A plugin installed there adds a stdio MCP server whose
+  `.mcp.json` `env` maps `QA_F26_TOKEN=${QA_F26_TOKEN}`,
+  `QA_F26_HOSTONLY=${QA_F26_HOSTONLY}` and
+  `QA_F26_DFLT=${QA_F26_NOPE:-qa-f26-default}`; the server's command is a
+  shell that writes the three values it received to a file, then starts
+  the fixture MCP server. One conversation has a `QA_F26_TOKEN` secret, the
+  next has none.
+  ```sh
+  ENVRUN=$(control-agent-server launch --new --name f26-env --print-run \
+    --env QA_F26_TOKEN=qa-f26-host-token --env QA_F26_HOSTONLY=qa-f26-host-only)
+  trap 'control-agent-server stop --run "$ENVRUN" >/dev/null' EXIT
+  control-agent-server llm preset deepseek --run "$ENVRUN"
+  SEEN="$ENVRUN/fixtures/qa-f26-env-seen"
+  PENV=$(control-agent-server fixture plugin --run "$ENVRUN" --name qa-f26-envplug --print-path)
+  MENV=$(control-agent-server fixture mcp-server --run "$ENVRUN" --name qa-f26-envmcp | jq -c .mcp_server)
+  jq -n --argjson m "$MENV" --arg out "$SEEN" '{mcpServers: {"qa-f26-envmcp": {command: "sh",
+    args: (["-c", "printf \"%s|%s|%s\" \"$QA_F26_TOKEN\" \"$QA_F26_HOSTONLY\" \"$QA_F26_DFLT\" > \"$0\"; exec \"$@\"", $out, $m.command] + $m.args),
+    env: {QA_F26_TOKEN: "${QA_F26_TOKEN}", QA_F26_HOSTONLY: "${QA_F26_HOSTONLY}", QA_F26_DFLT: "${QA_F26_NOPE:-qa-f26-default}"}}}}' > "$PENV/.mcp.json"
+  control-agent-server api POST /api/plugins/install --run "$ENVRUN" --json "$(jq -cn --arg s "$PENV" '{source:$s}')" --expect 200 \
+    --check enabled eq true
+  CIDS=$(control-agent-server conversation start --run "$ENVRUN" --tools none --no-autotitle --secret QA_F26_TOKEN=qa-f26-secret-token \
+    --prompt 'Reply with the single word: ok' --wait --timeout 240 --print-id)
+  control-agent-server api GET "/api/conversations/$CIDS" --run "$ENVRUN" --expect 200 --check agent.mcp_config.qa-f26-envmcp.command eq sh \
+    --quiet --save F26.conversation-mcp-secret-over-env/with-secret
+  control-agent-server assert --value "$(cat "$SEEN")" --check . eq 'qa-f26-secret-token|qa-f26-host-only|qa-f26-default'
+  rm "$SEEN"
+  CIDN=$(control-agent-server conversation start --run "$ENVRUN" --tools none --no-autotitle \
+    --prompt 'Reply with the single word: ok' --wait --timeout 240 --print-id)
+  control-agent-server api GET "/api/conversations/$CIDN" --run "$ENVRUN" --expect 200 --check agent.mcp_config.qa-f26-envmcp.command eq sh \
+    --quiet --save F26.conversation-mcp-secret-over-env/without-secret
+  control-agent-server assert --value "$(cat "$SEEN")" --check . eq 'qa-f26-host-token|qa-f26-host-only|qa-f26-default'
+  control-agent-server stop --run "$ENVRUN"
+  ```
+  With the secret, the MCP server receives `qa-f26-secret-token` although
+  the server's own environment has `QA_F26_TOKEN=qa-f26-host-token`; the
+  placeholder with no secret takes the environment's value, and the one
+  with neither takes its default. Without the secret, `QA_F26_TOKEN` comes
+  from the environment. Plugin loading leaves every `${VAR}` in `.mcp.json`
+  for the conversation's expansion, which tries the conversation's secrets,
+  then the server's environment, then the default
+  (`ClaudeCodePluginFormat` loads with `expand_env=False`). The REST view
+  of `agent.mcp_config` leaves out the server's `env`, so the values are
+  read from what the MCP server received.
 - **Persistence across a restart (`F26.restart-persist`).** Disable
   `qa-f26-inst` (a no-op after the previous bullets), restart, read the store
   back, then re-enable the plugin.
@@ -723,7 +864,11 @@ Preconditions:
 - **Marketplace against a local stand-in (`F26.marketplace-local`).** Read
   the catalog while the stand-in has no manifest, then commit a manifest with
   a local plugin, a standalone skill and a plugin in another repository, read
-  it again, and install the local entry from its coordinates.
+  it again, and install the local entry from its coordinates. The entry in
+  another repository reads `installed: true` because `F26.install-git`
+  installed a plugin of that name.
+
+  Requires: `F26.install-git`
   ```sh
   control-agent-server api GET /api/plugins/marketplace --expect 200 --check plugins len-eq 0 --save F26.marketplace-local/no-manifest
   test -d "$PUB/.git"
@@ -833,6 +978,39 @@ Preconditions:
   lists the stand-in's three plugins, uninstall answers its message, and the
   errors reject with an `HttpError` whose `status` (and `detail`) are the
   server's. The server-side reads confirm the plugin is gone.
+- **Catalog switched off (`F26.marketplace-disabled`).** The run's catalog
+  is the default; a second server launched with
+  `OH_PUBLIC_CATALOG_ENABLED=false` gets its own clone of the stand-in, reads
+  the catalog, installs a plugin from that clone directly, and is restarted
+  with an unrecognised value.
+
+  Requires: `F26.marketplace-local`
+  ```sh
+  control-agent-server api GET /api/plugins/marketplace --expect 200 --check disabled eq false --check plugins len-ge 1 \
+    --check plugins.0.name eq qa-f26-pub --save F26.marketplace-disabled/default
+  NOCAT=$(control-agent-server launch --new --name f26-nocat --env OH_PUBLIC_CATALOG_ENABLED=false --print-run)
+  trap 'control-agent-server stop --run "$NOCAT" >/dev/null' EXIT
+  NOCAT_CLONE="$NOCAT/home/.openhands/cache/skills/public-skills"
+  git clone -q "$E" "$NOCAT_CLONE"
+  grep -q '"name": "qa-f26-pub"' "$NOCAT_CLONE/.plugin/marketplace.json"
+  control-agent-server api GET /api/plugins/marketplace --run "$NOCAT" --expect 200 --check disabled eq true --check plugins len-eq 0 \
+    --save F26.marketplace-disabled/disabled
+  control-agent-server api POST /api/plugins/install --run "$NOCAT" --json '{"source": "'"$NOCAT_CLONE/plugins/qa-f26-pub"'"}' --expect 200 \
+    --check name eq qa-f26-pub
+  control-agent-server api GET /api/plugins/installed/qa-f26-pub --run "$NOCAT" --expect 200 --check enabled eq true
+  control-agent-server api GET /api/plugins/marketplace --run "$NOCAT" --expect 200 --check disabled eq true --check plugins len-eq 0
+  control-agent-server restart --run "$NOCAT" --reset-config --env OH_PUBLIC_CATALOG_ENABLED=maybe
+  control-agent-server api GET /api/plugins/marketplace --run "$NOCAT" --expect 200 --check disabled eq false \
+    --check plugins.0.name eq qa-f26-pub --check plugins.0.installed eq true --save F26.marketplace-disabled/unrecognised
+  control-agent-server stop --run "$NOCAT"
+  ```
+  The default catalog says `disabled: false` and lists the stand-in's
+  plugins. With the switch off the same clone yields `{"plugins": [],
+  "disabled": true}`, so a client can tell "turned off" from "nothing to
+  install"; installing from an explicit source is not affected. After a
+  restart with `OH_PUBLIC_CATALOG_ENABLED=maybe` the server ignores the value,
+  keeps the catalog on, and lists the plugin as
+  installed.
 - **Public marketplace (`F26.marketplace-public`).** Remove the stand-in
   clone, restart, and read the catalog from the real `OpenHands/extensions`
   repository (network).
@@ -903,8 +1081,8 @@ Preconditions:
   name counts, whatever its source.
 - Ambient plugins load once per conversation, at its first message or run.
   Disabling or uninstalling a plugin does not unload it from a conversation
-  that is already running; after a restart its hooks are gone but its skills
-  and commands stay (`F26.conversation-resume-disabled`).
+  that is already running; after a restart it is gone, hooks, skills,
+  commands and MCP servers alike (`F26.conversation-resume-disabled`).
 - `GET /api/conversations/{id}` trims `agent.agent_context.skills` unless
   `include_skills=true`, so a plain `GET` shows no plugin skills.
 - `POST /api/plugins` needs a JSON body; without one it is 422 (the
@@ -917,3 +1095,30 @@ Preconditions:
   including hook commands.
 - Error 500s carry the exception text in an `exception` field; the
   `known bug` bullets save it as evidence.
+- A plugin attached at create (`StartConversationRequest.plugins`) is fetched
+  on the first message. When its source cannot be fetched,
+  `POST /api/conversations/{id}/events` answers 500 with `exception`
+  `Failed to fetch plugin from <source>` (the same failure is 400 on
+  `load_plugin`) and stores no user message; every resend fails the same way
+  until the source is reachable, then it answers 200 and the plugin's hooks
+  run. `PATCH` with `plugins` answers 200 and changes nothing, so a wrong
+  source cannot be corrected. A create with an `initial_message` answers the
+  same 500 but keeps the conversation, whose id the caller never gets
+  ([#7107](https://github.com/OpenHands/software-agent-sdk/issues/7107)).
+- An auto-load marketplace in the agent's
+  `agent_context.registered_marketplaces` that cannot be fetched at the first
+  message leaves one `MarketplaceLoadError` `ConversationErrorEvent` and is
+  not fetched again while that conversation stays loaded: after the source
+  is back, later messages still run without its plugins' hooks and skills
+  until the conversation is loaded anew (a restart)
+  ([#7100](https://github.com/OpenHands/software-agent-sdk/issues/7100)).
+- A refresh, install or uninstall whose `.installed.json` save fails (a full
+  disk) has already changed the plugin folder: `POST
+  /api/plugins/installed/{plugin_name}/refresh` answers 500 with the save's
+  `OSError` while the new code is live, the previous copy is gone and the list
+  still reports the old version; a failed fresh install leaves an untracked
+  folder that the next list adopts as `source: "local"`. The same order holds
+  for skill refresh (F25) and Canvas extension apply (F28). Reproduced
+  in-process with a one-shot save failure (`S08.installation-manager`); a
+  server cannot be made to fail that save without patching it
+  ([#7193](https://github.com/OpenHands/software-agent-sdk/issues/7193)).

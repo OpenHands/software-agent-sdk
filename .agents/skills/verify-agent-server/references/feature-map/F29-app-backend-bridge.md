@@ -3,7 +3,7 @@
 How the Agent Canvas iframe reaches a Canvas App's own backend process from a
 separate browser origin. When `app_backend_public_url` is configured, the
 server advertises it in `/server_info`, and a Canvas page exchanges its
-`X-Session-API-Key` for a five-minute, app-scoped, HttpOnly cookie with
+`X-Session-API-Key` (or an `api`-scope bearer JWT) for a five-minute, app-scoped, HttpOnly cookie with
 `POST /app-backends/{name}/session` (sent to the ingress host, with an allowed
 control `Origin` that is not the ingress origin). From then on every HTTP
 method and WebSocket under `/app-backends/{name}` is forwarded to the app's
@@ -41,7 +41,8 @@ Routes: `POST /app-backends/{extension_name}/session`,
 - `F29.ingress-advertised`: with `app_backend_public_url` set, `/server_info` reports it as `app_backend_ingress_url` and lists the `canvas_app_backend_bridge_v1` capability.
 - `F29.ingress-config-errors`: on a server without `app_backend_public_url`, the session routes and the HTTP proxy answer 503 `Canvas App backend ingress is not configured`, the WebSocket handshake is refused with 403, and `/server_info` has neither the URL nor the capability; a value that is not an http(s) URL answers 503 `... is misconfigured`, and a plain-HTTP ingress on a non-loopback host refuses to mint a session (503 `... require HTTPS or a loopback secure context`).
 - `F29.session-bootstrap`: `POST /app-backends/{name}/session` with the key and a control `Origin` returns `ingress_url`, `expires_at` about 300 s ahead and `iframe_sandbox`, and sets `oh_app_backend_session` with `HttpOnly; Max-Age=300; Path=/app-backends/{name}; SameSite=none; Secure; Partitioned`; a cookie jar replays it to the app's proxy, and the browser's CORS preflight for the bootstrap is allowed for the control origin with credentials.
-- `F29.session-key-required`: the bootstrap answers 401 with no cookie to a missing or wrong `X-Session-API-Key`, to `Authorization: Bearer` and to an app session cookie.
+- `F29.session-key-required`: the bootstrap answers 401 with no cookie to a missing or wrong `X-Session-API-Key`, to the session key sent as `Authorization: Bearer` and to an app session cookie.
+- `F29.session-jwt`: on a server with public keys configured, a signed `api`-scope JWT in `Authorization: Bearer` mints and revokes an app session like the session key does; an expired token, a wrong audience or an `init`-scope token gets 401 with no cookie.
 - `F29.session-ingress-host`: a bootstrap or proxy request whose `Host` is not the ingress host answers 421, and `X-Forwarded-Host` does not change that while `trust_forwarded_headers` is off.
 - `F29.session-forwarded-proto`: with `trust_forwarded_headers` off, a client-supplied `X-Forwarded-Proto: https` does not change the request origin, so a bootstrap on the plain-HTTP ingress still succeeds.
 - `F29.session-origin-rules`: a missing, foreign or `null` `Origin` gets 403 and the ingress origin itself gets 409, both without a cookie; any `localhost` or `127.0.0.1` origin is accepted.
@@ -84,8 +85,8 @@ Routes: `POST /app-backends/{extension_name}/session`,
 - REST: `GET /server_info` (`app_backend_ingress_url`, capability
   `canvas_app_backend_bridge_v1`; F01 owns the route).
 - REST: `POST /app-backends/{extension_name}/session` and
-  `DELETE /app-backends/{extension_name}/session`: `X-Session-API-Key`, a
-  control `Origin`, the ingress `Host`; no body.
+  `DELETE /app-backends/{extension_name}/session`: `X-Session-API-Key` (or
+  an `api`-scope JWT as `Authorization: Bearer`), a control `Origin`, the ingress `Host`; no body.
 - REST (proxy, cookie only, `include_in_schema=False`):
   `GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE /app-backends/{extension_name}`
   and `/app-backends/{extension_name}/{path:path}`; unsafe methods need
@@ -681,7 +682,7 @@ control-agent-server api POST /api/canvas-extensions/installed/qa-headers/backen
   403 without `Origin`, with the control origin, without a cookie, with a
   bogus or another app's cookie, and with only the session key (header or
   query). The accepted handshake is in the previous bullet.
-- **Subprotocol (`F29.ws-subprotocol`), known bug.** `qa-headers`' `/ws`
+- **Subprotocol (`F29.ws-subprotocol`).** `qa-headers`' `/ws`
   negotiates `qa.v1` when a client asks for it; the direct connection is the
   control. Both sides use a subprotocol-aware client (`websockets` with
   `subprotocols=[...]`), because `ws listen --header 'Sec-WebSocket-Protocol: ...'`
@@ -699,18 +700,17 @@ control-agent-server api POST /api/canvas-extensions/installed/qa-headers/backen
   control-agent-server exec --expect-output 'subprotocol=qa.v1' --expect-output '"protocol": "qa.v1"' \
     --save F29.ws-subprotocol/bridged -- "$PWD/.venv/bin/python" -c \
     'import sys; from websockets.sync.client import connect; ws = connect(sys.argv[1], subprotocols=["qa.v1"], origin=sys.argv[2], additional_headers={"Cookie": "oh_app_backend_session=" + sys.argv[3]}, proxy=None); print("subprotocol=" + str(ws.subprotocol)); ws.send("qa-f29-proto"); print(ws.recv(timeout=10)); ws.close()' \
-    "ws://127.0.0.1:$P/app-backends/qa-headers/ws" "$S" "$SP"  # bug: stdout_tail contains subprotocol=None && stdout_tail contains '"protocol": "none"'
+    "ws://127.0.0.1:$P/app-backends/qa-headers/ws" "$S" "$SP"
   ```
   The controls: directly, the backend negotiates `qa.v1`; through the
   bridge, the same client without a subprotocol gets its echo with a fresh
-  cookie. Expected: the bridge negotiates `qa.v1` and the backend reports
-  `protocol: qa.v1`, as it does directly. Actual: `subprotocol=None` and
-  `protocol: none` (the echo frame still arrives); the bridge neither
-  forwards `Sec-WebSocket-Protocol` upstream nor selects one when it
-  accepts. Browsers fail such a handshake (Chrome: "Sent non-empty
-  'Sec-WebSocket-Protocol' header but no response was received"), so
-  clients that require a subprotocol (graphql-ws, many terminal protocols)
-  cannot connect through the bridge.
+  cookie and no subprotocol. Expected: the bridge forwards the client's
+  `Sec-WebSocket-Protocol` offer upstream, connects to the backend before it
+  accepts the client, and accepts with the subprotocol the backend selected,
+  so the client negotiates `qa.v1` and the backend reports `protocol: qa.v1`,
+  as it does directly. When the backend selects none, the bridge selects
+  none; when the upstream connection fails, the bridge accepts without a
+  subprotocol and closes with 1011.
 - **Revoke a session (`F29.session-revoke`).** Two sessions of one app; one
   has a bridged socket open.
   ```sh
@@ -962,6 +962,47 @@ control-agent-server api POST /api/canvas-extensions/installed/qa-headers/backen
   After the restart both backends are `stopped` and the bridge answers 503;
   they start again without a new prepare, the pre-restart cookie gets 401
   and a new session works.
+- **Signed bearer tokens (`F29.session-jwt`).** Restart trusting one EC
+  P-384 key made with `jwt key` (`qa-f29`, the same kind of key as
+  `F02.jwt-bearer`); `jwt token` mints an ES384 token with `scope: api` and
+  a five-minute lifetime, and variants that change one claim. The restart
+  stops the backends, so the bullet starts them again.
+  ```sh
+  control-agent-server jwt key qa-f29
+  control-agent-server restart --jwt-key qa-f29
+  control-agent-server api POST /api/canvas-extensions/installed/qa-backend/backend/start --json "{\"revision\": \"$REV\"}" \
+    --expect 200 --check state eq ready --quiet
+  control-agent-server api POST /api/canvas-extensions/installed/qa-headers/backend/start --json "{\"revision\": \"$REV2\"}" \
+    --expect 200 --check state eq ready --quiet
+  JC=$(control-agent-server api POST /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --print)" \
+    --header 'Origin: http://localhost:3000' --expect 200 --check ingress_url eq "$S/app-backends/qa-backend/" \
+    --check-header set-cookie contains 'Max-Age=300;' --check-header set-cookie contains 'Path=/app-backends/qa-backend;' \
+    --save F29.session-jwt/mint --print-header set-cookie | sed -n 's/^oh_app_backend_session=\([^;]*\);.*/\1/p')
+  test -n "$JC"
+  control-agent-server api GET /app-backends/qa-backend/echo --auth none --cookie "oh_app_backend_session=$JC" --expect 200 \
+    --check app eq qa-backend --save F29.session-jwt/proxy
+  control-agent-server api POST /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --expired --print)" \
+    --header 'Origin: http://localhost:3000' --expect 401 --check detail eq Unauthorized --check-header set-cookie missing --save F29.session-jwt/expired
+  control-agent-server api POST /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --audience qa-other-audience --print)" \
+    --header 'Origin: http://localhost:3000' --expect 401 --check detail eq Unauthorized --check-header set-cookie missing --save F29.session-jwt/wrong-aud
+  control-agent-server api POST /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --scope init --print)" \
+    --header 'Origin: http://localhost:3000' --expect 401 --check detail eq Unauthorized --check-header set-cookie missing --save F29.session-jwt/init-scope
+  control-agent-server api DELETE /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --expired --print)" \
+    --header 'Origin: http://localhost:3000' --cookie "oh_app_backend_session=$JC" --expect 401
+  control-agent-server api GET /app-backends/qa-backend/echo --auth none --cookie "oh_app_backend_session=$JC" --expect 200
+  control-agent-server api DELETE /app-backends/qa-backend/session --jwt "$(control-agent-server jwt token qa-f29 --print)" \
+    --header 'Origin: http://localhost:3000' --cookie "oh_app_backend_session=$JC" --expect 204 \
+    --check-header set-cookie contains 'Max-Age=0;' --save F29.session-jwt/revoke
+  control-agent-server api GET /app-backends/qa-backend/echo --auth none --cookie "oh_app_backend_session=$JC" --expect 401
+  control-agent-server api POST /app-backends/qa-backend/session --header 'Origin: http://localhost:3000' --expect 200 \
+    --check-header set-cookie contains oh_app_backend_session=
+  ```
+  The `api`-scope token mints a cookie that reaches the backend and revokes
+  it again (204, `Max-Age=0`, the cookie then 401). An expired token, a
+  token for another audience and an `init`-scope token are 401 with no
+  cookie, and a revoke with the expired token leaves the session working.
+  The session key keeps working beside the public key. The run keeps the
+  public key for later restarts (it remembers `--jwt-key`).
 - **Session expiry (`F29.session-ttl`).** The server's own 300 s timer is the
   thing under test, so this bullet waits for it (about five minutes).
   ```sh

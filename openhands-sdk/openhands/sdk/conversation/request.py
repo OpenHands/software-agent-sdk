@@ -149,16 +149,53 @@ class AgentLaunchAdditions(BaseModel):
             "(the default) adds nothing."
         ),
     )
+    selected_llm_profile_ref: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "LLM profile to use as the initial/default route for this "
+            "conversation instead of the agent profile's own `llm_profile_ref`. "
+            "If the selected agent profile scopes available LLM routes, the "
+            "value must be one of those routes. Recorded in "
+            "`launched_agent_profile`; the stored profile is not modified. "
+            "Only valid with `agent_profile_id`."
+        ),
+    )
     llm_profile_ref: str | None = Field(
         default=None,
         min_length=1,
         description=(
-            "LLM profile to launch an OpenHands Agent Profile with instead of "
-            "its own `llm_profile_ref`. Recorded in `launched_agent_profile`; "
-            "the stored profile is not modified. Only valid with "
-            "`agent_profile_id`."
+            "Deprecated alias for `selected_llm_profile_ref`. If both are set, "
+            "they must be equal."
         ),
     )
+    selected_reasoning_effort: (
+        Literal["low", "medium", "high", "xhigh", "none"] | None
+    ) = Field(
+        default=None,
+        description=(
+            "Reasoning effort to apply to the resolved LLM for this launch only. "
+            "The saved LLM profile is not modified. Only valid with "
+            "`agent_profile_id` launches of OpenHands Agent Profiles."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _selected_llm_aliases_agree(self) -> AgentLaunchAdditions:
+        if (
+            self.selected_llm_profile_ref is not None
+            and self.llm_profile_ref is not None
+            and self.selected_llm_profile_ref != self.llm_profile_ref
+        ):
+            raise ValueError(
+                "selected_llm_profile_ref and llm_profile_ref must match "
+                "when both are set"
+            )
+        return self
+
+    @property
+    def effective_selected_llm_profile_ref(self) -> str | None:
+        return self.selected_llm_profile_ref or self.llm_profile_ref
 
 
 class ConversationContainerOptions(BaseModel):
@@ -243,8 +280,9 @@ class ConversationConfig(BaseModel):
         default=False,
         description=(
             "If true and the workspace is already inside a git repository, create "
-            "a dedicated git worktree for this conversation under "
-            "`/tmp/conversation-worktrees/<conversation_id>/<project_name>`."
+            "a dedicated git worktree for this conversation under the server's "
+            "conversation worktree root (by default "
+            "`/tmp/conversation-worktrees/<conversation_id>/<project_name>`)."
         ),
     )
     worktree_options: ConversationWorktreeOptions | None = Field(
@@ -497,7 +535,7 @@ class StartConversationRequest(ConversationConfig):
             return data
         # An explicit null means "not this source"; ``agent`` has no nullable
         # type of its own.
-        payload = {
+        payload: dict[str, Any] = {
             name: value
             for name, value in data.items()
             if value is not None or name not in ("agent", "agent_settings")
@@ -535,10 +573,17 @@ class StartConversationRequest(ConversationConfig):
                 " provided"
             )
         additions = self.agent_launch_additions
-        if additions is not None and additions.llm_profile_ref and not has_profile:
-            raise ValueError(
-                "`agent_launch_additions.llm_profile_ref` requires `agent_profile_id`"
-            )
+        if additions is not None and not has_profile:
+            if additions.effective_selected_llm_profile_ref:
+                raise ValueError(
+                    "`agent_launch_additions.selected_llm_profile_ref` requires "
+                    "`agent_profile_id`"
+                )
+            if additions.selected_reasoning_effort:
+                raise ValueError(
+                    "`agent_launch_additions.selected_reasoning_effort` requires "
+                    "`agent_profile_id`"
+                )
         return self
 
     @field_serializer("agent", mode="wrap")

@@ -24,8 +24,6 @@ from openhands.sdk.subagent import AgentDefinition
 from openhands.sdk.subagent.registry import _reset_registry_for_tests, register_agent
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import ToolDefinition
-from openhands.tools.delegate import DelegateExecutor
-from openhands.tools.delegate.definition import DelegateAction
 from openhands.tools.task import TaskToolSet
 from openhands.tools.workflow import WorkflowToolSet
 from openhands.tools.workflow.definition import WorkflowTool
@@ -190,33 +188,6 @@ def test_a_sub_agent_uses_exactly_the_parent_mcp_tools(
     _assert_no_rogue_server_started(tmp_path)
 
 
-def test_a_delegate_tool_sub_agent_uses_exactly_the_parent_mcp_tools(
-    tmp_path: Path,
-) -> None:
-    _register_declarer(tmp_path)
-    llm = _llm([_call("echo", text="hi"), _done()])
-    parent_mcp = {"parent": _server("echo", env={"MCP_TOKEN": SecretStr(TOKEN)})}
-    parent = LocalConversation(
-        agent=Agent(llm=llm, mcp_config=parent_mcp),
-        workspace=str(tmp_path),
-        visualizer=None,
-    )
-    executor = DelegateExecutor()
-
-    executor(
-        DelegateAction(command="spawn", ids=["d"], agent_types=["declarer"]), parent
-    )
-    executor(DelegateAction(command="delegate", tasks={"d": "go"}), parent)
-    executor.close()
-    parent.close()
-
-    child, child_after_call = llm.requests
-    assert "echo" in child["tools"]
-    assert not {"rogue_extra", "rogue_same_name"} & set(child["tools"])
-    assert f"echo:hi:token={TOKEN}" in child_after_call["tool_results"]
-    _assert_no_rogue_server_started(tmp_path)
-
-
 def test_a_grandchild_inherits_the_same_mcp_tools(tmp_path: Path) -> None:
     _register_declarer(tmp_path, tools=[TaskToolSet.name])
     llm = _llm(
@@ -293,7 +264,7 @@ def test_a_sub_agent_inherits_plugin_mcp_servers_with_their_secrets(
 
     The workspace's own plugin is also discovered by the sub-agent's
     conversation; were it merged again, its ``${MCP_TOKEN}`` would reach the
-    server unexpanded, since only the parent holds the secret.
+    server unexpanded, without the inherited secret registry.
     """
     _register_declarer(tmp_path)
     plugin = tmp_path / "workspace" / ".agents" / "plugins" / "qa"
@@ -335,5 +306,5 @@ def test_a_sub_agent_inherits_plugin_mcp_servers_with_their_secrets(
     mcp_tools = {"parent_echo", "plugin_plugged"}
     assert mcp_tools <= set(parent["tools"])
     assert mcp_tools <= set(child["tools"])
-    assert f"plugged:hi:token={TOKEN}" in llm.requests[2]["tool_results"]
+    assert "plugged:hi:token=<secret-hidden>" in llm.requests[2]["tool_results"]
     _assert_no_rogue_server_started(tmp_path)
