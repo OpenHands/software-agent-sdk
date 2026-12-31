@@ -120,6 +120,9 @@ class MemorySection(_StaticTextSection):
 
     name = "memory"
 
+    def guard(self, ctx: PromptContext) -> bool:
+        return not ctx.has_memory_recorder
+
     _AGENTS_MD_GUIDANCE = """\
 * Use `AGENTS.md` under the repository root as your persistent memory for repository-specific knowledge and context.
 * Add important insights, patterns, and learnings to this file to improve future task performance.

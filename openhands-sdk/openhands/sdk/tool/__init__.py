@@ -37,6 +37,7 @@ from openhands.sdk.tool.spec import Tool
 from openhands.sdk.tool.tool import (
     DeclaredResources,
     ExecutableTool,
+    MemoryRecordingTool,
     ToolAnnotations,
     ToolDefinition,
     ToolExecutor,
@@ -65,6 +66,7 @@ __all__ = [
     "ToolAnnotations",
     "ToolExecutor",
     "ExecutableTool",
+    "MemoryRecordingTool",
     "Action",
     "Observation",
     "FinishTool",
