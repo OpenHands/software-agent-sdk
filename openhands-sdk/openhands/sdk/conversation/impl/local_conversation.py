@@ -4468,6 +4468,7 @@ class LocalConversation(BaseConversation):
 
         # Set up rerun log if path provided
         rerun_log: EventLog | None = None
+        rerun_parent: EventID = ROOT_PARENT_ID
         if rerun_log_path is not None:
             log_dir = Path(rerun_log_path)
             log_dir.mkdir(parents=True, exist_ok=True)
@@ -4510,11 +4511,7 @@ class LocalConversation(BaseConversation):
                 with tool_call_scope(self.id, event, is_replay=True):
                     observation = tool(event.action, self)
 
-                # Log the action and observation incrementally
                 if rerun_log is not None:
-                    # Append action event (copy from original)
-                    rerun_log.append(event)
-                    # Append observation event
                     obs_event = ObservationEvent(
                         source="environment",
                         tool_name=tool_name,
@@ -4522,9 +4519,12 @@ class LocalConversation(BaseConversation):
                         observation=observation,
                         action_id=event.id,
                     )
-                    rerun_log.append(obs_event)
-                    for follow_up in observation.follow_up_events():
-                        rerun_log.append(follow_up)
+                    # Original parents may be messages absent from the replay log.
+                    for item in (event, obs_event, *observation.follow_up_events()):
+                        rerun_log.append(
+                            item.model_copy(update={"parent_id": rerun_parent})
+                        )
+                        rerun_parent = item.id
             except Exception as e:
                 logger.error(
                     f"Action {action_count} ({tool_name}) failed during rerun: {e}"

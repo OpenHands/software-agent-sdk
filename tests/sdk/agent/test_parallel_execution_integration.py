@@ -18,6 +18,7 @@ from pydantic import Field, ValidationError
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
+from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
@@ -30,6 +31,7 @@ from openhands.sdk.event import (
     UserRejectObservation,
 )
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
+from openhands.sdk.io.local import LocalFileStore
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.testing import TestLLM
 from openhands.sdk.tool import (
@@ -226,10 +228,20 @@ def test_tool_call_identity_survives_parallel_dispatch_and_replay(
         assert len(expected) == 2
         assert sorted(calls) == expected
         calls.clear()
-        assert conversation.rerun_actions()
+        path = tmp_path / "rerun"
+        assert conversation.rerun_actions(rerun_log_path=path)
         assert calls == [
             (label, replace(ctx, is_replay=True)) for label, ctx in expected
         ]
+
+    log = EventLog(LocalFileStore(str(path)), dir_path="events")
+    events = log.path_to_root(log.get_id(len(log) - 1))
+    assert [e.id for e in events if isinstance(e, ActionEvent)] == [
+        ctx.action_id for _, ctx in expected
+    ]
+    assert [e.action_id for e in events if isinstance(e, ObservationEvent)] == [
+        ctx.action_id for _, ctx in expected
+    ]
 
 
 def test_parallel_execution_faster_than_sequential():
