@@ -1615,32 +1615,55 @@ class EventService:
         # Off-loop: resuming replays every persisted event on the active branch
         # (read + validate), which scales with conversation length and would
         # otherwise freeze the whole server while it runs.
-        conversation = await asyncio.to_thread(
-            LocalConversation,
-            agent=agent,
-            workspace=workspace,
-            plugins=self.stored.plugins,
-            persistence_dir=str(self.conversations_dir),
-            conversation_id=self.stored.id,
-            callbacks=[self._count_error_event, self._callback_wrapper],
-            token_callbacks=([_token_streaming_callback] if streaming_enabled else []),
-            stream_callbacks=[_publish_stream_progress],
-            max_iteration_per_run=self.stored.max_iterations,
-            max_budget_per_run=self.initial_max_budget_per_run,
-            stuck_detection=self.stored.stuck_detection,
-            visualizer=None,
-            secrets=self.stored.secrets,
-            cipher=self.cipher,
-            hook_config=self.stored.hook_config,
-            tags=self.stored.tags,
-            user_id=self.stored.user_id,
-            observability_metadata=self.stored.observability_metadata,
-            observability_tags=self.stored.observability_tags,
-            observability_span_name=self.stored.observability_span_name,
-            observability_parent_span_context=self.stored.observability_parent_span_context,
-            mcp_tool_provider=self.mcp_tool_provider,
-            mcp_startup_budget=MCP_STARTUP_BUDGET_SECONDS,
+        construction = asyncio.create_task(
+            asyncio.to_thread(
+                LocalConversation,
+                agent=agent,
+                workspace=workspace,
+                plugins=self.stored.plugins,
+                persistence_dir=str(self.conversations_dir),
+                conversation_id=self.stored.id,
+                callbacks=[self._count_error_event, self._callback_wrapper],
+                token_callbacks=(
+                    [_token_streaming_callback] if streaming_enabled else []
+                ),
+                stream_callbacks=[_publish_stream_progress],
+                max_iteration_per_run=self.stored.max_iterations,
+                max_budget_per_run=self.initial_max_budget_per_run,
+                stuck_detection=self.stored.stuck_detection,
+                visualizer=None,
+                secrets=self.stored.secrets,
+                cipher=self.cipher,
+                hook_config=self.stored.hook_config,
+                tags=self.stored.tags,
+                user_id=self.stored.user_id,
+                observability_metadata=self.stored.observability_metadata,
+                observability_tags=self.stored.observability_tags,
+                observability_span_name=self.stored.observability_span_name,
+                observability_parent_span_context=self.stored.observability_parent_span_context,
+                mcp_tool_provider=self.mcp_tool_provider,
+                mcp_startup_budget=MCP_STARTUP_BUDGET_SECONDS,
+            )
         )
+        try:
+            conversation = await asyncio.shield(construction)
+        except asyncio.CancelledError:
+            # The worker can still touch the conversation directory. Keep the
+            # lease until it exits and hand its result to start()'s cleanup.
+            while not construction.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({construction})
+            if not construction.cancelled():
+                try:
+                    self._conversation = construction.result()
+                except Exception:
+                    logger.warning(
+                        "Conversation construction failed during cancellation",
+                        exc_info=True,
+                    )
+            raise
+
+        self._conversation = conversation
 
         conversation.set_confirmation_policy(self.stored.confirmation_policy)
         conversation.set_security_analyzer(self.stored.security_analyzer)
@@ -1657,7 +1680,6 @@ class EventService:
             )
             if not streaming_enabled:
                 conversation.set_token_callbacks(None)
-        self._conversation = conversation
         if isinstance(conversation.agent, ACPAgent):
             for secret_name, binding in self.credential_bindings.items():
                 conversation.agent.activate_file_credential_binding(
