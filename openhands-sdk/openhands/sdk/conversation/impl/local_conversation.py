@@ -158,6 +158,7 @@ from openhands.sdk.subagent import (
 from openhands.sdk.tool import ToolDefinition
 from openhands.sdk.tool.builtins import InvokeSkillTool
 from openhands.sdk.tool.client_tool import ClientToolSpec
+from openhands.sdk.tool.context import tool_call_scope
 from openhands.sdk.tool.schema import Action, Observation
 from openhands.sdk.trajectory.capture import (
     TrajectoryCapture,
@@ -4467,6 +4468,7 @@ class LocalConversation(BaseConversation):
 
         # Set up rerun log if path provided
         rerun_log: EventLog | None = None
+        rerun_parent: EventID = ROOT_PARENT_ID
         if rerun_log_path is not None:
             log_dir = Path(rerun_log_path)
             log_dir.mkdir(parents=True, exist_ok=True)
@@ -4506,13 +4508,10 @@ class LocalConversation(BaseConversation):
             # Execute the tool with the original action
             try:
                 logger.info(f"Rerunning action {action_count}: {tool_name}")
-                observation = tool(event.action, self)
+                with tool_call_scope(self.id, event, is_replay=True):
+                    observation = tool(event.action, self)
 
-                # Log the action and observation incrementally
                 if rerun_log is not None:
-                    # Append action event (copy from original)
-                    rerun_log.append(event)
-                    # Append observation event
                     obs_event = ObservationEvent(
                         source="environment",
                         tool_name=tool_name,
@@ -4520,9 +4519,12 @@ class LocalConversation(BaseConversation):
                         observation=observation,
                         action_id=event.id,
                     )
-                    rerun_log.append(obs_event)
-                    for follow_up in observation.follow_up_events():
-                        rerun_log.append(follow_up)
+                    # Original parents may be messages absent from the replay log.
+                    for item in (event, obs_event, *observation.follow_up_events()):
+                        rerun_log.append(
+                            item.model_copy(update={"parent_id": rerun_parent})
+                        )
+                        rerun_parent = item.id
             except Exception as e:
                 logger.error(
                     f"Action {action_count} ({tool_name}) failed during rerun: {e}"
@@ -4575,7 +4577,8 @@ class LocalConversation(BaseConversation):
         # Execute the tool
         if not tool.executor:
             raise NotImplementedError(f"Tool '{tool_name}' has no executor")
-        return tool(action, self)
+        with tool_call_scope(self.id, None):
+            return tool(action, self)
 
     def __del__(self) -> None:
         """Ensure cleanup happens when conversation is destroyed."""

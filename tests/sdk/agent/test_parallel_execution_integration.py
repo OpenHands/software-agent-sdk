@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Sequence
 from contextlib import closing
+from dataclasses import replace
 from typing import TYPE_CHECKING, Self
 
 import pytest
@@ -17,6 +18,7 @@ from pydantic import Field, ValidationError
 
 from openhands.sdk.agent import Agent
 from openhands.sdk.conversation import Conversation
+from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.conversation.state import (
     ConversationExecutionStatus,
     ConversationState,
@@ -29,9 +31,18 @@ from openhands.sdk.event import (
     UserRejectObservation,
 )
 from openhands.sdk.hooks import HookConfig, HookDefinition, HookMatcher
+from openhands.sdk.io.local import LocalFileStore
 from openhands.sdk.llm import Message, MessageToolCall, TextContent
 from openhands.sdk.testing import TestLLM
-from openhands.sdk.tool import Action, Observation, Tool, ToolExecutor, register_tool
+from openhands.sdk.tool import (
+    Action,
+    Observation,
+    Tool,
+    ToolCallContext,
+    ToolExecutor,
+    current_tool_call,
+    register_tool,
+)
 from openhands.sdk.tool.tool import DeclaredResources, ToolDefinition
 from tests.command_utils import python_command
 
@@ -170,6 +181,67 @@ def test_parallel_execution_multiple_tools():
     assert obs_events[0].tool_call_id == "call_0"
     assert obs_events[1].tool_call_id == "call_1"
     assert obs_events[2].tool_call_id == "call_2"
+
+
+@pytest.mark.parametrize("use_arun", [False, True])
+def test_tool_call_identity_survives_parallel_dispatch_and_replay(
+    tmp_path, monkeypatch, use_arun
+):
+    calls = []
+
+    def record(self, action, conversation):
+        context = current_tool_call(action)
+        if context is None:
+            return SlowObservation.from_text("manual")
+        assert current_tool_call(action.model_copy()) is None
+        nested = conversation.execute_tool("slow_tool", action)
+        assert nested.text == "manual"
+        calls.append((action.label, current_tool_call(action)))
+        return SlowObservation.from_text("done")
+
+    monkeypatch.setattr(SlowExecutor, "__call__", record)
+    llm = TestLLM.from_messages(
+        [
+            Message(
+                role="assistant",
+                content=[],
+                tool_calls=[
+                    _tool_call("call_a", "slow_tool", '{"label":"a"}'),
+                    _tool_call("call_b", "slow_tool", '{"label":"b"}'),
+                ],
+            ),
+            Message(role="assistant", content=[TextContent(text="Done")]),
+        ]
+    )
+    agent = Agent(llm=llm, tools=[Tool(name="SlowTool")], tool_concurrency_limit=2)
+    with closing(Conversation(agent=agent, workspace=str(tmp_path))) as conversation:
+        conversation.send_message("Go")
+        if use_arun:
+            asyncio.run(conversation.arun())
+        else:
+            conversation.run()
+        expected = [
+            (e.action.label, ToolCallContext(conversation.id, e.id, e.timestamp))
+            for e in conversation.state.events
+            if isinstance(e, ActionEvent) and isinstance(e.action, SlowAction)
+        ]
+        assert len(expected) == 2
+        assert sorted(calls) == expected
+        calls.clear()
+        path = tmp_path / "rerun"
+        assert conversation.rerun_actions(rerun_log_path=path)
+        assert calls == [
+            (label, replace(ctx, is_replay=True)) for label, ctx in expected
+        ]
+
+    log = EventLog(LocalFileStore(str(path)), dir_path="events")
+    events = log.path_to_root(log.get_id(len(log) - 1))
+    assert [e.id for e in events if isinstance(e, ActionEvent)] == [
+        ctx.action_id for _, ctx in expected
+    ]
+    assert [e.action_id for e in events if isinstance(e, ObservationEvent)] == [
+        ctx.action_id for _, ctx in expected
+    ]
 
 
 def test_parallel_execution_faster_than_sequential():
@@ -340,6 +412,7 @@ def _assert_discarded_call(events, call_id: str) -> ActionEvent:
     assert len(results) == 1
     assert isinstance(results[0], AgentErrorEvent)
     assert results[0].action_id == action.id
+    assert results[0].skip_reason == "after_finish"
     assert "after the finish tool call" in results[0].error
     assert not results[0].cancelled
     return action
@@ -554,6 +627,7 @@ def test_error_in_parallel_batch_preserves_other_results():
     assert len(obs_events) == 2
     assert len(error_events) == 1
     assert "boom" in error_events[0].error
+    assert "skip_reason" not in error_events[0].model_dump()
 
     # Events should be in original order: obs_0, error_1, obs_2
     result_events = [

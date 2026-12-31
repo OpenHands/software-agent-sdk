@@ -171,6 +171,11 @@ class AgentErrorEvent(ObservationBaseEvent):
         default=None,
         description="Safe structured error semantics for API consumers.",
     )
+    skip_reason: Literal["after_finish"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Why the agent skipped execution of this tool call.",
+    )
     recovery_reason: Literal["server_restart"] | None = Field(
         default=None,
         description="Why this outcome was synthesized during recovery, when known.",
