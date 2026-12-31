@@ -11,6 +11,7 @@ from openhands.sdk.tool.client_tool import (
     ClientToolSpec,
     register_client_tools,
 )
+from openhands.sdk.tool.context import ToolCallContext, current_tool_call
 from openhands.sdk.tool.defaults import (
     BROWSER_TOOL_NAME,
     DEFAULT_EXEC_TOOL_NAMES,
@@ -49,6 +50,8 @@ __all__ = [
     "ClientToolSpec",
     "register_client_tools",
     "DeclaredResources",
+    "ToolCallContext",
+    "current_tool_call",
     "Tool",
     "BROWSER_TOOL_NAME",
     "DEFAULT_EXEC_TOOL_NAMES",

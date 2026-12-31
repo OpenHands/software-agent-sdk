@@ -158,6 +158,7 @@ from openhands.sdk.subagent import (
 from openhands.sdk.tool import ToolDefinition
 from openhands.sdk.tool.builtins import InvokeSkillTool
 from openhands.sdk.tool.client_tool import ClientToolSpec
+from openhands.sdk.tool.context import tool_call_scope
 from openhands.sdk.tool.schema import Action, Observation
 from openhands.sdk.trajectory.capture import (
     TrajectoryCapture,
@@ -4506,7 +4507,8 @@ class LocalConversation(BaseConversation):
             # Execute the tool with the original action
             try:
                 logger.info(f"Rerunning action {action_count}: {tool_name}")
-                observation = tool(event.action, self)
+                with tool_call_scope(self.id, event, is_replay=True):
+                    observation = tool(event.action, self)
 
                 # Log the action and observation incrementally
                 if rerun_log is not None:
@@ -4575,7 +4577,8 @@ class LocalConversation(BaseConversation):
         # Execute the tool
         if not tool.executor:
             raise NotImplementedError(f"Tool '{tool_name}' has no executor")
-        return tool(action, self)
+        with tool_call_scope(self.id, None):
+            return tool(action, self)
 
     def __del__(self) -> None:
         """Ensure cleanup happens when conversation is destroyed."""
