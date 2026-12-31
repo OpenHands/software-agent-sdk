@@ -120,9 +120,6 @@ class MemorySection(_StaticTextSection):
 
     name = "memory"
 
-    def guard(self, ctx: PromptContext) -> bool:
-        return not ctx.has_memory_recorder
-
     _AGENTS_MD_GUIDANCE = """\
 * Use `AGENTS.md` under the repository root as your persistent memory for repository-specific knowledge and context.
 * Add important insights, patterns, and learnings to this file to improve future task performance.
@@ -170,6 +167,8 @@ Maintenance habits:
         )
 
     def render(self, ctx: PromptContext) -> str | None:
+        if ctx.has_memory_recorder:
+            return None
         if ctx.template_kwargs.get("memory_enabled"):
             guidance = self._TWO_TIER_GUIDANCE.format(
                 user_memory_line=self._user_memory_line()

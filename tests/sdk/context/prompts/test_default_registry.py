@@ -154,6 +154,18 @@ def test_security_risk_assessment_guarded_on_analyzer() -> None:
     assert not SecurityRiskAssessmentSection().guard(_ctx())
 
 
+def test_recorder_preserves_custom_memory_guidance() -> None:
+    class PrivateMemory(MemorySection):
+        def render(self, ctx: PromptContext) -> str:
+            return f"Save findings with {ctx.tool_names[0]}."
+
+    ctx = PromptContext(has_memory_recorder=True, tool_names=("record_finding",))
+    registry = create_registry()
+    assert "<MEMORY>" not in registry.build(ctx).static
+    registry.replace(PrivateMemory())
+    assert "Save findings with record_finding." in registry.build(ctx).static
+
+
 def test_memory_section_body_switches_on_memory_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
