@@ -223,6 +223,7 @@ def test_full_state_event_uses_snapshot_stats(state):
         "accumulated_cost",
         "max_budget_per_task",
         "accumulated_token_usage",
+        "cost_by_currency",
     }
     live = state.stats.usage_to_metrics["default"]
     assert metrics_data["accumulated_cost"] == pytest.approx(live.accumulated_cost)

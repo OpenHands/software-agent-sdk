@@ -68,11 +68,10 @@ def server(tmp_path, monkeypatch) -> Iterator[TestClient]:
             )
         )
     )
-    ServerStores.from_config(Config()).llm_profiles.save(
+    ServerStores.from_config(config).llm_profiles.save(
         "default",
         LLM(model="parity-model", api_key=SecretStr("sk-parity")),
         include_secrets=True,
-        cipher=config.cipher,
     )
     with (
         patch("openhands.agent_server.launch.discover_profile_skills", lambda: CATALOG),
@@ -293,7 +292,9 @@ def test_the_global_critic_key_reaches_profile_launches_but_no_response(
     )
     settings = store.load()
     assert settings is not None
-    stores = server_launch_stores(settings, context.stores, config.cipher)
+    stores = server_launch_stores(
+        settings, context.stores, config.cipher, config.registered_marketplaces
+    )
     request = StartConversationRequest(
         agent_profile_id=profile.id, workspace=LocalWorkspace(working_dir="/workspace")
     )
@@ -330,7 +331,10 @@ def test_inline_stored_and_agent_settings_sources_launch_the_same_agent(
     settings = context.stores.settings.load()
     assert settings is not None
     resolved = resolve(
-        stored, server_launch_stores(settings, context.stores, config.cipher)
+        stored,
+        server_launch_stores(
+            settings, context.stores, config.cipher, config.registered_marketplaces
+        ),
     )
     agent_settings = resolved.settings.model_dump(
         mode="json", context={"expose_secrets": True}
@@ -358,7 +362,7 @@ def test_a_docker_host_preview_matches_what_the_container_launches(
     )
     settings = context.stores.settings.load()
     assert settings is not None
-    stores = server_launch_stores(settings, context.stores, host.cipher)
+    stores = server_launch_stores(settings, context.stores, host.cipher, ())
 
     preview = preview_launch(profile, stores, target_launch_runtime(host))
 

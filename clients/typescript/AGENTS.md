@@ -355,12 +355,13 @@ Integration tests are in `src/__tests__/integration/` and require a running agen
 ```bash
 # Set up environment
 export LLM_API_KEY="your-api-key"
-export LLM_MODEL="anthropic/claude-sonnet-4-5-20250929"
+export LLM_MODEL="anthropic/claude-sonnet-5-5"
 
 # Start agent-server in Docker (matching the pinned image in package.json -> config.agentServerImage)
 IMAGE=$(node -p "require('./package.json').config.agentServerImage")
 docker run -d --name agent-server -p 127.0.0.1:8010:8000 \
   -v /tmp/agent-workspace:/workspace \
+  -e OH_AUTH_DISABLED=true \
   "$IMAGE" --host 0.0.0.0
 
 # Run integration tests

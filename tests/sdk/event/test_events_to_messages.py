@@ -838,3 +838,60 @@ def test_validation_error_does_not_join_batches_with_reused_tool_call_id():
         ["call_1"],
         ["call_1"],
     ]
+
+
+def test_user_input_during_tool_batch_follows_all_results():
+    first = create_action_event(
+        "shared", "terminal", "call_a", "response", {"command": "a"}
+    )
+    second = create_action_event(
+        "", "terminal", "call_b", "response", {"command": "b"}
+    ).model_copy(update={"thought": []})
+
+    def user(text: str) -> MessageEvent:
+        return MessageEvent(
+            source="user",
+            llm_message=Message(role="user", content=[TextContent(text=text)]),
+        )
+
+    events: list[LLMConvertibleEvent] = [
+        first,
+        user("between calls"),
+        second,
+        _observation(first, "a"),
+        user("between results"),
+        _observation(second, "b"),
+    ]
+    original = list(events)
+    messages = LLMConvertibleEvent.events_to_messages(events)
+    assert events == original
+    assert [m.role for m in messages] == ["assistant", "tool", "tool", "user"]
+    assert [c.id for c in messages[0].tool_calls or []] == ["call_a", "call_b"]
+    assert [m.tool_call_id for m in messages[1:3]] == ["call_a", "call_b"]
+    assert messages[-1].content == [
+        TextContent(text="between calls"),
+        TextContent(text="between results"),
+    ]
+
+
+def test_user_input_inside_an_unfinished_batch_keeps_its_place():
+    first = create_action_event(
+        "shared", "terminal", "call_a", "response", {"command": "a"}
+    )
+    second = create_action_event(
+        "", "terminal", "call_b", "response", {"command": "b"}
+    ).model_copy(update={"thought": []})
+    follow_up = MessageEvent(
+        source="user",
+        llm_message=Message(role="user", content=[TextContent(text="later")]),
+    )
+
+    events: list[LLMConvertibleEvent] = [
+        first,
+        second,
+        _observation(first, "a"),
+        follow_up,
+    ]
+    messages = LLMConvertibleEvent.events_to_messages(events)
+
+    assert [m.role for m in messages] == ["assistant", "tool", "user"]

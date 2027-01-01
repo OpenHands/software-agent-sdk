@@ -25,6 +25,7 @@ from pydantic import (
     model_validator,
 )
 
+from openhands.sdk.marketplace import MarketplaceRegistration
 from openhands.sdk.settings import (
     AgentSettingsConfig,
     ConversationSettings,
@@ -148,7 +149,28 @@ def _deep_merge(
     return result
 
 
-PERSISTED_SETTINGS_SCHEMA_VERSION = 7
+PERSISTED_SETTINGS_SCHEMA_VERSION = 8
+
+
+class MarketplaceSourceSettings(MarketplaceRegistration):
+    """A marketplace the user added, as stored in their settings.
+
+    ``trusted`` gates entries that run code (plugins, Apps, stdio MCP servers,
+    automation templates): they can be browsed from an untrusted source but
+    not installed through the marketplace or loaded at conversation start.
+    ``token_secret`` names the secret holding an access token for a private
+    repository; the token value itself is never stored here. ``auto_load``
+    applies at conversation start only to a trusted source without a token.
+    """
+
+    trusted: bool = Field(
+        default=False,
+        description="Whether entries that run code may be installed or loaded",
+    )
+    token_secret: str | None = Field(
+        default=None,
+        description="Name of the secret holding the repository access token",
+    )
 
 
 class PersistedSettings(BaseModel):
@@ -216,6 +238,14 @@ class PersistedSettings(BaseModel):
             "Opaque dict the agent-server persists on behalf of the frontend. "
             "Updated through misc_settings_diff (deep-merged); contents are "
             "never read or validated by the agent-server."
+        ),
+    )
+    marketplaces: list[MarketplaceSourceSettings] = Field(
+        default_factory=list,
+        description=(
+            "Marketplaces the user added, on top of the instance defaults. "
+            "Changed through /api/marketplaces; additive with a default, so "
+            "older settings files load with an empty list."
         ),
     )
 
@@ -418,12 +448,16 @@ class PersistedSettings(BaseModel):
           (retired tool switches folded into ``tools``).
         - **v6**: nested ``agent_settings`` advanced to schema v9
           (removed deprecated live input paths; persisted inputs still migrate).
-        - **v7** (current): nested ``agent_settings`` advanced to schema v10
+        - **v7**: nested ``agent_settings`` advanced to schema v10
           (MCP servers with neither ``command`` nor ``url`` are dropped).
+        - **v8** (current): nested ``agent_settings`` advanced to schema v11
+          (``llm.log_completions`` renamed to ``log_completions_to_file``).
 
         ``experimental_features`` was added within v7 without a bump: it is
         additive and defaults to empty. An older server ignores it and drops
         it on its next save, so after a downgrade every feature is off again.
+        ``marketplaces`` was added the same way: an older server drops the
+        user's added marketplaces on its next save.
         """
         if not isinstance(data, dict):
             return cls.model_validate(data, context=context)

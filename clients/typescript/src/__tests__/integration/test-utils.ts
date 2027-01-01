@@ -4,7 +4,23 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { onTestFinished } from 'vitest';
+import type { HttpClient } from '../../index';
 import { getServerTestConfig } from './test-config';
+
+export function registerConversationCleanup(
+  client: HttpClient,
+  conversationId: string,
+  close: () => void | Promise<void>
+): void {
+  onTestFinished(async () => {
+    try {
+      await close();
+    } finally {
+      await client.delete(`/api/conversations/${conversationId}`);
+    }
+  });
+}
 
 /**
  * Wait for a condition to become true, with timeout

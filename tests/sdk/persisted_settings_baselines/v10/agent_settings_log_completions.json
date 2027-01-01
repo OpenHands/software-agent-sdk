@@ -1,0 +1,13 @@
+{
+  "__expected__": {
+    "agent_kind": "openhands",
+    "llm.model": "fixture-v10-log-completions-llm",
+    "llm.log_completions_to_file": true
+  },
+  "schema_version": 10,
+  "agent_kind": "openhands",
+  "llm": {
+    "model": "fixture-v10-log-completions-llm",
+    "log_completions": true
+  }
+}

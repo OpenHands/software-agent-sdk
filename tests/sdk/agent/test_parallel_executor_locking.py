@@ -1,11 +1,14 @@
 """Integration tests for ParallelToolExecutor resource locking."""
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import MagicMock
 
 from openhands.sdk.agent.parallel_executor import ParallelToolExecutor
+from openhands.sdk.conversation.cancellation import CancellationToken
 from openhands.sdk.conversation.resource_lock_manager import ResourceLockManager
+from openhands.sdk.event import AgentErrorEvent
 from openhands.sdk.tool.tool import DeclaredResources, ToolAnnotations
 
 
@@ -148,6 +151,33 @@ def test_no_tools_dict_skips_locking():
     results = executor.execute_batch(actions, lambda a: [_ok_event()])
 
     assert len(results) == 3
+
+
+def test_tool_waiting_for_resource_does_not_run_after_cancellation():
+    manager = ResourceLockManager()
+    executor = ParallelToolExecutor(lock_manager=manager)
+    token = CancellationToken()
+    resource = "file:/x"
+    resources_requested = threading.Event()
+    action = _make_action()
+    action.id = "lock-waiter"
+    tool = _make_tool()
+
+    def declared_resources(_):
+        resources_requested.set()
+        return DeclaredResources(keys=(resource,), declared=True)
+
+    tool.declared_resources = declared_resources
+    runner = MagicMock(return_value=[])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with manager.lock(resource):
+            future = pool.submit(executor._run_safe, action, runner, tool, token)
+            assert resources_requested.wait(5)
+            token.cancel()
+        (result,) = future.result(timeout=5)
+
+    runner.assert_not_called()
+    assert isinstance(result, AgentErrorEvent) and result.cancelled is True
 
 
 # ── action.action is None → tool-wide mutex ──────────────────────

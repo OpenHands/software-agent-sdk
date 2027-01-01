@@ -167,7 +167,7 @@ def _advertised_user_memory_dir(agent: Agent) -> Path:
 
 def _memory_agent() -> Agent:
     return Agent(
-        llm=LLM(model="claude-sonnet-4-5", usage_id="memory-align"),
+        llm=LLM(model="claude-sonnet-5-5", usage_id="memory-align"),
         tools=[],
         agent_context=AgentContext(load_memory=True),
     )
@@ -257,7 +257,7 @@ def test_user_memory_line_absent_when_memory_disabled(
     """No user-memory directory is advertised unless memory is enabled."""
     monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistent"))
     agent = Agent(
-        llm=LLM(model="claude-sonnet-4-5", usage_id="memory-off"),
+        llm=LLM(model="claude-sonnet-5-5", usage_id="memory-off"),
         tools=[],
         agent_context=AgentContext(load_memory=False),
     )

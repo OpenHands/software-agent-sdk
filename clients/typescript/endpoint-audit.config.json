@@ -49,6 +49,7 @@
         "DELETE /api/projects/{}/conversations/{}",
         "DELETE /api/projects/{}/memory/{}",
         "GET /api/projects",
+        "GET /api/projects/summaries",
         "GET /api/projects/{}",
         "GET /api/projects/{}/artifacts",
         "GET /api/projects/{}/artifacts/{}",
@@ -70,8 +71,8 @@
       "tracking": "https://github.com/OpenHands/software-agent-sdk/pull/6602"
     },
     {
-      "endpoints": ["POST /api/conversations/{}/ask_user/answer"],
-      "reason": "Client-ahead API for decision cards (ask_user), added with the Agent Server endpoint in the same PR.",
+      "endpoints": ["POST /api/conversations/{}/user_input/{}/answer"],
+      "reason": "Client-ahead API for answering requests for user input (decision cards), added with the Agent Server endpoint in the same PR.",
       "owner": "OpenHands SDK maintainers",
       "tracking": "https://github.com/OpenHands/software-agent-sdk/issues/5570"
     },
@@ -84,6 +85,11 @@
     {
       "endpoints": ["POST /api/conversations/{}/switch_acp_effort"],
       "reason": "Client-ahead API for the ACP reasoning-effort switch, until the pinned Agent Server release includes it.",
+      "owner": "OpenHands SDK maintainers"
+    },
+    {
+      "endpoints": ["POST /api/conversations/{}/switch_reasoning_effort"],
+      "reason": "Client-ahead API for the unified reasoning-effort switch, until the pinned Agent Server release includes it.",
       "owner": "OpenHands SDK maintainers"
     },
     {

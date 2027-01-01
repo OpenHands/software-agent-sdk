@@ -81,6 +81,7 @@ def preview_launch(
         launched = finalize(resolved, runtime, load_memory=load_memory)
     except UnresolvedProfileReferences as exc:
         diagnostics.errors.extend(exc.problems)
+        diagnostics.dangling_llm_profile_refs = exc.llm_profile_refs
         diagnostics.dangling_mcp_server_refs = exc.mcp_server_refs
         diagnostics.dangling_meta_profile_ref = exc.meta_profile_ref
         diagnostics.dangling_meta_profile_llm_refs = exc.meta_profile_llm_refs

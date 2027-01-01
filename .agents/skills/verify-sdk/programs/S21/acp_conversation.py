@@ -11,6 +11,8 @@ Usage: acp_conversation.py MODE
   errors     init failures: auth required, missing binary, startup timeout,
              custom tools; a failed init is retried on the same conversation
   timeouts   idle timeout with a steady and a silent server, retries
+  transport-lost  the server process dies mid-turn; then the next turn, with
+             run() and with arun()
   cancel     cancel `arun()` mid-prompt, then run another turn
   codex      a server launched as a `codex-acp` binary: file secrets, data
              dir isolation, auth method choice, model + reasoning effort
@@ -517,6 +519,10 @@ elif mode == "errors":
         conversation = Conversation(
             agent=agent, workspace=str(workspace), visualizer=None
         )
+        starts_before = len(journal("start"))
+        inits_before = len(journal("initialize"))
+        prompts_before = len(journal("prompt"))
+        warnings_before = len(warnings_seen)
         t0 = time.monotonic()
         error = run_turn(conversation, "hello")
         cases[name] = {
@@ -524,6 +530,13 @@ elif mode == "errors":
             "errors": errors_of(conversation),
             "seconds": round(time.monotonic() - t0, 1),
             "status": conversation.state.execution_status.value,
+            "server_starts": len(journal("start")) - starts_before,
+            "initializes": len(journal("initialize")) - inits_before,
+            "prompts_sent": len(journal("prompt")) - prompts_before,
+            "finishes": len(finishes(conversation)),
+            "startup_retries": sum(
+                "retrying once" in w for w in warnings_seen[warnings_before:]
+            ),
         }
         for k, v in saved.items():
             if v is None:
@@ -555,6 +568,14 @@ elif mode == "errors":
         ACPAgent(acp_command=FAKE, acp_startup_timeout=2.0),
         {"FAKE_ACP_INIT_SLEEP": "20"},
     )
+    init_case(
+        "startup_stall_once",
+        ACPAgent(acp_command=FAKE, acp_startup_timeout=2.0),
+        {
+            "FAKE_ACP_INIT_SLEEP": "20",
+            "FAKE_ACP_INIT_STALL_ONCE": str(work / "init-stalled-once"),
+        },
+    )
     from openhands.sdk import Tool
 
     try:
@@ -576,10 +597,20 @@ elif mode == "timeouts":
         cancels_before = len(journal("cancel"))
         t0 = time.monotonic()
         error = run_turn(conversation, f"{tag} work")
+        seconds = round(time.monotonic() - t0, 1)
         new_events = list(conversation.state.events)[before:]
+        # A timed-out step sends session/cancel without waiting for it, so the
+        # fake server may journal it just after run() returns.
+        deadline = time.monotonic() + 3
+        while (
+            conversation.state.execution_status.value == "error"
+            and len(journal("cancel")) == cancels_before
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.1)
         return {
             "raised": error,
-            "seconds": round(time.monotonic() - t0, 1),
+            "seconds": seconds,
             "status": conversation.state.execution_status.value,
             "prompts_sent": len(journal("prompt")) - prompts_before,
             "cancel_sent": len(journal("cancel")) - cancels_before,
@@ -618,6 +649,58 @@ elif mode == "timeouts":
     cases["hang"] = timed_turn(silent, "[hang]")
     silent.agent.close()
     silent.close()
+    result["cases"] = cases
+
+elif mode == "transport-lost":
+    cases = {}
+
+    def turn_facts(conversation, message, use_async: bool) -> dict:
+        before = len(conversation.state.events)
+        counts = {k: len(journal(k)) for k in ("prompt", "initialize", "session_load")}
+        t0 = time.monotonic()
+        conversation.send_message(message)
+        error = None
+        try:
+            if use_async:
+                asyncio.run(conversation.arun())
+            else:
+                conversation.run()
+        except Exception as exc:  # recorded, the checks judge it
+            error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        new_events = list(conversation.state.events)[before:]
+        return {
+            "raised": error,
+            "seconds": round(time.monotonic() - t0, 1),
+            "status": conversation.state.execution_status.value,
+            "prompts_sent": len(journal("prompt")) - counts["prompt"],
+            "server_starts": len(journal("initialize")) - counts["initialize"],
+            "session_loads": len(journal("session_load")) - counts["session_load"],
+            "finished": any(
+                isinstance(e, ActionEvent) and e.tool_name == "finish"
+                for e in new_events
+            ),
+            "errors": [
+                {"code": e.code, "detail": e.detail[:200]}
+                for e in new_events
+                if isinstance(e, ConversationErrorEvent)
+            ],
+        }
+
+    for name, use_async in (("sync", False), ("async", True)):
+        conversation = Conversation(
+            agent=ACPAgent(acp_command=FAKE, acp_prompt_timeout=10.0),
+            workspace=str(workspace),
+            persistence_dir=str(work / f"conversations-{name}"),
+            visualizer=None,
+        )
+        cases[name] = {
+            "first": turn_facts(conversation, "hello", use_async),
+            "died": turn_facts(conversation, "[die] work", use_async),
+            "next": turn_facts(conversation, "carry on", use_async),
+        }
+        cases[name]["dying_logged"] = len(journal("dying"))
+        conversation.agent.close()
+        conversation.close()
     result["cases"] = cases
 
 elif mode == "cancel":

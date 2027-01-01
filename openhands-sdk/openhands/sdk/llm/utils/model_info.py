@@ -48,7 +48,7 @@ def _register_proxy_alias_pricing(
     """Register a `litellm_proxy/*` alias into litellm's `model_cost` (#4816).
 
     litellm strips the `litellm_proxy/` prefix and parses the first segment as
-    the provider, so a custom name like `prod/claude-sonnet-4-5-bedrock` makes
+    the provider, so a custom name like `prod/claude-sonnet-5-5-bedrock` makes
     `cost_per_token` raise and the span is silently priced $0. Registering the
     alias with the underlying model's pricing makes it priceable without
     renaming the proxy model.

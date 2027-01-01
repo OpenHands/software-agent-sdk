@@ -8,6 +8,7 @@ Usage: views.py MODE
   fork         fork(): copy, independence, metrics, agent, title, tags, reload
   fork-secrets fork() of a cipher-backed conversation: the api key and the
                conversation secrets on the fork's disk, a reload, a step
+               (the cipher key is $VERIFY_CIPHER_KEY when set)
   branch       parent ids, fork(from_event_id=...), navigate_to(...)
   goal         run_goal with a judge LLM: complete, capped, unparsable verdict
   final        get_agent_final_response for finish, text, nothing, both
@@ -15,8 +16,11 @@ Usage: views.py MODE
   interactive  feed input to python3 running in the terminal
 """
 
+import base64
+import hashlib
 import io
 import json
+import os
 import sys
 import uuid
 from contextlib import redirect_stdout
@@ -233,7 +237,12 @@ elif mode == "fork-secrets":
 
     API_KEY = "sk-fork-verify-123"
     SECRETS = {"VERIFY_TOKEN": "tok-fork-123", "LATER_TOKEN": "later-token-4567"}
-    cipher = Cipher("verify-fork-cipher-key")
+    # VERIFY_CIPHER_KEY: any string a deployment uses as its secret key.
+    cipher_key = os.environ.get("VERIFY_CIPHER_KEY") or "verify-fork-cipher-key"
+    cipher = Cipher(cipher_key)
+    standard = base64.b64encode(hashlib.sha256(cipher_key.encode()).digest())
+    out["cipher_key_chars"] = len(cipher_key)
+    out["standard_b64_has_plus_or_slash"] = b"+" in standard or b"/" in standard
 
     def on_disk(raw, plain):
         """How a secret field sits in base_state.json."""

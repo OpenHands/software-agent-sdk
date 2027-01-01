@@ -48,7 +48,7 @@ def create_llm(
         "model": model,
         "base_url": base_url,
         "api_key": SecretStr(api_key),
-        "log_completions": True,
+        "log_completions_to_file": True,
         **kwargs,
     }
     if log_completions_folder:

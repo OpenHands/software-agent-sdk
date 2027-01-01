@@ -16,20 +16,15 @@ thread. The user reacts through `POST /api/conversations/{id}/reactions`,
 which does not run the agent. Emoji are a fixed set of shortcodes: `eyes`,
 `+1`, `white_check_mark`, `tada`, `thinking_face`, `heart`.
 
-Reactions sit behind the user-facing feature flag `conversation_reactions`
-("Conversation reactions", off by default). While it is on, every new
-OpenHands-agent conversation gets `react` and `unreact` without naming them,
-and the REST route accepts reactions; while it is off, the route answers 409
-and new conversations do not get the tools. Flags are listed with
-`GET /api/settings/experimental` and switched with
-`PATCH /api/settings/experimental/{key}` `{"enabled": bool}`, stored in
-`PersistedSettings.experimental_features`, and read when a conversation starts.
-A server inside a Docker runtime has no settings of its own: the host passes
-the user's switches in `OH_RUNTIME_EXPERIMENTAL_FEATURES` (a JSON object), which
-then picks the tools of new conversations, and that server's REST route stops
-checking the switch because the host checks it before forwarding.
+The user's reactions are always on: the REST route needs no switch. The
+agent's `react` and `unreact` tools are picked like any other tool (an agent
+profile's `tools`, or `--tools` here): neither is in the standard set, so an
+agent reacts only when the user picks them. They used to come from the
+`conversation_reactions` experimental switch, which is gone; a conversation
+started while it was on keeps both tools, and a `conversation_reactions` key
+left in `settings.json` is ignored.
 
-Source: `openhands-sdk/openhands/sdk/event/reaction.py`, `openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py` (`react`), `openhands-sdk/openhands/sdk/agent/agent.py` (`follow_up_events`), `openhands-tools/openhands/tools/reaction/`, `openhands-agent-server/openhands/agent_server/event_router.py`, `openhands-agent-server/openhands/agent_server/experimental_features.py`, `openhands-agent-server/openhands/agent_server/experimental_features_router.py`, `openhands-sdk/openhands/sdk/launch/finalize.py` (`experimental_feature_tools`), `openhands-sdk/openhands/sdk/context/view/view.py`, `openhands-agent-server/openhands/agent_server/docker_runtime/routers.py`, `clients/typescript/src/client/conversation-client.ts`, `clients/typescript/src/client/settings-client.ts`
+Source: `openhands-sdk/openhands/sdk/event/reaction.py`, `openhands-sdk/openhands/sdk/conversation/impl/local_conversation.py` (`react`), `openhands-sdk/openhands/sdk/agent/agent.py` (`follow_up_events`), `openhands-tools/openhands/tools/reaction/`, `openhands-agent-server/openhands/agent_server/event_router.py`, `openhands-agent-server/openhands/agent_server/tool_router.py`, `openhands-sdk/openhands/sdk/context/view/view.py`, `clients/typescript/src/client/conversation-client.ts`
 
 Needs: `llm`
 
@@ -37,8 +32,8 @@ Routes: `POST /api/conversations/{conversation_id}/reactions`
 
 ## Sub-features
 
-- `F37.flag`: `GET /api/settings/experimental` lists `conversation_reactions` with `enabled: false` on a fresh server; `PATCH .../conversation_reactions` `{"enabled": true}` returns it on and the list agrees; an unknown key is 404.
-- `F37.flag-gates`: with the flag off, `POST .../reactions` is 409 and a new conversation has no `react`/`unreact`; with it on, a new conversation started without naming them has both tools. Turning it off again refuses the route at once (409 `Conversation reactions are turned off`) while that conversation keeps its tools.
+- `F37.catalog`: `GET /api/tools/catalog` lists `react` and `unreact` as `user_selectable`, with a description, and not `in_default_set`.
+- `F37.picked`: no conversation gets either tool unasked (the standard set leaves them out and no switch adds them); one started naming them has both. `GET /api/settings/experimental` lists no `conversation_reactions` switch, and `POST .../reactions` answers 200 on a conversation whose agent has no reaction tools.
 - `F37.rest`: `POST .../reactions` with `{emoji, target_event_id}` saves a user `ReactionEvent` on that message and returns it; `removed: true` saves the removal; the conversation stays `idle`.
 - `F37.rest-validation`: an emoji outside the set is 422, an unknown target is 400, and leaving out the target with no agent message yet is 400; nothing is saved.
 - `F37.tool`: an agent with `react` reacts to the user's latest message when asked to react first, and leaves the reaction on after it answers: the log has the tool's `ObservationEvent` followed by one agent `ReactionEvent` whose target is that message, and no removal.
@@ -46,8 +41,7 @@ Routes: `POST /api/conversations/{conversation_id}/reactions`
 - `F37.rest-default`: after the agent has answered, a reaction without `target_event_id` goes on its answer: the latest agent message or `finish`.
 - `F37.agent-sees-user-reactions`: a user's reaction on the agent's `finish` keeps the answer's text in `target_text_ending`, and the next model request carries it as `[The user reacted ❤️ to this message:]` plus that text, while the agent's own `react` reaction never appears as a reaction line.
 - `F37.rest-active-branch`: after navigating back before the agent's answer, the abandoned answer is 400 `No message with id ...`, a reaction without a target is 400 `There is no agent message to react to.`, an event that is not a message is 400 `Event ... is not a message.`, and the user's message on the active branch still takes a reaction.
-- `F37.ts-client`: the TypeScript `SettingsClient` lists and switches the flag (an unknown key rejects with a 404 `HttpError`) and `ConversationClient.react` adds and removes a reaction that a GET of the event shows; a reaction with nothing to target rejects with a 400 `HttpError`.
-- `F37.runtime-env`: with `OH_RUNTIME_EXPERIMENTAL_FEATURES='{"conversation_reactions": true}'` and the stored flag off, new conversations get both tools and `POST .../reactions` answers 200; with `{}` new conversations get neither.
+- `F37.ts-client`: the TypeScript `ConversationClient.react` adds and removes a reaction that a GET of the event shows; a reaction with nothing to target rejects with a 400 `HttpError`.
 - `F37.rest-response-parent`: the `ReactionEvent` that `POST .../reactions` returns is the event as stored, with the same `parent_id` (the reacted message when it is the active leaf) that search, get-one and the socket show.
 
 ## How to get to it (agent POV)
@@ -58,25 +52,19 @@ Routes: `POST /api/conversations/{conversation_id}/reactions`
   until it joins the events). Without `target_event_id` it targets the
   agent's latest message or `finish` action; any message on the active branch,
   the user's own included, can be targeted. It never runs the agent.
-- REST: `GET /api/settings/experimental` and
-  `PATCH /api/settings/experimental/{key}` (owned by F18) switch the flag.
-- Agent tools (registered by the agent-server, not part of the default
-  preset): `react` and `unreact` from `openhands.tools.reaction`, with
+- REST: `GET /api/tools/catalog` (owned by F27) offers the agent's tools.
+- Agent tools (registered by the agent-server, not in the standard set):
+  `react` and `unreact` from `openhands.tools.reaction`, with
   `{"emoji", "message_id"?}`; without `message_id` they target the user's
-  latest message. The `conversation_reactions` feature flag adds them to
-  every new OpenHands-agent conversation; ACP agents do not get them.
+  latest message. A client picks them by name in the agent's `tools`; ACP
+  agents run their own tools.
 - Events: `ReactionEvent` in search, get-one and the socket like other events;
   the latest event for a (message, emoji, source) is the current state.
 - SDK: `LocalConversation.react(emoji, target_event_id=None, removed=False)`.
 - TypeScript client: `ConversationClient.react(conversationId, emoji,
-  {targetEventId?, removed?})`, `SettingsClient.listExperimentalFeatures()`
-  and `updateExperimentalFeature(key, enabled)`; the `ReactionEvent` type and
+  {targetEventId?, removed?})`; the `ReactionEvent` type and
   `isReactionEvent` guard (`clients/typescript/src/events/types.ts`). Recipe
   `F37.ts-client` runs them on the built package (`clients/typescript/dist`).
-- Configuration: `OH_RUNTIME_EXPERIMENTAL_FEATURES` (JSON object of switches,
-  set by a Docker-runtime host for its container's server) replaces the stored
-  switches for new conversations and turns off the route's own check
-  (`F37.runtime-env`).
 
 ## Driving it with control-agent-server
 
@@ -93,31 +81,21 @@ Preconditions:
   RM=$(control-agent-server api GET "/api/conversations/$RC/events/search" --query body=QA_F37 --field items.0.id)
   ```
 
-- **The feature flag (`F37.flag`, `F37.flag-gates`).**
+- **Picked, not given (`F37.catalog`, `F37.picked`).**
   ```sh
-  control-agent-server api GET /api/settings/experimental \
-    --check 0.key eq conversation_reactions --check 0.enabled eq false --save F37.flag/list
-  OFF=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
-  control-agent-server api POST "/api/conversations/$OFF/reactions" --json '{"emoji": "eyes"}' --expect 409
-  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' \
-    --expect 200 --check enabled eq true
-  control-agent-server api PATCH /api/settings/experimental/time_travel --json '{"enabled": true}' --expect 404
-  ON=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  control-agent-server api GET /api/tools/catalog --save F37.catalog/catalog --field . \
+    | jq -e '[.tools[] | select(.name == "react" or .name == "unreact")
+             | select(.user_selectable and (.in_default_set | not) and (.description | length > 0))] | length == 2'
+  control-agent-server api GET "/api/conversations/$RC" --check agent.tools len-eq 0 --save F37.picked/none
+  ON=$(control-agent-server conversation start --no-autotitle --tools react,unreact --print-id)
   control-agent-server api GET "/api/conversations/$ON" --check agent.tools len-eq 2 --check agent.tools.0.name eq react \
-    --check agent.tools.1.name eq unreact --save F37.flag-gates/tools
-  control-agent-server api GET "/api/conversations/$OFF" --check agent.tools len-eq 0
-  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": false}' --expect 200
-  control-agent-server api POST "/api/conversations/$ON/reactions" --json '{"emoji": "eyes"}' --expect 409 \
-    --check detail eq 'Conversation reactions are turned off' --save F37.flag-gates/off-again
-  control-agent-server api GET "/api/conversations/$ON" --check agent.tools len-eq 2
-  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' --expect 200 \
-    --check enabled eq true
+    --check agent.tools.1.name eq unreact --save F37.picked/tools
+  control-agent-server api GET /api/settings/experimental --check . not-contains conversation_reactions
   ```
-  Switching the flag off again refuses the route at once, while the
-  conversation started under it keeps `react` and `unreact`. The flag is on
-  again, and stays on for the rest of this family.
+  The standard set leaves both tools out, a conversation with no tools gets
+  none added, naming them gives both, and no switch exists any more. `$RC`
+  has no reaction tools, and the next bullet reacts on it all the same.
 - **React over REST (`F37.rest`).**
-  Requires: `F37.flag`
   ```sh
   control-agent-server api POST "/api/conversations/$RC/reactions" --json "{\"emoji\": \"heart\", \"target_event_id\": \"$RM\"}" \
     --expect 200 --check kind eq ReactionEvent --check source eq user --check emoji eq heart \
@@ -140,10 +118,9 @@ Preconditions:
   Nothing new is saved.
 - **Model-backed: the agent reacts (`F37.tool`).**
   Needs: `llm`
-  Requires: `F37.flag-gates` (it turns the reactions flag on; without it the
-  agent has no react tool)
+  Requires: `F37.picked`
   ```sh
-  AC=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
+  AC=$(control-agent-server conversation start --no-autotitle --tools react,unreact --print-id)
   control-agent-server conversation send "$AC" --wait --timeout 300 --text 'QA_F37_TOOL Please react to this message with the eyes emoji first, then reply with the single word ok.'
   AM=$(control-agent-server api GET "/api/conversations/$AC/events/search" --query body=QA_F37_TOOL --field items.0.id)
   control-agent-server api GET "/api/conversations/$AC/events/search" --query kind=ReactionEvent \
@@ -172,7 +149,6 @@ Preconditions:
 - **Reacting while a tool call waits (`F37.rest-while-confirming`).** A
   conversation that confirms every action answers once, then stops at its
   next tool call; the user reacts to the first answer while it waits.
-  Requires: `F37.flag-gates`
   ```sh
   WC=$(control-agent-server conversation start --confirmation-policy always --prompt 'Run: echo first' --wait --until waiting_for_confirmation --print-id)
   control-agent-server api POST "/api/conversations/$WC/events/respond_to_confirmation" --json '{"accept": true}' --expect 200
@@ -200,12 +176,11 @@ Preconditions:
   it with an `llm-stub` (a recorder here, not a stand-in for a happy path): the
   stub reacts with `eyes`, then answers with `finish`; the user puts `heart`
   on that answer; the next request carries the user's reaction line and no
-  line for the agent's own reaction.
-  Requires: `F37.flag`
+  line for the agent's own reaction. The stub's agent picks `react`.
   ```sh
   SEE=$(control-agent-server fixture llm-stub --name qa-f37-see --step 'tool:react:{"emoji":"eyes"}' \
     --step 'tool:finish:{"message":"QA_F37_ANSWER"}' --print-path)
-  SEE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$SEE/v1\", \"num_retries\": 0}, \"tools\": []}"
+  SEE_AGENT="{\"llm\": {\"model\": \"openai/qa-stub\", \"api_key\": \"qa-stub-key\", \"base_url\": \"$SEE/v1\", \"num_retries\": 0}, \"tools\": [{\"name\": \"react\"}]}"
   SC=$(control-agent-server conversation start --no-autotitle --body-json "{\"agent\": $SEE_AGENT}" --prompt 'QA_F37_SEE first' \
     --wait --timeout 120 --print-id)
   control-agent-server api GET "/api/conversations/$SC/events/search" --query kind=ReactionEvent \
@@ -249,9 +224,8 @@ Preconditions:
   The agent's `finish` is still stored but no longer on the active branch, so
   it cannot be reacted to; the user's own message can.
 - **TypeScript client (`F37.ts-client`).** A program drives
-  `SettingsClient` and `ConversationClient` against the run.
+  `ConversationClient` against the run.
   Needs: `node`
-  Requires: `F37.flag`
   ```sh
   test -f clients/typescript/dist/clients.js || (cd clients/typescript && npm ci && npm run build)
   TSC=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
@@ -261,18 +235,11 @@ Preconditions:
   import { pathToFileURL } from 'node:url';
 
   const dist = (file) => pathToFileURL(resolve('clients/typescript/dist', file)).href;
-  const { SettingsClient, ConversationClient } = await import(dist('clients.js'));
+  const { ConversationClient } = await import(dist('clients.js'));
   const { isHttpError } = await import(dist('index.js'));
   const opts = { host: process.env.AGENT_SERVER_URL, apiKey: process.env.SESSION_API_KEY };
-  const settings = new SettingsClient(opts);
   const conversations = new ConversationClient(opts);
   const [cid, target, empty] = [process.env.QA_F37_CID, process.env.QA_F37_TARGET, process.env.QA_F37_EMPTY];
-
-  const flags = await settings.listExperimentalFeatures();
-  assert.equal(flags.find((f) => f.key === 'conversation_reactions')?.enabled, true);
-  assert.equal((await settings.updateExperimentalFeature('conversation_reactions', true)).enabled, true);
-  await assert.rejects(settings.updateExperimentalFeature('qa_f37_unknown', true),
-    (err) => isHttpError(err) && err.status === 404);
 
   const added = await conversations.react(cid, 'tada', { targetEventId: target });
   assert.equal(added.kind, 'ReactionEvent');
@@ -291,36 +258,11 @@ Preconditions:
   control-agent-server api GET "/api/conversations/$RC/events/$TS_ADDED" --expect 200 --check kind eq ReactionEvent \
     --check emoji eq tada --check target_event_id eq "$RM" --save F37.ts-client/added
   ```
-  The flag reads on, the unknown key rejects with 404, and the reaction the
-  client added is in the conversation's log.
-- **Inside a Docker runtime (`F37.runtime-env`).** Translated: the env
-  variable a Docker-runtime host passes to its container's server is set on
-  this run's server directly, with the stored flag off.
-  Requires: `F37.flag`
-  ```sh
-  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": false}' --expect 200
-  control-agent-server restart --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={"conversation_reactions": true}'
-  control-agent-server api GET /api/settings/experimental --check 0.enabled eq false
-  RT=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
-  control-agent-server api GET "/api/conversations/$RT" --check agent.tools len-eq 2 --save F37.runtime-env/tools
-  control-agent-server api POST "/api/conversations/$RC/reactions" --json "{\"emoji\": \"+1\", \"target_event_id\": \"$RM\"}" \
-    --expect 200 --check emoji eq '+1' --save F37.runtime-env/react
-  control-agent-server restart --reset-config --env 'OH_RUNTIME_EXPERIMENTAL_FEATURES={}'
-  RT0=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
-  control-agent-server api GET "/api/conversations/$RT0" --check agent.tools len-eq 0
-  control-agent-server restart --reset-config
-  control-agent-server api POST "/api/conversations/$RC/reactions" --json "{\"emoji\": \"+1\", \"target_event_id\": \"$RM\"}" --expect 409
-  ```
-  With the variable set, the server takes its switches from it and leaves
-  the route's check to the host; without it, the stored (off) flag applies
-  again.
-
+  The reaction the client added is in the conversation's log.
 - **The response is the stored event (`F37.rest-response-parent`).**
   A reaction on the latest message is stamped with that message as its
   parent; the POST answer carries the same `parent_id` as the stored copy.
-  Requires: `F37.flag`
   ```sh
-  control-agent-server api PATCH /api/settings/experimental/conversation_reactions --json '{"enabled": true}' --expect 200
   PC=$(control-agent-server conversation start --no-autotitle --tools none --print-id)
   control-agent-server api POST "/api/conversations/$PC/events" \
     --json '{"role": "user", "content": [{"type": "text", "text": "QA_F37_PARENT"}], "run": false}' --expect 200
@@ -338,10 +280,9 @@ Preconditions:
 
 ## Gotchas
 
-- The flag is read when a conversation starts: turning it on or off does not
-  change the tools of running conversations, only the REST route. Child
-  conversations reuse their parent's agent, and so its tools.
-
+- Tools are picked when a conversation starts: picking `react` for an agent
+  profile does not give an open conversation the tool. Child conversations
+  reuse their parent's agent, and so its tools.
 - Reactions do not wake the agent. A user's `+1` on a question is not an
   answer yet.
 - The agent's `react` call is an ordinary tool call, so the `ActionEvent` and
@@ -354,7 +295,11 @@ Preconditions:
   abandoned branch cannot be reacted to.
 - A client older than this event kind cannot parse a conversation's events
   once it holds a reaction, as with any new event kind.
-- Agent Canvas does not call the reaction or experimental-feature routes yet
-  and pins a release without them; its Features page and reaction chips are
-  [OpenHands/OpenHands#19505](https://github.com/OpenHands/OpenHands/issues/19505)
-  (PR [#19503](https://github.com/OpenHands/OpenHands/pull/19503)).
+- Agent Canvas shows reaction chips and lets the user react
+  ([OpenHands/OpenHands#19503](https://github.com/OpenHands/OpenHands/pull/19503)),
+  but it still shows the Add reaction control only while the
+  `conversation_reactions` switch is on. This server no longer lists that
+  switch, so Canvas 1.54.0 (which pins this server, 1.71.1) shows chips but
+  never the Add reaction button and has no switch to bring it back; the
+  route itself answers 200. Follow-up:
+  [OpenHands/OpenHands#20731](https://github.com/OpenHands/OpenHands/issues/20731).

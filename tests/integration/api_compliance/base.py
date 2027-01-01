@@ -8,6 +8,7 @@ from pydantic import SecretStr
 
 from openhands.sdk import LLM
 from openhands.sdk.llm import Message
+from openhands.sdk.llm.exceptions import LLMTimeoutError
 from tests.integration.api_compliance.result import APIResponse, ComplianceTestResult
 
 
@@ -138,7 +139,7 @@ class BaseAPIComplianceTest(ABC):
                 else None,
                 notes="API accepted malformed input (unexpected)",
             )
-        except TimeoutError as e:
+        except (TimeoutError, LLMTimeoutError) as e:
             return ComplianceTestResult(
                 pattern_name=self.pattern_name,
                 model=llm.model,

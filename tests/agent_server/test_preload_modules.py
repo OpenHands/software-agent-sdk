@@ -15,6 +15,7 @@ from openhands.agent_server.__main__ import (
     extend_python_path,
     preload_modules,
 )
+from openhands.agent_server.session_key_hash import hash_session_api_key
 
 
 class TestPreloadModules:
@@ -374,12 +375,57 @@ class TestMainBindHostGuard:
         assert exc_info.value.code == 0
         assert captured["host"] == "0.0.0.0"
 
-    @pytest.mark.parametrize("wildcard", ["0.0.0.0", "::", "[::]"])
-    def test_explicit_wildcard_warns_without_key(
+    def test_default_host_is_wildcard_with_only_a_key_hash(self, monkeypatch, tmp_path):
+        self._no_key_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("OH_SESSION_API_KEY_HASHES_0", hash_session_api_key("k"))
+        captured: dict = {}
+
+        def capture_config(app, *, host, **kwargs):
+            captured["host"] = host
+            return MagicMock()
+
+        with (
+            patch("sys.argv", ["prog", "--port", "4321"]),
+            patch("openhands.agent_server.__main__.preload_modules"),
+            patch("openhands.agent_server.__main__._setup_crash_diagnostics"),
+            patch("openhands.agent_server.__main__.LoggingServer") as mock_server,
+            patch("openhands.agent_server.__main__.Config", side_effect=capture_config),
+        ):
+            mock_server.return_value.run.side_effect = SystemExit(0)
+            from openhands.agent_server.__main__ import main
+
+            with pytest.raises(SystemExit) as exc_info:
+                main()
+
+        assert exc_info.value.code == 0
+        assert captured["host"] == "0.0.0.0"
+
+    @pytest.mark.parametrize("wildcard", ["0.0.0.0", "::", "[::]", "192.0.2.10"])
+    def test_non_loopback_host_without_credentials_refuses_to_start(
+        self, monkeypatch, tmp_path, wildcard
+    ):
+        self._no_key_env(monkeypatch, tmp_path)
+
+        with (
+            patch("sys.argv", ["prog", "--host", wildcard, "--port", "4321"]),
+            patch("openhands.agent_server.__main__.preload_modules"),
+            patch("openhands.agent_server.__main__._setup_crash_diagnostics"),
+            patch("openhands.agent_server.__main__.LoggingServer") as mock_server,
+        ):
+            from openhands.agent_server.__main__ import main
+
+            with pytest.raises(SystemExit) as exc_info:
+                main()
+
+        assert "OH_AUTH_DISABLED" in str(exc_info.value.code)
+        mock_server.assert_not_called()
+
+    @pytest.mark.parametrize("wildcard", ["0.0.0.0", "::"])
+    def test_opt_out_flag_starts_unauthenticated_with_warning(
         self, monkeypatch, tmp_path, wildcard, caplog
     ):
-        """An explicit --host <wildcard> without a key is allowed but warned."""
         self._no_key_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("OH_AUTH_DISABLED", "true")
         captured: dict = {}
 
         def capture_config(app, *, host, **kwargs):
@@ -400,10 +446,9 @@ class TestMainBindHostGuard:
             with pytest.raises(SystemExit) as exc_info:
                 main()
 
-        # Allowed (operator's explicit choice) but warned.
         assert exc_info.value.code == 0
         assert captured["host"] == wildcard
-        assert any("without a session API key" in r.message for r in caplog.records)
+        assert any("OH_AUTH_DISABLED" in r.message for r in caplog.records)
 
     def test_explicit_wildcard_allowed_with_key(self, monkeypatch, tmp_path):
         """An explicit --host 0.0.0.0 with a key is allowed."""

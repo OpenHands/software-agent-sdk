@@ -65,6 +65,7 @@ def test_generate_dispatches_to_configured_api(default_llm, api_mode):
             include=None,
             store=False,
             add_security_risk_prediction=False,
+            add_summary=True,
             on_token=None,
             call_context=None,
         )
@@ -74,6 +75,7 @@ def test_generate_dispatches_to_configured_api(default_llm, api_mode):
             messages=messages,
             tools=None,
             add_security_risk_prediction=False,
+            add_summary=True,
             on_token=None,
             call_context=None,
         )
@@ -102,6 +104,7 @@ async def test_agenerate_dispatches_to_configured_api(default_llm, api_mode):
             include=None,
             store=False,
             add_security_risk_prediction=False,
+            add_summary=True,
             on_token=None,
             call_context=None,
         )
@@ -111,6 +114,7 @@ async def test_agenerate_dispatches_to_configured_api(default_llm, api_mode):
             messages=messages,
             tools=None,
             add_security_risk_prediction=False,
+            add_summary=True,
             on_token=None,
             call_context=None,
         )
@@ -1679,7 +1683,7 @@ def test_unmapped_model_with_logging_enabled(mock_transport):
             model="openai/UnmappedTestModel",
             api_key=SecretStr("test-key"),
             base_url="https://test.example.com/v1",
-            log_completions=True,
+            log_completions_to_file=True,
             log_completions_folder=tmpdir,
         )
 

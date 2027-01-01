@@ -4,6 +4,8 @@
 
 import type { HookConfig } from '../hooks';
 import type { LLM } from '../types/base';
+import type { InstalledCanvasExtensionResponse } from '../generated/agent-server-schema';
+import type { MCPServer as McpSettingsServer } from './mcp-settings';
 
 export interface AliveStatus {
   status: string;
@@ -224,6 +226,117 @@ export interface MarketplacePlugin {
 
 export interface MarketplaceCatalogResponse {
   plugins: MarketplacePlugin[];
+}
+
+/** Who registered a marketplace; narrower scopes only add names. */
+export type MarketplaceScope = 'instance' | 'personal';
+
+export type MarketplaceCatalogKind = 'skill' | 'plugin' | 'mcp' | 'app' | 'automation';
+
+/** A marketplace as `GET /api/marketplaces` lists it. */
+export interface MarketplaceSource {
+  name: string;
+  source: string;
+  ref: string | null;
+  repo_path: string | null;
+  scope: MarketplaceScope;
+  /** Entries that run code may only be installed from a trusted source. */
+  trusted: boolean;
+  auto_load: boolean | string[];
+  /** Name of the secret holding the repository token; never its value. */
+  token_secret: string | null;
+  is_default: boolean;
+  resolved_ref: string | null;
+  last_refreshed_at: string | null;
+  error_count: number;
+}
+
+export interface MarketplaceInstallSource {
+  source: string;
+  ref: string | null;
+  repo_path: string | null;
+}
+
+export interface MarketplaceCatalogEntry {
+  /** `kind:name@marketplace` */
+  id: string;
+  kind: MarketplaceCatalogKind;
+  name: string;
+  marketplace: string;
+  title: string;
+  description: string | null;
+  tags: string[];
+  version: string | null;
+  /** Installing or loading it brings content that runs on the host. */
+  runs_code: boolean;
+  install_source: MarketplaceInstallSource | null;
+  /** Automation templates: integration ids they need connected. */
+  requires: string[];
+  /** MCP servers, Apps and templates: their catalog JSON, unchanged. */
+  manifest: Record<string, unknown> | null;
+  /**
+   * Whether it is installed on this server. `other_source`: something of the
+   * same kind and name was installed from another repository. `null` for
+   * automation templates, which the automation service sets up.
+   */
+  install_state: MarketplaceInstallState | null;
+  /** Source of the installed copy when `install_state` is `other_source`. */
+  installed_from: string | null;
+}
+
+export type MarketplaceInstallState = 'installed' | 'other_source' | 'not_installed';
+
+export interface MarketplaceCatalogError {
+  marketplace: string;
+  /** Any kind the repository declares, including ones this server does not read. */
+  kind: string | null;
+  /** Entry name or file; null when the whole marketplace failed. */
+  entry: string | null;
+  message: string;
+}
+
+export interface CombinedMarketplaceCatalog {
+  marketplaces: MarketplaceSource[];
+  entries: MarketplaceCatalogEntry[];
+  errors: MarketplaceCatalogError[];
+}
+
+export interface AddMarketplaceRequest {
+  name?: string;
+  source: string;
+  ref?: string | null;
+  repo_path?: string | null;
+  trusted?: boolean;
+  auto_load?: boolean | string[];
+  token_secret?: string | null;
+}
+
+export interface UpdateMarketplaceRequest {
+  trusted?: boolean;
+  auto_load?: boolean | string[];
+}
+
+/** Automation templates are set up through the automation service instead. */
+export type MarketplaceInstallKind = 'skill' | 'plugin' | 'app' | 'mcp';
+
+export interface InstallMarketplaceEntryRequest {
+  kind: MarketplaceInstallKind;
+  name: string;
+  /** Replace a skill, plugin or App installed under the same name. */
+  force?: boolean;
+  /** MCP only: the key to store the server under. */
+  settings_key?: string;
+  /** MCP only: the server configured from the entry's connection options. */
+  mcp_server?: McpSettingsServer;
+}
+
+/** The field matching `kind` is set: `settings_key` for an MCP server. */
+export interface InstallMarketplaceEntryResponse {
+  kind: MarketplaceInstallKind;
+  skill: InstalledSkillInfo | null;
+  plugin: InstalledPluginInfo | null;
+  app: InstalledCanvasExtensionResponse | null;
+  settings_key: string | null;
 }
 
 export interface PluginsRequest {
