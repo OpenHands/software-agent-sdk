@@ -110,11 +110,6 @@
         "hash": "edd18d2ff8519b8296dfb7aa7895bf5e1e2c668a626da725e41390c26747eae8"
     },
     {
-        "file": "openhands-sdk/openhands/sdk/observability/laminar.py",
-        "name": "getattr",
-        "hash": "b5bcd8aea3ba63bce5220bc19ff504017e36402523dd1add6de1ece66d59be1c"
-    },
-    {
         "file": "openhands-sdk/openhands/sdk/settings/__init__.py",
         "name": "getattr",
         "hash": "c813b420150ebdc58a521958ab0ebce7a2bebfd34e0f2e9da1fa6b4bdfa8e90c"

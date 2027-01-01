@@ -19,7 +19,7 @@ import inspect
 import json
 import sys
 from collections.abc import Callable, Iterator, Mapping
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
 from openhands.sdk.logger import get_logger
 from openhands.sdk.observability.utils import get_env
@@ -380,9 +380,6 @@ def _is_otel_backend_laminar():
     return key is not None and key != ""
 
 
-_ROOT_SPAN_ATTR: Final[str] = "_observability_root_span"
-
-
 class RootSpan:
     """A long-lived Laminar span owned by a single object (e.g. a Conversation).
 
@@ -624,12 +621,16 @@ def detached_delegate_context() -> Iterator[dict[str, TraceMetadataValue]]:
 
 @contextlib.contextmanager
 def _maybe_use_root_span(args: tuple[Any, ...]) -> Iterator[None]:
-    """If the first positional arg owns a ``RootSpan``, re-attach it.
+    """Re-attach an argument-owned ``RootSpan`` when the ambient context is lost.
 
     This is what ties ``@observe``-decorated methods (called from arbitrary
     asyncio tasks or threads) back to the conversation's long-lived root span.
+    If a live span is already active in the current context (e.g. ``agent.astep``
+    running inside ``conversation.arun``), it is kept as the parent so the trace
+    tree keeps its natural nesting; the root is only re-attached as a fallback
+    when no live parent survived the async/thread boundary.
     """
-    root = _root_span_from_args(args)
+    root, owner_is_self = _root_span_from_args(args)
     if root is None or root.span is None:
         yield
         return
@@ -638,6 +639,18 @@ def _maybe_use_root_span(args: tuple[Any, ...]) -> Iterator[None]:
     except Exception:
         yield
         return
+    # Conversation entry points always restore their root. A later argument
+    # supplies a fallback only when the caller lost its active parent.
+    if not owner_is_self:
+        try:
+            current = Laminar.get_current_span()
+            has_parent = current is not None and current.is_recording()
+        except Exception:
+            logger.debug("get_current_span failed; re-attaching root", exc_info=True)
+        else:
+            if has_parent:
+                yield
+                return
     try:
         span_context = Laminar.use_span(root.span)
         span_context.__enter__()
@@ -658,13 +671,18 @@ def _maybe_use_root_span(args: tuple[Any, ...]) -> Iterator[None]:
             span_context.__exit__(*exc_info)
 
 
-def _root_span_from_args(args: tuple[Any, ...]) -> RootSpan | None:
-    if not args:
-        return None
-    candidate = getattr(args[0], _ROOT_SPAN_ATTR, None)
-    if isinstance(candidate, RootSpan):
-        return candidate
-    return None
+@runtime_checkable
+class _RootSpanOwner(Protocol):
+    _observability_root_span: RootSpan | None
+
+
+def _root_span_from_args(args: tuple[Any, ...]) -> tuple[RootSpan | None, bool]:
+    for index, arg in enumerate(args):
+        if isinstance(arg, _RootSpanOwner):
+            root = arg._observability_root_span
+            if isinstance(root, RootSpan):
+                return root, index == 0
+    return None, False
 
 
 def init_laminar_for_external():
