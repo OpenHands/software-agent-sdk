@@ -5056,6 +5056,321 @@ class TestACPAgentAskAgent:
         assert client._context_window == 200000
         assert "fork-session-usage" not in client._turn_usage_updates
 
+    @staticmethod
+    def _setup_ask_agent(
+        *,
+        agent_name: str = "claude-agent-acp",
+        fork_session_id: str = "fork-session-123",
+        prompt_fn=None,
+        close_mock=None,
+        **agent_kwargs,
+    ):
+        agent = _make_agent(**agent_kwargs)
+        agent._agent_name = agent_name
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._conn = MagicMock()
+        agent._session_id = "main-session"
+        agent._working_dir = "/workspace"
+
+        mock_fork_response = MagicMock()
+        mock_fork_response.session_id = fork_session_id
+
+        mock_prompt_response = MagicMock()
+        mock_prompt_response.usage = None
+
+        fork_mock = AsyncMock(return_value=mock_fork_response)
+        close_session_mock = close_mock if close_mock is not None else AsyncMock()
+        prompt_calls: list[dict[str, Any]] = []
+
+        async def _default_prompt(*args, **kwargs):
+            prompt_calls.append(dict(kwargs))
+            mock_client._fork_accumulated_text.append("Side answer")
+            return mock_prompt_response
+
+        async def _recording_prompt(*args, **kwargs):
+            prompt_calls.append(dict(kwargs))
+            assert prompt_fn is not None
+            return await prompt_fn(*args, **kwargs)
+
+        active_prompt = _recording_prompt if prompt_fn is not None else _default_prompt
+
+        def _fake_run_async(coro_fn, **_kwargs):
+            loop = asyncio.new_event_loop()
+            try:
+                _agent_conn(agent).fork_session = fork_mock
+                _agent_conn(agent).prompt = active_prompt
+                _agent_conn(agent).close_session = close_session_mock
+                return loop.run_until_complete(coro_fn())
+            finally:
+                loop.close()
+
+        mock_executor = MagicMock()
+        mock_executor.run_async = _fake_run_async
+        agent._executor = mock_executor
+        return agent, mock_client, fork_mock, prompt_calls, close_session_mock
+
+    def test_ask_agent_claude_disables_tools_wraps_prompt_and_closes_fork(self):
+        """Claude ACP fork sends _meta tools=[], wraps prompt, and closes the fork."""
+        from acp.client.connection import ClientSideConnection
+
+        agent = _make_agent()
+        agent._agent_name = "claude-agent-acp"
+        mock_client = _OpenHandsACPBridge()
+        agent._client = mock_client
+        agent._session_id = "main-session"
+        agent._working_dir = "/workspace"
+
+        sent_requests: list[tuple[str, dict[str, Any]]] = []
+
+        class _FakeJsonRpcConn:
+            async def send_request(
+                self, method: str, params: dict[str, Any] | None = None
+            ) -> dict[str, Any]:
+                sent_requests.append((method, dict(params or {})))
+                if method == "session/fork":
+                    return {"sessionId": "fork-claude-1"}
+                if method == "session/prompt":
+                    mock_client._fork_accumulated_text.append("Side answer")
+                    return {"stopReason": "end_turn"}
+                if method == "session/close":
+                    return {}
+                raise AssertionError(f"Unexpected RPC method: {method}")
+
+        real_conn = object.__new__(ClientSideConnection)
+        real_conn._conn = cast(Any, _FakeJsonRpcConn())
+        real_conn._session_updates = cast(Any, MagicMock(wait=AsyncMock()))
+        agent._conn = real_conn
+
+        def _fake_run_async(coro_fn, **_kwargs):
+            loop = asyncio.new_event_loop()
+            try:
+                return loop.run_until_complete(coro_fn())
+            finally:
+                loop.close()
+
+        mock_executor = MagicMock()
+        mock_executor.run_async = _fake_run_async
+        agent._executor = mock_executor
+
+        result = agent.ask_agent("Is the refactor done yet?")
+
+        assert result == "Side answer"
+        assert [m for m, _ in sent_requests] == [
+            "session/fork",
+            "session/prompt",
+            "session/close",
+        ]
+
+        fork_params = sent_requests[0][1]
+        assert fork_params["sessionId"] == "main-session"
+        assert fork_params["cwd"] == "/workspace"
+        assert fork_params["_meta"] == {"claudeCode": {"options": {"tools": []}}}
+
+        prompt_params = sent_requests[1][1]
+        assert prompt_params["sessionId"] == "fork-claude-1"
+        prompt_text = prompt_params["prompt"][0]["text"]
+        assert prompt_text != "Is the refactor done yet?"
+        assert "Is the refactor done yet?" in prompt_text
+        assert "do not make any tool call and just answer my question" in prompt_text
+
+        close_params = sent_requests[2][1]
+        assert close_params == {"sessionId": "fork-claude-1"}
+
+    def test_ask_agent_non_claude_omits_claude_meta_wraps_prompt_and_closes_fork(self):
+        """Non-Claude ACP providers send no claudeCode _meta, still wrap and close."""
+        agent, _client, fork_mock, prompt_calls, close_mock = self._setup_ask_agent(
+            agent_name="codex-acp",
+            fork_session_id="fork-codex-1",
+        )
+
+        result = agent.ask_agent("What branch are we on?")
+
+        assert result == "Side answer"
+        fork_mock.assert_awaited_once_with(
+            cwd="/workspace",
+            session_id="main-session",
+        )
+        assert fork_mock.await_args is not None
+        assert "claudeCode" not in fork_mock.await_args.kwargs
+        assert len(prompt_calls) == 1
+        prompt_text = prompt_calls[0]["prompt"][0].text
+        assert "What branch are we on?" in prompt_text
+        assert "do not make any tool call and just answer my question" in prompt_text
+        close_mock.assert_awaited_once_with(session_id="fork-codex-1")
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            pytest.param(RuntimeError("prompt boom"), id="prompt_error"),
+            pytest.param(TimeoutError("prompt timed out"), id="prompt_timeout"),
+        ],
+    )
+    def test_ask_agent_closes_fork_on_error_and_timeout(self, exc):
+        """session/close runs on prompt error and timeout and cleans fork state."""
+
+        async def _failing_prompt(*args, **kwargs):
+            raise exc
+
+        agent, client, _fork_mock, _prompt_calls, close_mock = self._setup_ask_agent(
+            agent_name="claude-agent-acp",
+            fork_session_id="fork-fail-1",
+            prompt_fn=_failing_prompt,
+        )
+
+        with pytest.raises(type(exc), match=str(exc)):
+            agent.ask_agent("Status?")
+
+        close_mock.assert_awaited_once_with(session_id="fork-fail-1")
+        assert client._fork_session_id is None
+        assert client._fork_accumulated_text == []
+        assert "fork-fail-1" not in client._usage_received
+        assert "fork-fail-1" not in client._turn_usage_updates
+
+    def test_ask_agent_closes_fork_when_blocked_prompt_hits_deadline(self):
+        """An in-flight blocked prompt cancelled by a deadline still closes the fork."""
+        import anyio
+
+        prompt_started = asyncio.Event()
+
+        async def _blocked_prompt(*args, **kwargs):
+            prompt_started.set()
+            await asyncio.Future()
+
+        agent, client, fork_mock, _prompt_calls, close_mock = self._setup_ask_agent(
+            agent_name="claude-agent-acp",
+            fork_session_id="fork-deadline-1",
+            prompt_fn=_blocked_prompt,
+        )
+
+        def _deadline_run_async(coro_fn, **_kwargs):
+            async def _with_deadline():
+                _agent_conn(agent).fork_session = fork_mock
+                _agent_conn(agent).prompt = _blocked_prompt
+                _agent_conn(agent).close_session = close_mock
+                with anyio.fail_after(0.05):
+                    return await coro_fn()
+
+            return anyio.run(_with_deadline)
+
+        agent._executor.run_async = _deadline_run_async
+
+        with pytest.raises(TimeoutError):
+            agent.ask_agent("Are you stuck?")
+
+        assert prompt_started.is_set()
+        close_mock.assert_awaited_once_with(session_id="fork-deadline-1")
+        assert client._fork_session_id is None
+        assert client._fork_accumulated_text == []
+        assert "fork-deadline-1" not in client._usage_received
+        assert "fork-deadline-1" not in client._turn_usage_updates
+
+    def test_ask_agent_close_failure_logged_without_replacing_result(self, caplog):
+        """A close_session error is logged and does not replace the answer."""
+        close_mock = AsyncMock(side_effect=RuntimeError("close failed"))
+        agent, client, _fork_mock, _prompt_calls, _ = self._setup_ask_agent(
+            agent_name="claude-agent-acp",
+            fork_session_id="fork-close-err",
+            close_mock=close_mock,
+        )
+
+        with caplog.at_level("WARNING"):
+            result = agent.ask_agent("Progress?")
+
+        assert result == "Side answer"
+        close_mock.assert_awaited_once_with(session_id="fork-close-err")
+        assert "close failed" in caplog.text
+        assert client._fork_session_id is None
+        assert client._fork_accumulated_text == []
+
+    def test_ask_agent_close_failure_logged_without_replacing_prompt_error(
+        self, caplog
+    ):
+        """A close_session error does not mask the original prompt error."""
+
+        async def _timeout_prompt(*args, **kwargs):
+            raise TimeoutError("fork prompt timed out")
+
+        close_mock = AsyncMock(side_effect=RuntimeError("close also failed"))
+        agent, _client, _fork_mock, _prompt_calls, _ = self._setup_ask_agent(
+            agent_name="claude-agent-acp",
+            fork_session_id="fork-double-err",
+            prompt_fn=_timeout_prompt,
+            close_mock=close_mock,
+        )
+
+        with caplog.at_level("WARNING"):
+            with pytest.raises(TimeoutError, match="fork prompt timed out"):
+                agent.ask_agent("Progress?")
+
+        close_mock.assert_awaited_once_with(session_id="fork-double-err")
+        assert "close also failed" in caplog.text
+
+    def test_ask_agent_leaves_main_session_usable_and_masks_reply(self):
+        """Main session stays usable after ask_agent and reply is secret-masked."""
+        from acp.schema import AgentMessageChunk, TextContentBlock
+
+        mock_prompt_response = MagicMock()
+        mock_prompt_response.usage = None
+
+        agent, client, _fork_mock, _prompt_calls, close_mock = self._setup_ask_agent(
+            agent_name="claude-agent-acp",
+            acp_session_mode="bypassPermissions",
+            fork_session_id="fork-secret-1",
+        )
+        client.mask = lambda text: text.replace("TOPSECRET", "<secret-hidden>")
+        prompt_sessions: list[str] = []
+
+        async def _split_secret_prompt(*args, **kwargs):
+            sid = kwargs["session_id"]
+            prompt_sessions.append(sid)
+            if sid == "fork-secret-1":
+                client._fork_accumulated_text.extend(["token is TOP", "SECRET!"])
+            else:
+                await client.session_update(
+                    sid,
+                    AgentMessageChunk(
+                        session_update="agent_message_chunk",
+                        content=TextContentBlock(type="text", text="main turn ok"),
+                    ),
+                )
+            return mock_prompt_response
+
+        def _fake_run_async(coro_fn, **_kwargs):
+            loop = asyncio.new_event_loop()
+            try:
+                _agent_conn(agent).fork_session = AsyncMock(
+                    return_value=MagicMock(session_id="fork-secret-1")
+                )
+                _agent_conn(agent).prompt = _split_secret_prompt
+                _agent_conn(agent).close_session = close_mock
+                return loop.run_until_complete(coro_fn())
+            finally:
+                loop.close()
+
+        agent._executor.run_async = _fake_run_async
+
+        result = agent.ask_agent("Check token")
+
+        assert result == "token is <secret-hidden>!"
+        assert agent._session_id == "main-session"
+        assert agent.acp_session_mode == "bypassPermissions"
+        _agent_conn(agent).set_session_mode.assert_not_called()
+        close_mock.assert_awaited_once_with(session_id="fork-secret-1")
+
+        # Subsequent main-session prompt still targets main-session and streams text.
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(
+                agent._do_acp_prompt([TextContentBlock(type="text", text="continue")])
+            )
+        finally:
+            loop.close()
+
+        assert prompt_sessions == ["fork-secret-1", "main-session"]
+        assert "".join(client.accumulated_text) == "main turn ok"
+        assert client._fork_accumulated_text == []
+
 
 # ---------------------------------------------------------------------------
 # Client fork text routing
