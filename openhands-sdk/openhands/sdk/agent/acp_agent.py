@@ -119,6 +119,7 @@ from openhands.sdk.agent.acp_tracing import ACPTurnTrace
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.agent.stream_context import StreamContext
 from openhands.sdk.context import AgentContext
+from openhands.sdk.context.prompts.prompt import render_template
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.credential import (
     CredentialBindingError,
@@ -475,6 +476,19 @@ def _warn_auth_selection_failure(
         [m.id for m in auth_methods],
         _auth_selection_failure_reason(auth_methods, env, provider),
     )
+
+
+_ASK_AGENT_TEMPLATE_DIR = (
+    Path(__file__).parent.parent / "context" / "prompts" / "templates"
+)
+_FORK_CLOSE_TIMEOUT = 5.0
+
+
+def _build_ask_agent_fork_meta(provider: ACPProviderInfo | None) -> dict[str, Any]:
+    """Return session/fork ``_meta`` kwargs disabling built-in tools when supported."""
+    if provider is not None and provider.session_meta_key == "claudeCode":
+        return {provider.session_meta_key: {"options": {"tools": []}}}
+    return {}
 
 
 def _log_acp_provider_version(agent_name: str, agent_version: str) -> None:
@@ -5040,11 +5054,22 @@ class ACPAgent(AgentBase):
         conn = self._conn
         session_id = self._session_id
         client = self._client
+        provider = (
+            detect_acp_provider_by_agent_name(self._agent_name)
+            or self._resolved_provider()
+        )
+        fork_meta = _build_ask_agent_fork_meta(provider)
+        prompt_text = render_template(
+            str(_ASK_AGENT_TEMPLATE_DIR),
+            "ask_agent_template.j2",
+            question=question,
+        )
 
         async def _fork_and_prompt() -> str:
             fork_response = await conn.fork_session(
                 cwd=self._working_dir,
                 session_id=session_id,
+                **fork_meta,
             )
             fork_session_id = fork_response.session_id
 
@@ -5055,7 +5080,7 @@ class ACPAgent(AgentBase):
                 usage_sync = client.prepare_usage_sync(fork_session_id)
                 response = await conn.prompt(
                     session_id=fork_session_id,
-                    prompt=[TextContentBlock(text=question)],
+                    prompt=[TextContentBlock(text=prompt_text)],
                 )
                 if client.get_turn_usage_update(fork_session_id) is None:
                     try:
@@ -5084,8 +5109,23 @@ class ACPAgent(AgentBase):
                 return result
             finally:
                 try:
-                    await self._flush_file_credentials()
+                    try:
+                        with CancelScope(shield=True):
+                            await asyncio.wait_for(
+                                conn.close_session(session_id=fork_session_id),
+                                timeout=_FORK_CLOSE_TIMEOUT,
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to close ACP fork session %s: %s",
+                            _fingerprint_session_id(fork_session_id),
+                            exc,
+                        )
+                    finally:
+                        with CancelScope(shield=True):
+                            await self._flush_file_credentials()
                 finally:
+                    client.pop_turn_usage_update(fork_session_id)
                     client._fork_session_id = None
                     client._fork_accumulated_text.clear()
 
