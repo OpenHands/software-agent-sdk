@@ -43,7 +43,7 @@ Routes: `POST /api/skills`, `GET /api/skills/catalog`, `POST /api/skills/sync`, 
 - `F25.install-errors`: an unfetchable source (missing path, unparsable source, escaping `repo_path`) is 400, an invalid skill (no SKILL.md, name mismatch, invalid directory name) is 422, an empty source is 422, and nothing is installed.
 - `F25.install-bad-frontmatter`: a SKILL.md with malformed YAML frontmatter is rejected as an invalid skill (422) and nothing is installed.
 - `F25.install-git`: a `file://` git source with `repo_path` installs offline and records the source, `repo_path` and the resolved commit SHA.
-- `F25.sdk-load-skills`: `RemoteWorkspace.load_skills_from_agent_server()` turns the merged catalog of its `working_dir` into SDK `Skill` objects (project, user and enabled installed skills, keyword triggers kept) and an `AgentContext` that does not reload public skills.
+- `F25.sdk-load-skills`: `RemoteWorkspace.load_skills_from_agent_server()` turns the merged catalog of its `working_dir` into SDK `Skill` objects (project, user and enabled installed skills, keyword triggers kept) and an `AgentContext` that does not reload public skills; a skill's `paths` become a `PathTrigger` (known bug #7776: the client drops them). Same promise: `S18.repos-and-skills`.
 - `F25.install-github`: the working GitHub form (`github:OpenHands/extensions` plus `repo_path`) installs a public skill from github.com at a full commit SHA, and uninstalling it removes it.
 - `F25.install-documented-sources`: every GitHub source form the OpenAPI description of `InstallSkillRequest.source` advertises installs, including the `github:owner/repo/<path>` shorthand.
 - `F25.refresh`: refresh re-fetches from the recorded source: a new commit in the git source updates `resolved_ref` and the installed files, an edited local source updates the description, and the enabled flag is preserved.
@@ -383,7 +383,7 @@ Preconditions:
   ```
   `file://` is treated as a git URL: the repository is cloned into the
   extensions cache and `resolved_ref` is the fixture's HEAD.
-- **SDK consumer (`F25.sdk-load-skills`).** `RemoteWorkspace` with
+- **SDK consumer (`F25.sdk-load-skills`), known bug #7776.** `RemoteWorkspace` with
   `working_dir` set to the fixture project loads skills through the server,
   as cloud conversations do, through `exec`.
 
@@ -411,12 +411,34 @@ Preconditions:
   print("QA_F25_SDK_OK")
   PY
   control-agent-server exec --expect-output QA_F25_SDK_OK --save F25.sdk-load-skills/program -- uv run python "$F/qa_f25_sdk_skills.py" "$P"
+  PR="$F/qa-f25-path-project"; mkdir -p "$PR/.openhands/skills"
+  printf -- '---\nname: qa-f25-path-rule\npaths:\n  - app/**\n---\nQA F25 path rule.\n' > "$PR/.openhands/skills/qa-f25-path-rule.md"
+  control-agent-server api POST /api/skills --json '{"load_public": false, "load_user": false, "load_org": false, "project_dir": "'"$PR"'"}' \
+    --expect 200 --check skills contains '"paths": ["app/**"]' --save F25.sdk-load-skills/path-catalog
+  cat > "$F/qa_f25_sdk_path_rule.py" <<'PY'
+  import json
+  import os
+  import sys
+
+  from openhands.sdk.workspace import RemoteWorkspace
+
+  ws = RemoteWorkspace(host=os.environ["AGENT_SERVER_URL"], api_key=os.environ["SESSION_API_KEY"], working_dir=sys.argv[1])
+  skills, _ = ws.load_skills_from_agent_server(load_public=False, load_user=False, load_org=False)
+  rule = {s.name: s for s in skills}["qa-f25-path-rule"]
+  json.dump({"trigger": type(rule.trigger).__name__ if rule.trigger else None, "paths": getattr(rule.trigger, "paths", None)}, open(sys.argv[2], "w"))
+  PY
+  control-agent-server exec -- uv run python "$F/qa_f25_sdk_path_rule.py" "$PR" "$F/qa-f25-path-rule.json"
+  control-agent-server assert --json "$F/qa-f25-path-rule.json" --check trigger eq PathTrigger --check paths contains 'app/**'  # bug: value.trigger eq null
   ```
   The SDK sends `project_dir` = `working_dir` with the flags it was given and
   gets exactly the six project, user and installed skills (the project copy
   of `qa-f25-proj-skill` wins); keyword triggers survive the conversion,
   `AGENTS.md` stays always-on, and the returned context carries the same
-  skills with `load_public_skills` false.
+  skills with `load_public_skills` false. A project rule with `paths:`
+  frontmatter comes back from the server with its `paths`, and the SDK keeps
+  them as a `PathTrigger`. Known bug #7776: the server returns
+  `"paths": ["app/**"]`, but the client drops it, so the rule comes back
+  with `trigger` null and is always on.
 - **Install from GitHub (`F25.install-github`).** Install the public
   `skills/github` skill from github.com (network) in the form that works, read
   it back, uninstall it.
