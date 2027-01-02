@@ -519,8 +519,9 @@ class FileEditor:
             )
             encoding = default
 
-        # file_text uses "\n", as read_file returns it; keep a CRLF file CRLF.
-        newline = "\r\n" if path.exists() and _uses_crlf(path) else None
+        # file_text uses "\n", as read_file returns it; keep a CRLF file CRLF
+        # and pass "\n" explicitly so Windows text mode does not rewrite LF to CRLF.
+        newline = "\r\n" if path.exists() and _uses_crlf(path) else "\n"
         with self._temp_file(path, file_text, encoding, newline) as tmp_path:
             # Preserve the original file's permission bits when it already exists.
             if path.exists():
@@ -529,7 +530,7 @@ class FileEditor:
 
     @contextmanager
     def _temp_file(
-        self, path: Path, file_text: str, encoding: str, newline: str | None = None
+        self, path: Path, file_text: str, encoding: str, newline: str | None = "\n"
     ) -> Iterator[Path]:
         """Write file_text to a fresh temp file beside path and yield its Path.
 

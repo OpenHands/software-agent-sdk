@@ -317,9 +317,6 @@ def test_rejected_patch_does_not_apply_earlier_files(tmp_ws: Path):
     assert not (tmp_ws.parent / "escape.txt").exists()
 
 
-@pytest.mark.skipif(
-    os.name == "nt", reason="text-mode writes emit CRLF natively on Windows"
-)
 def test_update_preserves_crlf_line_endings(tmp_ws: Path):
     fp = tmp_ws / "crlf.txt"
     fp.write_bytes(b"a\r\nb\r\n")
@@ -328,6 +325,50 @@ def test_update_preserves_crlf_line_endings(tmp_ws: Path):
 
     assert not obs.is_error
     assert fp.read_bytes() == b"a\r\nB\r\n"
+
+
+def test_update_and_add_preserve_lf_line_endings(tmp_ws: Path, monkeypatch):
+    import builtins
+
+    recorded_write_newlines: list[str | None] = []
+    real_open = builtins.open
+
+    def _spy_open(file, mode="r", *args, **kwargs):
+        if "w" in mode:
+            recorded_write_newlines.append(kwargs.get("newline"))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _spy_open)
+
+    lf_fp = tmp_ws / "lf.txt"
+    lf_fp.write_bytes(b"one\ntwo\nthree\n")
+    crlf_fp = tmp_ws / "crlf.txt"
+    crlf_fp.write_bytes(b"a\r\nb\r\n")
+
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: lf.txt\n"
+        "@@\n"
+        " one\n"
+        "-two\n"
+        "+TWO\n"
+        "*** Add File: added.sh\n"
+        "+#!/bin/sh\n"
+        "+echo hi\n"
+        "*** Update File: crlf.txt\n"
+        "@@\n"
+        " a\n"
+        "-b\n"
+        "+B\n"
+        "*** End Patch"
+    )
+    obs = run_exec(tmp_ws, patch)
+
+    assert not obs.is_error
+    assert lf_fp.read_bytes() == b"one\nTWO\nthree\n"
+    assert (tmp_ws / "added.sh").read_bytes() == b"#!/bin/sh\necho hi"
+    assert crlf_fp.read_bytes() == b"a\r\nB\r\n"
+    assert recorded_write_newlines == ["\n", "\n", "\r\n"]
 
 
 def test_apply_patch_tool_responses_schema_accepts_add_summary(tmp_ws: Path):

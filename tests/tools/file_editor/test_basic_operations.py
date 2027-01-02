@@ -1,6 +1,5 @@
 """Tests for basic file editor operations."""
 
-import os
 from pathlib import Path
 
 import pytest
@@ -998,9 +997,6 @@ def test_str_replace_and_insert_snippet_output_on_a_large_file(editor):
     assert "   500\tInserted line at 500" in result.text
 
 
-@pytest.mark.skipif(
-    os.name == "nt", reason="text-mode writes emit CRLF natively on Windows"
-)
 def test_str_replace_preserves_crlf_line_endings(tmp_path):
     path = tmp_path / "crlf.txt"
     path.write_bytes(b"one\r\ntwo\r\nthree\r\n")
@@ -1008,3 +1004,80 @@ def test_str_replace_preserves_crlf_line_endings(tmp_path):
     FileEditor()(command="str_replace", path=str(path), old_str="two", new_str="TWO")
 
     assert path.read_bytes() == b"one\r\nTWO\r\nthree\r\n"
+
+
+def test_file_editor_preserves_crlf_on_insert_and_undo(tmp_path):
+    path = tmp_path / "crlf.txt"
+    original = b"one\r\ntwo\r\nthree\r\n"
+    path.write_bytes(original)
+    editor = FileEditor()
+
+    editor(command="str_replace", path=str(path), old_str="two", new_str="TWO")
+    assert path.read_bytes() == b"one\r\nTWO\r\nthree\r\n"
+
+    editor(command="undo_edit", path=str(path))
+    assert path.read_bytes() == original
+
+    editor(command="insert", path=str(path), insert_line=1, new_str="inserted")
+    assert path.read_bytes() == b"one\r\ninserted\r\ntwo\r\nthree\r\n"
+
+    editor(command="undo_edit", path=str(path))
+    assert path.read_bytes() == original
+
+
+def test_file_editor_preserves_lf_line_endings(tmp_path):
+    path = tmp_path / "lf.txt"
+    original = b"one\ntwo\nthree\n"
+    path.write_bytes(original)
+    editor = FileEditor()
+
+    editor(command="str_replace", path=str(path), old_str="two", new_str="TWO")
+    assert path.read_bytes() == b"one\nTWO\nthree\n"
+
+    editor(command="undo_edit", path=str(path))
+    assert path.read_bytes() == original
+
+    editor(command="insert", path=str(path), insert_line=1, new_str="new")
+    assert path.read_bytes() == b"one\nnew\ntwo\nthree\n"
+
+    editor(command="undo_edit", path=str(path))
+    assert path.read_bytes() == original
+
+    created = tmp_path / "new.sh"
+    editor(command="create", path=str(created), file_text="#!/bin/sh\necho hi\n")
+    assert created.read_bytes() == b"#!/bin/sh\necho hi\n"
+
+    created_crlf = tmp_path / "new_crlf.txt"
+    editor(command="create", path=str(created_crlf), file_text="one\r\ntwo\r\n")
+    assert created_crlf.read_bytes() == b"one\r\ntwo\r\n"
+
+
+def test_file_editor_passes_explicit_newline_to_temp_file(tmp_path, monkeypatch):
+    import tempfile
+
+    recorded_newlines: list[str | None] = []
+    real_named_temp_file = tempfile.NamedTemporaryFile
+
+    def _spy_named_temp_file(*args, **kwargs):
+        recorded_newlines.append(kwargs.get("newline"))
+        return real_named_temp_file(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", _spy_named_temp_file)
+
+    editor = FileEditor()
+    lf_path = tmp_path / "lf.txt"
+    lf_path.write_bytes(b"one\ntwo\n")
+    editor(command="str_replace", path=str(lf_path), old_str="two", new_str="TWO")
+    editor(command="undo_edit", path=str(lf_path))
+    editor(command="insert", path=str(lf_path), insert_line=1, new_str="mid")
+    editor(
+        command="create",
+        path=str(tmp_path / "created.sh"),
+        file_text="#!/bin/sh\necho hi\n",
+    )
+
+    crlf_path = tmp_path / "crlf.txt"
+    crlf_path.write_bytes(b"one\r\ntwo\r\n")
+    editor(command="str_replace", path=str(crlf_path), old_str="two", new_str="TWO")
+
+    assert recorded_newlines == ["\n", "\n", "\n", "\n", "\r\n"]
