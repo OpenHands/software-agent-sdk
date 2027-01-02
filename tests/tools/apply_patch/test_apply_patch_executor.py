@@ -346,3 +346,47 @@ def test_apply_patch_tool_responses_schema_accepts_add_summary(tmp_ws: Path):
     tool = ApplyPatchTool.create(state)[0]
     spec = tool.to_responses_tool(add_security_risk_prediction=False, add_summary=False)
     assert spec["name"] == ApplyPatchTool.name
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX permission bits")
+def test_move_keeps_file_mode(tmp_ws: Path):
+    source = tmp_ws / "run.sh"
+    source.write_text("#!/bin/sh\necho one\n")
+    source.chmod(0o755)
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: run.sh\n"
+        "*** Move to: scripts/run.sh\n"
+        "@@\n"
+        "-echo one\n"
+        "+echo two\n"
+        "*** End Patch"
+    )
+
+    obs = run_exec(tmp_ws, patch)
+
+    assert not obs.is_error
+    moved = tmp_ws / "scripts" / "run.sh"
+    assert moved.read_text() == "#!/bin/sh\necho two\n"
+    assert moved.stat().st_mode & 0o777 == 0o755
+    assert not source.exists()
+
+
+def test_move_keeps_crlf_line_endings(tmp_ws: Path):
+    (tmp_ws / "old.txt").write_bytes(b"one\r\ntwo\r\n")
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: old.txt\n"
+        "*** Move to: new.txt\n"
+        "@@\n"
+        " one\n"
+        "-two\n"
+        "+three\n"
+        "*** End Patch"
+    )
+
+    obs = run_exec(tmp_ws, patch)
+
+    assert not obs.is_error
+    assert (tmp_ws / "new.txt").read_bytes() == b"one\r\nthree\r\n"
+    assert not (tmp_ws / "old.txt").exists()

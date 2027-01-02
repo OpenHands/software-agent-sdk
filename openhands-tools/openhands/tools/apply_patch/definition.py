@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
@@ -94,6 +95,8 @@ class ApplyPatchExecutor(ToolExecutor[ApplyPatchAction, ApplyPatchObservation]):
         # nothing.
         pending: list[Callable[[], None]] = []
         crlf_paths: set[str] = set()
+        # New path -> old path, for files the patch moves.
+        moved_from: dict[str, str] = {}
 
         def open_file(path: str) -> str:
             fp = self._resolve_path(path)
@@ -103,14 +106,17 @@ class ApplyPatchExecutor(ToolExecutor[ApplyPatchAction, ApplyPatchObservation]):
                     crlf_paths.add(path)
                 return content
 
-        def write(fp: Path, content: str, newline: str | None) -> None:
+        def write(fp: Path, path: str, content: str) -> None:
+            source = moved_from.get(path, path)
+            newline = "\r\n" if source in crlf_paths else None
             fp.parent.mkdir(parents=True, exist_ok=True)
             with open(fp, "w", encoding="utf-8", newline=newline) as f:
                 f.write(content)
+            if source != path:
+                shutil.copymode(self._resolve_path(source), fp)
 
         def write_file(path: str, content: str) -> None:
-            newline = "\r\n" if path in crlf_paths else None
-            pending.append(partial(write, self._resolve_path(path), content, newline))
+            pending.append(partial(write, self._resolve_path(path), path, content))
 
         def remove_file(path: str) -> None:
             pending.append(self._resolve_path(path).unlink)
@@ -119,6 +125,9 @@ class ApplyPatchExecutor(ToolExecutor[ApplyPatchAction, ApplyPatchObservation]):
             msg, fuzz, commit = process_patch(
                 action.patch, open_file, write_file, remove_file
             )
+            for path, change in commit.changes.items():
+                if change.move_path:
+                    moved_from[change.move_path] = path
             for operation in pending:
                 operation()
             # Include a human-readable summary in content so Responses API sees
